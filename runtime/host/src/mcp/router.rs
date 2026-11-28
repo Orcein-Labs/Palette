@@ -881,11 +881,17 @@ impl Router {
                 entry["active_for_context"] = json!(has_context && attach);
                 if attach_explicit && !has_context {
                     entry["warning"] = json!(format!(
-                        "attach=true requires context_id to bind a default route; workspace '{identifier}' was created without attaching."
+                        "attach=true requires context_id on create to bind a default route; workspace '{identifier}' was created without attaching."
                     ));
-                    entry["hint"] = json!(format!(
-                        "Pass context_id on create/attach to bind a default route, or pass workspace_id=\"{identifier}\" explicitly on palette calls."
-                    ));
+                    entry["hint"] = json!(if scope == "open" {
+                        format!(
+                            "Pass context_id on create, call palette_workspace(action=\"attach\", workspace_id=\"{identifier}\") to bind the open route, or pass workspace_id=\"{identifier}\" explicitly on palette calls."
+                        )
+                    } else {
+                        format!(
+                            "Pass context_id on create/attach to bind a default route, or pass workspace_id=\"{identifier}\" explicitly on palette calls."
+                        )
+                    });
                 }
                 Ok(entry)
             });
@@ -1439,7 +1445,7 @@ fn tools(limits: (f64, f64)) -> Value {
     control["properties"]["generation_id"] = json!({"type": "string", "maxLength": 64});
     let workspace = json!({"type": "object", "properties": {
         "action": {"enum": ["create", "attach", "list", "status", "close"]}, "scope": {"enum": ["thread", "project", "open"]},
-        "attach": {"type": "boolean"}, "project_root_id": {"type": "string", "maxLength": 64},
+        "attach": {"type": "boolean", "description": "On create (default true), bind context_id as the default route for this workspace; requires context_id on create (explicit attach=true without context_id emits a warning and leaves the default route unchanged)."}, "project_root_id": {"type": "string", "maxLength": 64},
         "depot_mode": {"enum": ["isolated", "shared_readonly"], "description": "isolated (default) uses only the workspace depot; shared_readonly appends the user's standard ~/.julia depot read-only behind the workspace depot to reuse precompiled caches."},
         "blas_threads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional OpenBLAS/BLAS thread count applied automatically on kernel boot and revival (e.g. 1 for deterministic CPU benchmarks)."},
         "purge_snapshot": {"type": "boolean", "description": "Only valid on close. When true, deletes saved snapshot and sidecar files for this workspace instead of retaining them."}},
