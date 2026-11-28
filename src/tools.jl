@@ -410,7 +410,17 @@ function codegraph!(::Nothing)
     return nothing
 end
 
-import .Pharos: definitions, callers, grep_defs
+function codegraph!(g::Pharos.CodeGraph)
+    key = Pharos._normroot(g.root)
+    isdir(key) || error("$key is not a directory")
+    CODE_GRAPHS[key] = g
+    ACTIVE_CODEGRAPH_ROOT[] = key
+    return codegraph(key)
+end
+
+codegraph!() = default_codegraph_root()
+
+import .Pharos: definitions, callers, grep_defs, audit_structs, find_duplicates
 
 function _resolve_query_graph(graph, root::Union{Nothing, AbstractString})
     if graph !== nothing
@@ -426,8 +436,20 @@ definitions(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Noth
 callers(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kwargs...) =
     Pharos.callers(_resolve_query_graph(graph, root), name; match, kwargs...)
 
+references(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; kwargs...) =
+    Pharos.references(g, name; kwargs...)
+
+references(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kind::Union{Nothing, Symbol}=nothing, exts=nothing, kwargs...) =
+    Pharos.references(_resolve_query_graph(graph, root), name; match, kind, exts, kwargs...)
+
 grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root::Union{Nothing, AbstractString}=nothing, exts=nothing, kwargs...) =
     Pharos.grep_defs(_resolve_query_graph(graph, root), pattern; path_prefix, exts, kwargs...)
+
+audit_structs(; graph=nothing, root::Union{Nothing, AbstractString}=nothing, path_prefix::AbstractString="") =
+    Pharos.audit_structs(_resolve_query_graph(graph, root); path_prefix)
+
+find_duplicates(; graph=nothing, root::Union{Nothing, AbstractString}=nothing, kwargs...) =
+    Pharos.find_duplicates(_resolve_query_graph(graph, root); kwargs...)
 
 function summary(g::Pharos.CodeGraph; max_files::Int=50)
     return Pharos.summary(g; max_files)
@@ -447,6 +469,59 @@ Api.definitions(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; match:
     definitions(g, name; match, kwargs...)
 Api.callers(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; match::Symbol=:exact, kwargs...) =
     callers(g, name; match, kwargs...)
+Api.references(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; kwargs...) =
+    Pharos.references(g, name; kwargs...)
 Api.grep_defs(g::Pharos.CodeGraph, pattern::Union{AbstractString, Regex}; path_prefix::AbstractString="", exts=nothing, kwargs...) =
     grep_defs(g, pattern; path_prefix, exts, kwargs...)
+Api.audit_structs(g::Pharos.CodeGraph; path_prefix::AbstractString="") =
+    Pharos.audit_structs(g; path_prefix)
+Api.audit_structs(root::AbstractString; path_prefix::AbstractString="") =
+    Pharos.audit_structs(codegraph(root); path_prefix)
+Api.find_duplicates(g::Pharos.CodeGraph; kwargs...) = Pharos.find_duplicates(g; kwargs...)
+Api.find_duplicates(gs::AbstractVector{Pharos.CodeGraph}; kwargs...) = Pharos.find_duplicates(gs; kwargs...)
 Api.summary(g::Pharos.CodeGraph; max_files::Int=50) = summary(g; max_files)
+Api.codegraph!(g::Pharos.CodeGraph) = codegraph!(g)
+
+const _PALETTE_HELP_TOPICS = Dict{Symbol, String}(
+    :pharos => Pharos._PHAROS_HELP_TEXT,
+    :contexts => """
+Palette Execution Contexts:
+  context="normal"     Standard execution.
+  context="traced"     Records dispatched methods per top-level statement (`Palette.xray(n)["dispatch"]`).
+  context="reference"  Replaces fast methods with `Palette.reference!(f, Tuple{...}, ref_impl)`.
+  context="memoized"   Memoizes top-level statement calls across identical inputs.
+  context="budgeted"   Enforces `budget={"seconds": s, "bytes": n}`.
+  Palette.context!(name; seconds=..., bytes=...) sets a session default; `nothing` clears it.
+""",
+    :tools => """
+Palette Session & Code Tools:
+  Api.pin(fn, :name; lazy=false)   Zero-byte snapshot pin (rebuilt lazily on revival).
+  Api.map_budgeted(f, xs; budget_s=20.0, chunk=16)  Yielding chunked map with soft budget cutoff.
+  Api.bench(f, args...) / @bench   Warmup + median/min/alloc benchmark.
+  Api.warntype_summary(f, args...) Compact Type/Union/Any inference check.
+  Api.reinclude_module!(path)      Isolated reload without polluting Main/eval_module.
+  Api.reset_bindings!(:x, ...)     Remove stale bindings cleanly.
+  Api.promote(:f) / Api.tools()    Promote session helper to `.palette/tools/`.
+""",
+)
+
+"""
+    Palette.help(topic=nothing) -> String
+    Api.help(topic=nothing) -> String
+
+Return concise documentation for a Palette topic (e.g. `Palette.help(:Pharos)`),
+or list available help topics when called with no arguments.
+"""
+function help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing)
+    if topic === nothing
+        return """
+        Palette.help(topic) — available topics: :Pharos, :contexts, :tools
+        Example: Palette.help(:Pharos)
+        """
+    end
+    key = topic isa Module ? Symbol(lowercase(string(nameof(topic)))) :
+          Symbol(lowercase(strip(string(topic))))
+    haskey(_PALETTE_HELP_TOPICS, key) && return _PALETTE_HELP_TOPICS[key]
+    avail = join(sort!(collect(keys(_PALETTE_HELP_TOPICS))), ", ")
+    throw(ArgumentError("unknown help topic $(repr(topic)) (available: $avail)"))
+end

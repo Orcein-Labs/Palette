@@ -98,6 +98,16 @@ end
                 rm(root; recursive=true, force=true)
             end
         end
+        let p_tmp = mktempdir()
+            try
+                p_cache = joinpath(p_tmp, "pharos_wl.jls")
+                g_wl = Pharos.CodeGraph(p_tmp, Dict{String, Pharos.FileEntry}("a.jl" => Pharos._julia_entry("a.jl", "struct S; x::Int; end\n", "0", (0.0, 0.0, 0.0))), Dict{String, Any}())
+                Pharos.save_index(g_wl, p_cache)
+                Pharos.load_index(p_cache; expected_root=p_tmp)
+            finally
+                rm(p_tmp; recursive=true, force=true)
+            end
+        end
     catch e
         # Everything after the failing line goes uncompiled, and the kernel's first calls are slow.
         @warn "precompile workload stopped early" exception=(e, catch_backtrace())

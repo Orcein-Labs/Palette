@@ -3,10 +3,11 @@ module Pharos
 using SHA
 using Serialization
 
-export CodeGraph, refresh!, definitions, callers, grep_defs, digest, source_files,
-       save_index, load_index, load_or_build
+export CodeGraph, refresh!, definitions, callers, references, grep_defs, digest, source_files,
+       save_index, load_index, load_or_build, audit_structs, find_duplicates,
+       Reference, StructFieldInfo
 
-const INDEX_CACHE_FORMAT = 1
+const INDEX_CACHE_FORMAT = 2
 
 const SKIP_DIRS = Set(["vendor", "target", "node_modules", "__pycache__", "build", "dist", "_build", "venv"])
 const MAX_FILES = 50_000
@@ -25,6 +26,63 @@ struct Call
     line::Int
 end
 
+"""
+    Reference
+
+Indexed symbol read, call reference, or struct/NamedTuple field access in a file:
+- `enclosing::String`: enclosing function/struct/module name (empty at top level).
+- `name::String`: field name (for `:field`), symbol name, or callee/macro name.
+- `kind::Symbol`: `:field` (`.field` / `getproperty`), `:symbol` (identifier read), `:call`, or `:macro`.
+- `line::Int`: 1-based line number in the file.
+- `target::String`: receiver expression for `:field` accesses (e.g. `"x"`, `"a.b"`), else `""`.
+"""
+struct Reference
+    enclosing::String
+    name::String
+    kind::Symbol
+    line::Int
+    target::String
+end
+
+"""
+    StructFieldInfo
+
+Extracted Julia struct field metadata for static hygiene auditing (`audit_structs`):
+- `struct_name::String`: enclosing struct name.
+- `field_name::String`: field identifier.
+- `signature::String`: formatted field declaration (e.g. `"x"`, `"items::Vector{Any}"`).
+- `line::Int`: 1-based line number of the field.
+- `issue::Union{Nothing, Symbol}`: `:untyped`, `:any`, `:union_any`, `:abstract_container`, `:bare_abstract`, or `nothing`.
+- `type_expr::String`: formatted type expression (empty when untyped).
+- `type_symbols::Vector{String}`: non-Base type symbols referenced by the field annotation.
+"""
+struct StructFieldInfo
+    struct_name::String
+    field_name::String
+    signature::String
+    line::Int
+    issue::Union{Nothing, Symbol}
+    type_expr::String
+    type_symbols::Vector{String}
+end
+
+"""
+    FileEntry
+
+Per-file parsed metadata stored in `CodeGraph.files[relpath]`:
+- `path::String`: relative path from `CodeGraph.root` (using `/` separators).
+- `language::Symbol`: `:julia`, `:python`, `:rust`, or `:wgsl`.
+- `sha256::String`: hex SHA-256 of the indexed file bytes.
+- `stamp::NTuple{3,Float64}`: `(mtime, size, inode)` used to skip unchanged files on `refresh!`.
+- `approximate::Bool`: `false` for AST-parsed files (Julia, Python `ast`), `true` for line/regex scanners.
+- `definitions::Vector{Definition}`: extracted modules, structs, abstract/primitive types, functions, macros, constants.
+- `calls::Vector{Call}`: extracted call sites (`caller`, `callee`, `line`).
+- `references::Vector{Reference}`: indexed field accesses (`.field`), symbol reads, and call/macro references.
+- `includes::Vector{String}`: resolved `include(...)` paths (including constant-folded `joinpath(@__DIR__, ...)`).
+- `imports::Vector{String}`: `using` / `import` / `use` module paths.
+- `struct_fields::Vector{StructFieldInfo}`: extracted Julia struct field signatures and type-hygiene metadata.
+- `error::Union{Nothing,String}`: parse/syntax error message if parsing failed partway, else `nothing`.
+"""
 struct FileEntry
     path::String
     language::Symbol
@@ -33,8 +91,10 @@ struct FileEntry
     approximate::Bool
     definitions::Vector{Definition}
     calls::Vector{Call}
+    references::Vector{Reference}
     includes::Vector{String}
     imports::Vector{String}
+    struct_fields::Vector{StructFieldInfo}
     error::Union{Nothing,String}
 end
 
@@ -111,10 +171,39 @@ end
 function _git_status_uall(root::AbstractString)
     Sys.which("git") === nothing && return nothing
     try
-        return read(pipeline(`git -C $root status --porcelain -uall`, stderr=devnull), String)
+        return read(pipeline(`git -C $root status --porcelain -uall -- . ':(top).gitignore' ':(top).git/info/exclude'`, stderr=devnull), String)
     catch
         return nothing
     end
+end
+
+function _git_prefix(root::AbstractString)
+    Sys.which("git") === nothing && return ""
+    try
+        return String(strip(read(pipeline(`git -C $root rev-parse --show-prefix`, stderr=devnull), String)))
+    catch
+        return ""
+    end
+end
+
+function _git_untracked_files(root::AbstractString)
+    Sys.which("git") === nothing && return nothing
+    try
+        out = read(pipeline(`git -C $root ls-files -z --others --exclude-standard`, stderr=devnull), String)
+        return Set{String}(String(p) for p in eachsplit(out, '\0'; keepempty=false) if _language(p) !== nothing)
+    catch
+        return nothing
+    end
+end
+
+function _rel_from_git_status(raw::AbstractString, git_prefix::String)
+    s = String(strip(raw))
+    if length(s) >= 2 && s[1] == '"' && s[end] == '"'
+        s = s[2:end-1]
+    end
+    isempty(git_prefix) && return s
+    startswith(s, git_prefix) || return nothing
+    return s[ncodeunits(git_prefix)+1:end]
 end
 
 function _record_dirs(root::AbstractString, rel_files)
@@ -169,7 +258,7 @@ function _walk!(out::Vector{String}, dir::String, rel::String)
 end
 
 _restamp(e::FileEntry, s::NTuple{3,Float64}) =
-    FileEntry(e.path, e.language, e.sha256, s, e.approximate, e.definitions, e.calls, e.includes, e.imports, e.error)
+    FileEntry(e.path, e.language, e.sha256, s, e.approximate, e.definitions, e.calls, e.references, e.includes, e.imports, e.struct_fields, e.error)
 
 "Build a graph over the source files under root (or the given relative `files`)."
 function CodeGraph(root::AbstractString; files=nothing)
@@ -203,27 +292,32 @@ function refresh!(g::CodeGraph; files=nothing, full::Bool=false)
                 status_lines = split(status_out, '\n'; keepempty=false)
                 ignore_changed = any(l -> occursin(".gitignore", l) || occursin(".git/info/exclude", l), status_lines)
                 if !ignore_changed
+                    git_prefix = _git_prefix(g.root)
                     current_untracked = Set{String}()
                     dirty_paths = String[]
                     removed_paths = String[]
                     for line in status_lines
                         length(line) >= 4 || continue
                         code = line[1:2]
-                        raw_path = strip(line[3:end])
+                        raw_part = strip(line[3:end])
                         if startswith(code, "??")
-                            if _language(raw_path) !== nothing
-                                push!(current_untracked, raw_path)
-                                push!(dirty_paths, raw_path)
+                            rel_p = _rel_from_git_status(raw_part, git_prefix)
+                            if rel_p !== nothing && _language(rel_p) !== nothing
+                                push!(current_untracked, rel_p)
+                                push!(dirty_paths, rel_p)
                             end
-                        elseif startswith(code, "R") && occursin(" -> ", raw_path)
-                            parts = split(raw_path, " -> ")
-                            old_p, new_p = strip(parts[1]), strip(parts[2])
-                            _language(old_p) !== nothing && push!(removed_paths, old_p)
-                            _language(new_p) !== nothing && push!(dirty_paths, new_p)
+                        elseif startswith(code, "R") && occursin(" -> ", raw_part)
+                            parts = split(raw_part, " -> ")
+                            old_p = _rel_from_git_status(parts[1], git_prefix)
+                            new_p = _rel_from_git_status(parts[2], git_prefix)
+                            old_p !== nothing && _language(old_p) !== nothing && push!(removed_paths, old_p)
+                            new_p !== nothing && _language(new_p) !== nothing && push!(dirty_paths, new_p)
                         elseif occursin('D', code)
-                            _language(raw_path) !== nothing && push!(removed_paths, raw_path)
+                            rel_p = _rel_from_git_status(raw_part, git_prefix)
+                            rel_p !== nothing && _language(rel_p) !== nothing && push!(removed_paths, rel_p)
                         else
-                            _language(raw_path) !== nothing && push!(dirty_paths, raw_path)
+                            rel_p = _rel_from_git_status(raw_part, git_prefix)
+                            rel_p !== nothing && _language(rel_p) !== nothing && push!(dirty_paths, rel_p)
                         end
                     end
 
@@ -360,12 +454,8 @@ function refresh!(g::CodeGraph; files=nothing, full::Bool=false)
     g.files = new
     g.git_head = _git_head(g.root)
     g.dirs = _record_dirs(g.root, keys(new))
-    st_out = _git_status_uall(g.root)
-    if st_out !== nothing
-        g.untracked = Set{String}(strip(line[3:end]) for line in split(st_out, '\n'; keepempty=false) if startswith(line, "??") && _language(strip(line[3:end])) !== nothing)
-    else
-        g.untracked = Set{String}()
-    end
+    untracked = _git_untracked_files(g.root)
+    g.untracked = untracked === nothing ? Set{String}() : untracked
     g.last = Dict{String,Any}(
         "checked" => checked, "hashed" => hashed, "reparsed" => length(reparsed),
         "reparsed_paths" => reparsed, "removed" => removed, "seconds" => time() - t0,
@@ -441,6 +531,222 @@ function callers(g::CodeGraph, name::Union{AbstractString, Symbol}; path_prefix:
     end
     return sort!(out; by=t -> (t[1], t[2].line))
 end
+
+function _read_context_line(g::CodeGraph, path::String, line::Int, fallback::String,
+                            cache::Dict{String, Vector{String}})
+    lines = get!(cache, path) do
+        abs = joinpath(g.root, path)
+        isfile(abs) ? try readlines(abs) catch; String[] end : String[]
+    end
+    if 1 <= line <= length(lines)
+        return String(strip(lines[line]))
+    end
+    return fallback
+end
+
+"""
+    references(g::CodeGraph, name; path_prefix="", match=:exact, kind=nothing, exts=nothing)
+
+Query indexed field accesses (e.g. `.rev_full`, `x.field`) and symbol/call reads
+across all files in `g`. Leading `.` (e.g. `".rev_full"`) restricts `:exact`/`:prefix`/`:substring`
+queries to `:field` accesses; `x.field` matches qualified `target.name` as well as dotted symbols.
+Returns sorted `(file, line, kind, name, enclosing, target, context)` NamedTuples.
+"""
+function references(g::CodeGraph, name::Union{AbstractString, Symbol};
+                    path_prefix::AbstractString="", match::Symbol=:exact,
+                    kind::Union{Nothing, Symbol}=nothing, exts=nothing)
+    raw = String(name)
+    dot_field_only = match !== :regex && startswith(raw, ".") && ncodeunits(raw) > 1
+    query = dot_field_only ? raw[2:end] : raw
+    eff_kind = kind !== nothing ? kind : (dot_field_only ? :field : nothing)
+    matches = _matcher(query, match)
+    prefix = _norm_relpath(path_prefix)
+    ext_set = _normalize_exts(exts)
+
+    out = NamedTuple{(:file, :line, :kind, :name, :enclosing, :target, :context),
+                     Tuple{String, Int, Symbol, String, String, String, String}}[]
+    seen = Set{Tuple{String, Int, Symbol, String, String}}()
+    line_cache = Dict{String, Vector{String}}()
+
+    for (path, e) in g.files
+        _prefix_match(path, prefix) || continue
+        norm_path = _norm_relpath(path)
+        if ext_set !== nothing
+            ext = lowercase(last(splitext(norm_path)))
+            ext in ext_set || continue
+        end
+        for r in e.references
+            eff_kind !== nothing && r.kind !== eff_kind && continue
+            matched = matches(r.name) ||
+                      (!isempty(r.target) && matches(r.target * "." * r.name))
+            matched || continue
+            key = (norm_path, r.line, r.kind, r.name, r.target)
+            key in seen && continue
+            push!(seen, key)
+            fallback = isempty(r.target) ? r.name : r.target * "." * r.name
+            ctx = _read_context_line(g, path, r.line, fallback, line_cache)
+            push!(out, (
+                file=norm_path,
+                line=r.line,
+                kind=r.kind,
+                name=r.name,
+                enclosing=r.enclosing,
+                target=r.target,
+                context=ctx,
+            ))
+        end
+    end
+    return sort!(out; by=t -> (t.file, t.line, t.kind, t.name, t.target))
+end
+
+"""
+    audit_structs(g::CodeGraph; path_prefix="")
+    audit_structs(root=nothing; path_prefix="")
+
+Scan all Julia struct definitions in `g` and report untyped fields, `Any`,
+`Union{..., Any}`, abstract containers (`Vector{Any}`, `Dict{String, Any}`,
+`Vector{Real}`, etc.), and bare abstract fields (`NamedTuple`, `AbstractVector`, etc.).
+Returns sorted `(file, line, location, struct_name, field, signature, issue)` NamedTuples.
+"""
+function audit_structs(g::CodeGraph; path_prefix::AbstractString="")
+    prefix = _norm_relpath(path_prefix)
+    graph_abstracts = Set{String}()
+    for e in values(g.files)
+        for d in e.definitions
+            d.kind === :abstract && push!(graph_abstracts, d.name)
+        end
+    end
+    out = NamedTuple{(:file, :line, :location, :struct_name, :field, :signature, :issue),
+                     Tuple{String, Int, String, String, String, String, Symbol}}[]
+    for (path, e) in g.files
+        _prefix_match(path, prefix) || continue
+        norm_path = _norm_relpath(path)
+        for sf in e.struct_fields
+            issue = sf.issue
+            if issue === nothing && !isempty(sf.type_symbols)
+                if any(ts -> ts in graph_abstracts, sf.type_symbols)
+                    issue = (sf.type_expr in graph_abstracts) ? :bare_abstract : :abstract_container
+                end
+            end
+            issue === nothing && continue
+            push!(out, (
+                file=norm_path,
+                line=sf.line,
+                location="$(norm_path):$(sf.line)",
+                struct_name=sf.struct_name,
+                field=sf.field_name,
+                signature=sf.signature,
+                issue=issue,
+            ))
+        end
+    end
+    return sort!(out; by=t -> (t.file, t.line, t.struct_name, t.field))
+end
+
+function audit_structs(target::AbstractString; path_prefix::AbstractString="")
+    return audit_structs(CodeGraph(String(target)); path_prefix)
+end
+
+const _DUP_DEFAULT_KINDS = (:function, :struct, :fn)
+
+function _dup_kind_category(k::Symbol)
+    k === :fn && return :function
+    return k
+end
+
+"""
+    find_duplicates(g::CodeGraph; kinds=(:function, :struct, :fn), path_prefix="", across_files=true)
+    find_duplicates(gs::AbstractVector{CodeGraph}; kinds=(:function, :struct, :fn), path_prefix="", across_files=true)
+
+Report duplicate function/struct names across files or repos with exact locations.
+Returns NamedTuples `(name, kind, count, locations)` where each entry in `locations`
+is `(root, file, line, location, kind)`.
+"""
+function find_duplicates(gs::AbstractVector{CodeGraph};
+                         kinds=(:function, :struct, :fn),
+                         path_prefix::AbstractString="",
+                         across_files::Bool=true)
+    kind_set = Set{Symbol}(kinds)
+    prefix = _norm_relpath(path_prefix)
+    Loc = NamedTuple{(:root, :file, :line, :location, :kind), Tuple{String, String, Int, String, Symbol}}
+    groups = Dict{Tuple{Symbol, String}, Vector{Loc}}()
+    for g in gs
+        for (path, e) in g.files
+            _prefix_match(path, prefix) || continue
+            norm_path = _norm_relpath(path)
+            for d in e.definitions
+                d.kind in kind_set || continue
+                cat = _dup_kind_category(d.kind)
+                locs = get!(Vector{Loc}, groups, (cat, d.name))
+                push!(locs, (
+                    root=g.root,
+                    file=norm_path,
+                    line=d.line,
+                    location="$(norm_path):$(d.line)",
+                    kind=d.kind,
+                ))
+            end
+        end
+    end
+    out = NamedTuple{(:name, :kind, :count, :locations), Tuple{String, Symbol, Int, Vector{Loc}}}[]
+    for ((cat, name), locs) in groups
+        sort!(locs; by=l -> (l.root, l.file, l.line))
+        n_distinct = across_files ? length(unique((l.root, l.file) for l in locs)) : length(locs)
+        n_distinct > 1 || continue
+        push!(out, (name=name, kind=cat, count=length(locs), locations=locs))
+    end
+    return sort!(out; by=t -> (-t.count, string(t.kind), t.name))
+end
+
+find_duplicates(g::CodeGraph; kwargs...) = find_duplicates(CodeGraph[g]; kwargs...)
+
+const _PHAROS_HELP_TEXT = """
+Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, WGSL)
+
+1. Binding & Inspecting Graphs
+  Palette.codegraph(root=active)   / Api.codegraph(...)   Build or incrementally refresh CodeGraph.
+  Palette.codegraph!(root)         / Api.codegraph!(root) Bind external worktree/repo as active default graph.
+  Palette.codegraph!(nothing)                             Reset active graph root back to WORKSPACE_ROOT[].
+  Pharos.refresh!(g; files=nothing, full=false)           Re-scan changed files only (stamp + SHA-256 + git).
+  Pharos.summary(target=nothing; max_files=50)            Compact overview: (root, file_count, symbol_count, files).
+  Pharos.digest(g)                                        SHA-256 over sorted path + file hashes.
+  Pharos.source_files(root)                               Sorted tracked + untracked source paths under root.
+
+2. Querying Definitions, Callers & References
+  Api.definitions(name; graph=nothing, root=nothing, path_prefix="", match=:exact)
+  Api.callers(name; graph=nothing, root=nothing, path_prefix="", match=:exact)
+  Api.references(name; graph=nothing, root=nothing, path_prefix="", match=:exact, kind=nothing, exts=nothing)
+      Index & query field accesses (`.rev_full`, `x.field`) and symbol/call reads with file/line/context.
+      Prefixing with `.` (e.g. `".rev_full"`) restricts to `:field` accesses.
+  Api.grep_defs(pattern; graph=nothing, root=nothing, path_prefix="", exts=nothing, ignorecase=false, match=:substring)
+      Structured `(file, line, kind, name)` search across Julia/Python/Rust/WGSL.
+
+3. Julia Hygiene Auditors
+  Pharos.audit_structs(g; path_prefix="") / Api.audit_structs(; graph=nothing, root=nothing, path_prefix="")
+      Flag untyped fields, `Any`, `Union{Nothing, Any}`, abstract containers (`Vector{Any}`, `Dict{String, Any}`,
+      `Vector{Real}`), and bare abstract fields (`NamedTuple`, `AbstractVector`) with `file:line`, struct, signature.
+  Pharos.find_duplicates(gs; kinds=(:function, :struct, :fn), path_prefix="", across_files=true)
+      Report duplicate function/struct names across files in one `CodeGraph` or across `Vector{CodeGraph}`.
+
+4. `FileEntry` Fields (`g.files[relpath]`)
+  path::String                      Relative path from `g.root` (forward slashes)
+  language::Symbol                  :julia | :python | :rust | :wgsl
+  sha256::String                    Hex SHA-256 of indexed file contents
+  stamp::NTuple{3,Float64}          (mtime, size, inode) skip-stamp
+  approximate::Bool                 false for AST-parsed (Julia, Python ast); true for line/regex scanners
+  definitions::Vector{Definition}   Definition(name, kind, line)
+  calls::Vector{Call}               Call(caller, callee, line)
+  references::Vector{Reference}     Reference(enclosing, name, kind, line, target)
+  includes::Vector{String}          Resolved include(...) paths (folds joinpath(@__DIR__, ...))
+  imports::Vector{String}           using / import / use module paths
+  struct_fields::Vector{StructFieldInfo}  Extracted Julia struct fields for `audit_structs`
+  error::Union{Nothing,String}      Parse error summary, or `nothing`
+
+5. On-Disk Persistence
+  Pharos.save_index(g, path=...) / Pharos.load_index(path) / Pharos.load_or_build(root)
+"""
+
+help() = _PHAROS_HELP_TEXT
 
 function _norm_ext_token(x)
     s = lowercase(strip(String(x)))
@@ -798,24 +1104,32 @@ end
 mutable struct JState
     defs::Vector{Definition}
     calls::Vector{Call}
+    refs::Vector{Reference}
     includes::Vector{String}
     imports::Vector{String}
+    struct_fields::Vector{StructFieldInfo}
     error::Union{Nothing,String}
 end
 
 function _julia_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float64})
-    st = JState(Definition[], Call[], String[], String[], nothing)
+    st = JState(Definition[], Call[], Reference[], String[], String[], StructFieldInfo[], nothing)
     try
         _jscan!(st, Meta.parseall(text; filename=rel), 1, "")
     catch e
         st.error = sprint(showerror, e)
     end
-    return FileEntry(rel, :julia, h, stamp, false, st.defs, st.calls, st.includes, st.imports, st.error)
+    return FileEntry(rel, :julia, h, stamp, false, st.defs, st.calls, st.refs, st.includes, st.imports, st.struct_fields, st.error)
 end
 
 # Scan x starting at `line`; return the line in effect after x.
 function _jscan!(st::JState, x, line::Int, encl::String)::Int
     x isa LineNumberNode && return x.line
+    if x isa Symbol
+        if x !== :_ && Base.isidentifier(x)
+            push!(st.refs, Reference(encl, string(x), :symbol, line, ""))
+        end
+        return line
+    end
     x isa Expr || return line
     a = x.args
     h = x.head
@@ -831,40 +1145,159 @@ function _jscan!(st::JState, x, line::Int, encl::String)::Int
     return line
 end
 
+function _expr_target(x)::String
+    x isa Symbol && return string(x)
+    d = _dotted(x)
+    d !== nothing && return d
+    if x isa Expr && x.head === :call && !isempty(x.args)
+        c = _callee_name(x.args[1])
+        c !== nothing && return c * "()"
+    end
+    return ""
+end
+
+function _scan_quote!(st::JState, x, line::Int, encl::String)::Int
+    x isa LineNumberNode && return x.line
+    x isa Expr || return line
+    if x.head === :$
+        for c in x.args
+            line = _jscan!(st, c, line, encl)
+        end
+        return line
+    end
+    for c in x.args
+        line = _scan_quote!(st, c, line, encl)
+    end
+    return line
+end
+
+function _scan_assign_lhs!(st::JState, lhs, line::Int, encl::String)::Int
+    lhs isa LineNumberNode && return lhs.line
+    lhs isa Symbol && return line
+    lhs isa Expr || return line
+    if lhs.head === :(::)
+        length(lhs.args) >= 2 && return _jscan!(st, lhs.args[end], line, encl)
+        return line
+    elseif lhs.head === :tuple || lhs.head === :parameters
+        for c in lhs.args
+            line = _scan_assign_lhs!(st, c, line, encl)
+        end
+        return line
+    elseif lhs.head === _DOT || lhs.head === :ref
+        return _jscan!(st, lhs, line, encl)
+    end
+    return line
+end
+
+function _scan_param!(st::JState, p, line::Int, encl::String)::Int
+    p isa LineNumberNode && return p.line
+    p isa Symbol && return line
+    p isa Expr || return line
+    if p.head === :(::)
+        length(p.args) >= 1 && return _jscan!(st, p.args[end], line, encl)
+        return line
+    elseif p.head === :kw && length(p.args) == 2
+        line = _scan_param!(st, p.args[1], line, encl)
+        return _jscan!(st, p.args[2], line, encl)
+    elseif p.head === :(=) && length(p.args) == 2
+        line = _scan_param!(st, p.args[1], line, encl)
+        return _jscan!(st, p.args[2], line, encl)
+    elseif p.head === :... && length(p.args) == 1
+        return _scan_param!(st, p.args[1], line, encl)
+    elseif p.head === :parameters || p.head === :tuple || p.head === :block
+        for c in p.args
+            line = _scan_param!(st, c, line, encl)
+        end
+        return line
+    end
+    return line
+end
+
+function _scan_sig_annotations!(st::JState, sig, line::Int, encl::String)::Int
+    while sig isa Expr && (sig.head === :where || sig.head === :(::)) && !isempty(sig.args)
+        if sig.head === :(::) && length(sig.args) >= 2
+            line = _jscan!(st, sig.args[2], line, encl)
+        elseif sig.head === :where
+            for c in sig.args[2:end]
+                if c isa Expr && (c.head === :<: || c.head === Symbol(">:")) && length(c.args) == 2
+                    line = _jscan!(st, c.args[2], line, encl)
+                end
+            end
+        end
+        sig = sig.args[1]
+    end
+    return line
+end
+
+function _scan_for_spec!(st::JState, spec, line::Int, encl::String)::Int
+    spec isa LineNumberNode && return spec.line
+    spec isa Expr || return line
+    if spec.head === :(=) && length(spec.args) == 2
+        return _jscan!(st, spec.args[2], line, encl)
+    elseif spec.head === :block
+        for c in spec.args
+            line = _scan_for_spec!(st, c, line, encl)
+        end
+        return line
+    end
+    return _jscan!(st, spec, line, encl)
+end
+
+function _scan_let_binds!(st::JState, binds, line::Int, encl::String)::Int
+    binds isa LineNumberNode && return binds.line
+    binds isa Symbol && return line
+    binds isa Expr || return line
+    if binds.head === :(=) && length(binds.args) == 2
+        return _jscan!(st, binds.args[2], line, encl)
+    elseif binds.head === :block
+        for c in binds.args
+            line = _scan_let_binds!(st, c, line, encl)
+        end
+        return line
+    end
+    return line
+end
+
 # Returns the new line, or nothing when the node is not handled here.
 function _jspecial!(st::JState, h::Symbol, a::Vector{Any}, line::Int, encl::String)
     if h === :function && !isempty(a)
         core = _sig_core(a[1])
         name = _def_name(core)
         name === nothing && return nothing
+        line = _scan_sig_annotations!(st, a[1], line, name)
         return _jdef!(st, :function, name, core, a[2:end], line, encl)
     elseif h === :(=) && length(a) == 2
         core = _sig_core(a[1])
         if core isa Expr && core.head === :call
             name = _def_name(core)
-            name === nothing || return _jdef!(st, :function, name, core, [a[2]], line, encl)
+            if name !== nothing
+                line = _scan_sig_annotations!(st, a[1], line, name)
+                return _jdef!(st, :function, name, core, [a[2]], line, encl)
+            end
         end
-        return nothing
+        line = _jscan!(st, a[2], line, encl)
+        return _scan_assign_lhs!(st, a[1], line, encl)
     elseif h === :macro && !isempty(a)
         core = _sig_core(a[1])
         name = _def_name(core)
         name === nothing && return nothing
         return _jdef!(st, :macro, "@" * name, core, a[2:end], line, encl)
     elseif h === :struct && length(a) == 3
-        name = _type_name(a[2])
-        name === nothing && return nothing
-        push!(st.defs, Definition(name, :struct, line))
-        return _jscan!(st, a[3], line, name)
+        return _jstruct!(st, a[2], a[3], line)
     elseif (h === :abstract || h === :primitive) && !isempty(a)
         name = _type_name(a[1])
         name === nothing && return nothing
         push!(st.defs, Definition(name, h, line))
+        _scan_type_header!(st, a[1], line, name)
         return line
-    elseif h === :const && length(a) == 1 && a[1] isa Expr && a[1].head === :(=) && length(a[1].args) == 2
-        for n in _const_names(a[1].args[1])
-            push!(st.defs, Definition(n, :const, line))
+    elseif h === :const && length(a) == 1
+        if a[1] isa Expr && a[1].head === :(=) && length(a[1].args) == 2
+            for n in _const_names(a[1].args[1])
+                push!(st.defs, Definition(n, :const, line))
+            end
+            return _jscan!(st, a[1].args[2], line, encl)
         end
-        return _jscan!(st, a[1].args[2], line, encl)
+        return line
     elseif h === :module && length(a) == 3 && a[2] isa Symbol
         name = string(a[2])
         push!(st.defs, Definition(name, :module, line))
@@ -875,19 +1308,85 @@ function _jspecial!(st::JState, h::Symbol, a::Vector{Any}, line::Int, encl::Stri
             line = _jscan!(st, a[1], line, encl)
         else
             push!(st.calls, Call(encl, name, line))
-            name == "include" && _jinclude!(st, a)
+            push!(st.refs, Reference(encl, name, :call, line, ""))
+            if a[1] isa Expr && a[1].head === _DOT && !isempty(a[1].args)
+                _jscan!(st, a[1].args[1], line, encl)
+            end
+            (name == "include" || endswith(name, ".include")) && _jinclude!(st, a)
+            if (name == "getproperty" || endswith(name, ".getproperty")) &&
+               length(a) >= 3 && a[3] isa QuoteNode && a[3].value isa Symbol
+                push!(st.refs, Reference(encl, string(a[3].value), :field, line, _expr_target(a[2])))
+            end
         end
         for c in a[2:end]
             line = _jscan!(st, c, line, encl)
         end
         return line
-    elseif h === _DOT && length(a) == 2 && a[2] isa Expr && a[2].head === :tuple
-        name = _callee_name(a[1])
-        name === nothing && return nothing
-        push!(st.calls, Call(encl, name, line))
-        for c in a[2].args
+    elseif h === _DOT && length(a) == 2
+        if a[2] isa Expr && a[2].head === :tuple
+            name = _callee_name(a[1])
+            name === nothing && return nothing
+            push!(st.calls, Call(encl, name, line))
+            push!(st.refs, Reference(encl, name, :call, line, ""))
+            if a[1] isa Expr && a[1].head === _DOT && !isempty(a[1].args)
+                _jscan!(st, a[1].args[1], line, encl)
+            end
+            for c in a[2].args
+                line = _jscan!(st, c, line, encl)
+            end
+            return line
+        elseif a[2] isa QuoteNode && a[2].value isa Symbol
+            line = _jscan!(st, a[1], line, encl)
+            push!(st.refs, Reference(encl, string(a[2].value), :field, line, _expr_target(a[1])))
+            return line
+        end
+        return nothing
+    elseif h === :kw && length(a) == 2
+        return _jscan!(st, a[2], line, encl)
+    elseif h === :tuple
+        for c in a
+            if c isa Expr && c.head === :(=) && length(c.args) == 2 && c.args[1] isa Symbol
+                line = _jscan!(st, c.args[2], line, encl)
+            else
+                line = _jscan!(st, c, line, encl)
+            end
+        end
+        return line
+    elseif h === :-> && length(a) == 2
+        line = _scan_param!(st, a[1], line, encl)
+        return _jscan!(st, a[2], line, encl)
+    elseif h === :for && length(a) == 2
+        line = _scan_for_spec!(st, a[1], line, encl)
+        return _jscan!(st, a[2], line, encl)
+    elseif h === :let && length(a) == 2
+        line = _scan_let_binds!(st, a[1], line, encl)
+        return _jscan!(st, a[2], line, encl)
+    elseif h === :try && !isempty(a)
+        line = _jscan!(st, a[1], line, encl)
+        for i in 3:length(a)
+            line = _jscan!(st, a[i], line, encl)
+        end
+        return line
+    elseif h === :quote
+        for c in a
+            line = _scan_quote!(st, c, line, encl)
+        end
+        return line
+    elseif h === :macrocall && !isempty(a)
+        mname = _dotted(a[1])
+        if mname !== nothing && mname != "@doc"
+            push!(st.refs, Reference(encl, mname, :macro, line, ""))
+        end
+        for c in a[2:end]
             line = _jscan!(st, c, line, encl)
         end
+        return line
+    elseif h === :local || h === :global
+        for c in a
+            c isa Expr && (line = _jscan!(st, c, line, encl))
+        end
+        return line
+    elseif h === :export || h === :public
         return line
     elseif h === :using || h === :import
         for c in a
@@ -903,7 +1402,7 @@ function _jdef!(st::JState, kind::Symbol, name::String, core, rest, line::Int, e
     push!(st.defs, Definition(name, kind, line))
     if core isa Expr && core.head === :call
         for c in core.args[2:end]
-            line = _jscan!(st, c, line, name)
+            line = _scan_param!(st, c, line, name)
         end
     end
     for r in rest
@@ -912,8 +1411,247 @@ function _jdef!(st::JState, kind::Symbol, name::String, core, rest, line::Int, e
     return line
 end
 
+function _type_param_names(hdr)
+    params = Set{Symbol}()
+    x = hdr
+    while x isa Expr && x.head === :<: && !isempty(x.args)
+        x = x.args[1]
+    end
+    if x isa Expr && x.head === :curly
+        for arg in x.args[2:end]
+            if arg isa Symbol
+                push!(params, arg)
+            elseif arg isa Expr && arg.head === :<: && !isempty(arg.args) && arg.args[1] isa Symbol
+                push!(params, arg.args[1])
+            end
+        end
+    end
+    return params
+end
+
+function _scan_type_header!(st::JState, hdr, line::Int, encl::String)
+    x = hdr
+    while x isa Expr && x.head === :<: && length(x.args) == 2
+        _jscan!(st, x.args[2], line, encl)
+        x = x.args[1]
+    end
+    if x isa Expr && x.head === :curly
+        for arg in x.args[2:end]
+            if arg isa Expr && arg.head === :<: && length(arg.args) == 2
+                _jscan!(st, arg.args[2], line, encl)
+            end
+        end
+    end
+end
+
+function _lookup_base_type(sym::Symbol)
+    for mod in (Core, Base)
+        if isdefined(mod, sym)
+            v = getfield(mod, sym)
+            (v isa Type) && return v
+        end
+    end
+    return nothing
+end
+
+function _format_type_expr(x)::String
+    x isa Symbol && return string(x)
+    if x isa Expr && x.head === :curly && !isempty(x.args)
+        return _format_type_expr(x.args[1]) * "{" * join((_format_type_expr(c) for c in x.args[2:end]), ", ") * "}"
+    elseif x isa Expr && x.head === _DOT && length(x.args) == 2
+        d = _dotted(x)
+        d !== nothing && return d
+    end
+    return string(x)
+end
+
+function _classify_field_type(texpr, type_params::Set{Symbol})::Tuple{Union{Nothing, Symbol}, Vector{String}}
+    if texpr isa Symbol
+        texpr in type_params && return (nothing, String[])
+        texpr === :Any && return (:any, String[])
+        t = _lookup_base_type(texpr)
+        if t !== nothing
+            return isconcretetype(t) ? (nothing, String[]) : (:bare_abstract, String[])
+        end
+        return (nothing, String[string(texpr)])
+    elseif texpr isa Expr && texpr.head === _DOT
+        qname = _dotted(texpr)
+        if qname == "Core.Any" || qname == "Base.Any"
+            return (:any, String[])
+        elseif qname !== nothing && (startswith(qname, "Base.") || startswith(qname, "Core."))
+            tail = Symbol(_unqualified_tail(qname))
+            t = _lookup_base_type(tail)
+            t !== nothing && return (isconcretetype(t) ? (nothing, String[]) : (:bare_abstract, String[]))
+            return (nothing, String[])
+        elseif qname !== nothing
+            return (nothing, String[String(_unqualified_tail(qname))])
+        end
+        return (nothing, String[])
+    elseif texpr isa Expr && texpr.head === :curly && !isempty(texpr.args)
+        head_expr = texpr.args[1]
+        head_sym = head_expr isa Symbol ? head_expr :
+                   (head_expr isa Expr && head_expr.head === _DOT && _dotted(head_expr) !== nothing ?
+                    Symbol(_unqualified_tail(_dotted(head_expr))) : nothing)
+        if head_sym === :Union
+            has_any = false
+            has_abs = false
+            asyms = String[]
+            for arg in texpr.args[2:end]
+                iss, syms = _classify_field_type(arg, type_params)
+                iss === :any && (has_any = true)
+                iss !== nothing && iss !== :any && (has_abs = true)
+                append!(asyms, syms)
+            end
+            has_any && return (:union_any, asyms)
+            has_abs && return (:abstract_container, asyms)
+            return (nothing, asyms)
+        end
+        if head_sym !== nothing
+            ht = _lookup_base_type(head_sym)
+            if ht !== nothing && isabstracttype(Base.unwrap_unionall(ht))
+                return (:bare_abstract, String[])
+            end
+        end
+        container_issue = nothing
+        asyms = String[]
+        if head_sym !== nothing && _lookup_base_type(head_sym) === nothing && !(head_sym in type_params)
+            push!(asyms, string(head_sym))
+        end
+        for arg in texpr.args[2:end]
+            if arg isa Integer || arg isa QuoteNode || (arg isa Symbol && arg in type_params)
+                continue
+            elseif arg isa Expr && arg.head === :tuple && all(x -> x isa QuoteNode, arg.args)
+                continue
+            elseif arg isa Expr && (arg.head === :<: || arg.head === Symbol(">:"))
+                container_issue === nothing && (container_issue = :abstract_container)
+                continue
+            else
+                iss, syms = _classify_field_type(arg, type_params)
+                append!(asyms, syms)
+                iss !== nothing && container_issue === nothing && (container_issue = :abstract_container)
+            end
+        end
+        return (container_issue, asyms)
+    elseif texpr isa Expr && (texpr.head === :where || texpr.head === :<: || texpr.head === Symbol(">:"))
+        return (:abstract_container, String[])
+    end
+    return (nothing, String[])
+end
+
+function _jstruct!(st::JState, hdr, body, line::Int)::Int
+    sname = _type_name(hdr)
+    sname === nothing && return _jscan!(st, body, line, "")
+    push!(st.defs, Definition(sname, :struct, line))
+    _scan_type_header!(st, hdr, line, sname)
+    type_params = _type_param_names(hdr)
+    body isa Expr && body.head === :block || return _jscan!(st, body, line, sname)
+    cur_line = line
+    for raw_item in body.args
+        if raw_item isa LineNumberNode
+            cur_line = raw_item.line
+            continue
+        elseif raw_item isa String
+            continue
+        end
+        item = raw_item
+        if item isa Expr && item.head === :macrocall && length(item.args) >= 4 &&
+           (_dotted(item.args[1]) == "@doc" || (item.args[1] isa GlobalRef && item.args[1].name === Symbol("@doc")))
+            item.args[2] isa LineNumberNode && (cur_line = item.args[2].line)
+            item = item.args[end]
+        end
+        is_const = false
+        if item isa Expr && item.head === :const && length(item.args) == 1
+            is_const = true
+            item = item.args[1]
+        end
+        if item isa Symbol
+            sig = (is_const ? "const " : "") * string(item)
+            push!(st.struct_fields, StructFieldInfo(sname, string(item), sig, cur_line, :untyped, "", String[]))
+        elseif item isa Expr && item.head === :(::) && length(item.args) == 2 && item.args[1] isa Symbol
+            fname = string(item.args[1])
+            texpr = item.args[2]
+            tstr = _format_type_expr(texpr)
+            sig = (is_const ? "const " : "") * fname * "::" * tstr
+            issue, tsyms = _classify_field_type(texpr, type_params)
+            push!(st.struct_fields, StructFieldInfo(sname, fname, sig, cur_line, issue, tstr, tsyms))
+            cur_line = _jscan!(st, texpr, cur_line, sname)
+        else
+            cur_line = _jscan!(st, raw_item, cur_line, sname)
+        end
+    end
+    return cur_line
+end
+
+_is_dir_macro(x) = x isa Expr && x.head === :macrocall && !isempty(x.args) &&
+    (x.args[1] === Symbol("@__DIR__") ||
+     (x.args[1] isa GlobalRef && x.args[1].name === Symbol("@__DIR__")) ||
+     (x.args[1] isa Expr && x.args[1].head === _DOT && length(x.args[1].args) == 2 &&
+      x.args[1].args[2] == QuoteNode(Symbol("@__DIR__"))))
+
+function _fold_path_parts(ex)::Union{Nothing, Tuple{Bool, Vector{String}}}
+    if ex isa String
+        isempty(ex) && return nothing
+        parts = String[String(p) for p in split(replace(ex, '\\' => '/'), '/') if !isempty(p)]
+        return (false, parts)
+    elseif _is_dir_macro(ex)
+        return (true, String[])
+    elseif ex isa Expr && ex.head === :call && !isempty(ex.args)
+        fn = _callee_name(ex.args[1])
+        fn === nothing && return nothing
+        if (fn == "dirname" || endswith(fn, ".dirname")) && length(ex.args) == 2
+            sub = _fold_path_parts(ex.args[2])
+            sub === nothing && return nothing
+            anch, parts = sub
+            if isempty(parts)
+                return anch ? (true, String[".."]) : nothing
+            end
+            pop!(parts)
+            return (anch, parts)
+        elseif (fn == "normpath" || fn == "abspath" || endswith(fn, ".normpath") || endswith(fn, ".abspath")) && length(ex.args) == 2
+            return _fold_path_parts(ex.args[2])
+        elseif (fn == "joinpath" || endswith(fn, ".joinpath")) && length(ex.args) >= 2
+            parts = String[]
+            anchored = false
+            for (idx, arg) in enumerate(ex.args[2:end])
+                sub = _fold_path_parts(arg)
+                sub === nothing && return nothing
+                arg_anch, arg_parts = sub
+                if idx == 1 && arg_anch
+                    anchored = true
+                elseif arg_anch
+                    return nothing
+                end
+                append!(parts, arg_parts)
+            end
+            return (anchored, parts)
+        end
+    end
+    return nothing
+end
+
+function _const_fold_include_path(ex)::Union{Nothing, String}
+    ex isa String && return (isempty(ex) ? nothing : ex)
+    res = _fold_path_parts(ex)
+    res === nothing && return nothing
+    _, parts = res
+    isempty(parts) && return nothing
+    norm = String[]
+    for p in parts
+        p == "." && continue
+        if p == ".." && !isempty(norm) && norm[end] != ".."
+            pop!(norm)
+        else
+            push!(norm, p)
+        end
+    end
+    isempty(norm) && return nothing
+    return join(norm, "/")
+end
+
 function _jinclude!(st::JState, a::Vector{Any})
-    length(a) in (2, 3) && a[end] isa String && push!(st.includes, a[end])
+    length(a) in (2, 3) || return
+    p = _const_fold_include_path(a[end])
+    p === nothing || push!(st.includes, p)
 end
 
 # Strip where clauses and return annotations down to the signature core.
@@ -971,7 +1709,7 @@ end
 # Python: one python3 -I subprocess per refresh, falling back to a regex scan.
 
 # stdin: one absolute path per line. stdout: "<index>\tD\tname\tkind\tline",
-# "<index>\tI\tmodule" or "<index>\tE\tmessage" lines.
+# "<index>\tR\tenclosing\tname\tkind\tline\ttarget", "<index>\tI\tmodule" or "<index>\tE\tmessage".
 const _PY_SCRIPT = """
 import ast, sys
 
@@ -979,16 +1717,41 @@ paths = sys.stdin.read().split('\\n')
 w = sys.stdout.write
 fn_types = (ast.FunctionDef, ast.AsyncFunctionDef)
 
+def attr_target(val):
+    parts = []
+    cur = val
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return '.'.join(reversed(parts))
+    return ''
+
+def scan_expr(node, encl, i, out):
+    for sub in ast.walk(node):
+        st = type(sub)
+        if st is ast.Attribute:
+            tgt = attr_target(sub.value)
+            out.append(f"{i}\\tR\\t{encl}\\t{sub.attr}\\tfield\\t{sub.lineno}\\t{tgt}\\n")
+        elif st is ast.Name and isinstance(sub.ctx, ast.Load):
+            out.append(f"{i}\\tR\\t{encl}\\t{sub.id}\\tsymbol\\t{sub.lineno}\\t\\n")
+
 def scan_stmts(stmts, prefix, i, out):
+    encl = prefix[:-1] if prefix.endswith('.') else prefix
     for st in stmts:
         t = type(st)
         if t in fn_types:
             name = prefix + st.name
             out.append(f"{i}\\tD\\t{name}\\tfunction\\t{st.lineno}\\n")
+            for dec in st.decorator_list:
+                scan_expr(dec, encl, i, out)
             scan_stmts(st.body, name + ".", i, out)
         elif t is ast.ClassDef:
             name = prefix + st.name
             out.append(f"{i}\\tD\\t{name}\\tclass\\t{st.lineno}\\n")
+            for b in st.bases:
+                scan_expr(b, encl, i, out)
             scan_stmts(st.body, name + ".", i, out)
         elif t is ast.Import:
             for a in st.names:
@@ -996,6 +1759,10 @@ def scan_stmts(stmts, prefix, i, out):
         elif t is ast.ImportFrom:
             out.append(f"{i}\\tI\\t{'.' * st.level + (st.module or '')}\\n")
         elif t is ast.If or t is ast.While or t is ast.For or t is ast.AsyncFor:
+            if hasattr(st, 'test'):
+                scan_expr(st.test, encl, i, out)
+            if hasattr(st, 'iter'):
+                scan_expr(st.iter, encl, i, out)
             scan_stmts(st.body, prefix, i, out)
             st.orelse and scan_stmts(st.orelse, prefix, i, out)
         elif t is ast.Try or t is getattr(ast, 'TryStar', ast.Try):
@@ -1005,10 +1772,15 @@ def scan_stmts(stmts, prefix, i, out):
             st.orelse and scan_stmts(st.orelse, prefix, i, out)
             st.finalbody and scan_stmts(st.finalbody, prefix, i, out)
         elif t is ast.With or t is ast.AsyncWith:
+            for item in st.items:
+                scan_expr(item.context_expr, encl, i, out)
             scan_stmts(st.body, prefix, i, out)
         elif hasattr(ast, 'Match') and t is ast.Match:
+            scan_expr(st.subject, encl, i, out)
             for c in st.cases:
                 scan_stmts(c.body, prefix, i, out)
+        else:
+            scan_expr(st, encl, i, out)
 
 for i, p in enumerate(paths):
     if not p:
@@ -1044,15 +1816,17 @@ function _python_extract(abs_paths::Vector{String})
     wait(proc)
     close(timer)
     success(proc) || return nothing
-    recs = [(Definition[], String[], Ref{Union{Nothing,String}}(nothing)) for _ in abs_paths]
+    recs = [(Definition[], Reference[], String[], Ref{Union{Nothing,String}}(nothing)) for _ in abs_paths]
     for line in eachsplit(out, '\n'; keepempty=false)
         f = split(line, '\t')
         length(f) >= 3 || continue
         idx = parse(Int, f[1]) + 1
         1 <= idx <= length(recs) || continue
-        defs, imports, err = recs[idx]
+        defs, refs, imports, err = recs[idx]
         if f[2] == "D" && length(f) >= 5
             push!(defs, Definition(f[3], Symbol(f[4]), parse(Int, f[5])))
+        elseif f[2] == "R" && length(f) >= 7
+            push!(refs, Reference(f[3], f[4], Symbol(f[5]), parse(Int, f[6]), f[7]))
         elseif f[2] == "I"
             push!(imports, f[3])
         elseif f[2] == "E"
@@ -1062,8 +1836,8 @@ function _python_extract(abs_paths::Vector{String})
     return recs
 end
 
-_python_entry(rel::String, (defs, imports, err), h::String, stamp::NTuple{3,Float64}) =
-    FileEntry(rel, :python, h, stamp, false, defs, Call[], String[], imports, err[])
+_python_entry(rel::String, (defs, refs, imports, err), h::String, stamp::NTuple{3,Float64}) =
+    FileEntry(rel, :python, h, stamp, false, defs, Call[], refs, String[], imports, StructFieldInfo[], err[])
 
 const _PY_DEF = r"^\s*(async\s+)?def\s+(\w+)"
 const _PY_CLASS = r"^\s*class\s+(\w+)"
@@ -1080,7 +1854,7 @@ function _python_regex_entry(rel::String, text::String, h::String, stamp::NTuple
         end
         (m = match(_PY_IMPORT, line)) !== nothing && push!(imports, String(m.captures[1]))
     end
-    return FileEntry(rel, :python, h, stamp, true, defs, Call[], String[], imports, nothing)
+    return FileEntry(rel, :python, h, stamp, true, defs, Call[], Reference[], String[], imports, StructFieldInfo[], nothing)
 end
 
 # Shared comment stripper (// and nested /* ... */) preserving line numbers 1-to-1.
@@ -1259,8 +2033,11 @@ const _RS_USE = r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);"
 const _RS_KIND = Dict("fn" => :fn, "struct" => :struct, "union" => :struct, "enum" => :enum,
     "trait" => :trait, "mod" => :mod, "type" => :type, "const" => :const, "static" => :static)
 
+const _DOT_FIELD_SCAN = r"(?<![0-9.])([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
+
 function _rust_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float64})
     defs = Definition[]
+    refs = Reference[]
     imports = String[]
     cleaned = _strip_c_comments(text; support_strings=true)
     for (i, raw_line) in enumerate(split(cleaned, '\n'))
@@ -1274,8 +2051,11 @@ function _rust_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float
             push!(defs, Definition(String(m.captures[1]), :macro, i))
         end
         (m = match(_RS_USE, line)) !== nothing && push!(imports, strip(String(m.captures[1])))
+        for fm in eachmatch(_DOT_FIELD_SCAN, replace(raw_line, r"\"(?:\\.|[^\"\\])*\"" => "\"\""))
+            push!(refs, Reference("", String(fm.captures[2]), :field, i, String(fm.captures[1])))
+        end
     end
-    return FileEntry(rel, :rust, h, stamp, true, defs, Call[], String[], imports, nothing)
+    return FileEntry(rel, :rust, h, stamp, true, defs, Call[], refs, String[], imports, StructFieldInfo[], nothing)
 end
 
 # WGSL: module-scope extraction with nested comment, attribute, and brace-depth tracking.
@@ -1308,11 +2088,15 @@ const _WGSL_KIND = Dict(
 
 function _wgsl_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float64})
     defs = Definition[]
+    refs = Reference[]
     cleaned = _strip_c_comments(text; support_strings=false)
     brace_depth = 0
     for (i, raw_line) in enumerate(split(cleaned, '\n'))
         start_depth = brace_depth
         brace_depth = max(0, brace_depth + count(==('{'), raw_line) - count(==('}'), raw_line))
+        for fm in eachmatch(_DOT_FIELD_SCAN, raw_line)
+            push!(refs, Reference("", String(fm.captures[2]), :field, i, String(fm.captures[1])))
+        end
         start_depth == 0 || continue
         line = _strip_wgsl_attrs(raw_line)
         isempty(line) && continue
@@ -1320,7 +2104,7 @@ function _wgsl_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float
             push!(defs, Definition(String(m.captures[2]), _WGSL_KIND[String(m.captures[1])], i))
         end
     end
-    return FileEntry(rel, :wgsl, h, stamp, true, defs, Call[], String[], String[], nothing)
+    return FileEntry(rel, :wgsl, h, stamp, true, defs, Call[], refs, String[], String[], StructFieldInfo[], nothing)
 end
 
 end # module Pharos

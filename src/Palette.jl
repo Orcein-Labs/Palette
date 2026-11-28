@@ -922,18 +922,26 @@ xray(n::Integer) = Palette.xray(n)
 context!(name; kw...) = Palette.context!(name; kw...)
 reference!(f, sig::Type{<:Tuple}, impl) = Palette.reference!(f, sig, impl)
 references() = Palette.references()
+references(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kind::Union{Nothing, Symbol}=nothing, exts=nothing, kwargs...) =
+    Palette.references(name; graph, root, match, kind, exts, kwargs...)
 forget_reference!(f, sig::Type{<:Tuple}) = Palette.forget_reference!(f, sig)
 promote(name::Symbol; doc::Union{Nothing, AbstractString}=nothing) = Palette.promote_tool(name; doc)
 tools() = Palette.tool_index()
 trust(name::Symbol) = Palette.trust_request(name)
 codegraph(root::AbstractString=Palette.default_codegraph_root()) = Palette.codegraph(root)
 codegraph!(root::Union{Nothing, AbstractString}) = Palette.codegraph!(root)
+codegraph!() = Palette.codegraph!()
 definitions(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kwargs...) =
     Palette.definitions(name; graph, root, match, kwargs...)
 callers(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kwargs...) =
     Palette.callers(name; graph, root, match, kwargs...)
 grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root::Union{Nothing, AbstractString}=nothing, exts=nothing, kwargs...) =
     Palette.grep_defs(pattern; graph, path_prefix, root, exts, kwargs...)
+audit_structs(; graph=nothing, root::Union{Nothing, AbstractString}=nothing, path_prefix::AbstractString="") =
+    Palette.audit_structs(; graph, root, path_prefix)
+find_duplicates(; graph=nothing, root::Union{Nothing, AbstractString}=nothing, kwargs...) =
+    Palette.find_duplicates(; graph, root, kwargs...)
+help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing) = Palette.help(topic)
 bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, dims::Tuple{Vararg{Integer}}; offset::Integer=0) where {T} =
     Palette.bind_mmap(name, path, T, dims; offset)
 bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, len::Integer; offset::Integer=0) where {T} =
@@ -3811,7 +3819,7 @@ export demo_setup, run_demo
 export execute, mean
 export request_capability
 export host_request, runtime
-export Api, Pharos, codegraph, codegraph!, definitions, callers, grep_defs
+export Api, Pharos, codegraph, codegraph!, definitions, callers, grep_defs, audit_structs, find_duplicates
 export bind_mmap, eval_isolated, depot_mode, enable_shared_depot!
 export reload_methods!, sync_kernel_modules_to_main!, pin_cache!, get_cache, cache_get!, clear_cache!, bench, @bench
 export pin, unpin, pinned, map_budgeted
