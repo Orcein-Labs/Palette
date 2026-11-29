@@ -3,7 +3,7 @@ module Pharos
 using SHA
 using Serialization
 
-export CodeGraph, refresh!, definitions, callers, references, grep_defs, digest, source_files,
+export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
        Reference, StructFieldInfo
 
@@ -267,8 +267,29 @@ function CodeGraph(root::AbstractString; files=nothing)
     return refresh!(g; files=files)
 end
 
+const _LAST_GRAPH = Ref{Union{Nothing, CodeGraph}}(nothing)
+
 "Re-scan changed files. Unchanged stamps are skipped, touched files are re-hashed, and only changed bytes are parsed."
 function refresh!(g::CodeGraph; files=nothing, full::Bool=false)
+    _LAST_GRAPH[] = g
+    return _refresh!(g; files, full)
+end
+
+"Refresh the active or last CodeGraph (or build one for the active workspace root)."
+function refresh!(; files=nothing, full::Bool=false)
+    m = @__MODULE__
+    p = parentmodule(m)
+    if p !== m && isdefined(p, :refresh_active_codegraph!)
+        return p.refresh_active_codegraph!(; files, full)
+    end
+    g = _LAST_GRAPH[]
+    if g === nothing
+        return CodeGraph(_default_summary_root(); files)
+    end
+    return refresh!(g; files, full)
+end
+
+function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
     t0 = time()
 
     # -------------------------------------------------------------
@@ -532,6 +553,25 @@ function callers(g::CodeGraph, name::Union{AbstractString, Symbol}; path_prefix:
     return sort!(out; by=t -> (t[1], t[2].line))
 end
 
+"""
+    locate(g::CodeGraph, name; path_prefix="", match=:exact) -> Vector{String}
+
+Return sorted `abs_path:line` strings resolved against `g.root` for every
+definition matching `name`.
+"""
+function locate(g::CodeGraph, name::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact)
+    out = String[]
+    seen = Set{String}()
+    for (rel, d) in definitions(g, name; path_prefix, match)
+        abs_p = normpath(joinpath(g.root, rel))
+        loc = string(abs_p, ':', d.line)
+        loc in seen && continue
+        push!(seen, loc)
+        push!(out, loc)
+    end
+    return out
+end
+
 function _read_context_line(g::CodeGraph, path::String, line::Int, fallback::String,
                             cache::Dict{String, Vector{String}})
     lines = get!(cache, path) do
@@ -708,13 +748,15 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
   Palette.codegraph!(root)         / Api.codegraph!(root) Bind external worktree/repo as active default graph.
   Palette.codegraph!(nothing)                             Reset active graph root back to WORKSPACE_ROOT[].
   Pharos.refresh!(g; files=nothing, full=false)           Re-scan changed files only (stamp + SHA-256 + git).
+  Pharos.refresh!()                                       Refresh active or last CodeGraph.
   Pharos.summary(target=nothing; max_files=50)            Compact overview: (root, file_count, symbol_count, files).
   Pharos.digest(g)                                        SHA-256 over sorted path + file hashes.
   Pharos.source_files(root)                               Sorted tracked + untracked source paths under root.
 
 2. Querying Definitions, Callers & References
-  Api.definitions(name; graph=nothing, root=nothing, path_prefix="", match=:exact)
-  Api.callers(name; graph=nothing, root=nothing, path_prefix="", match=:exact)
+  Api.definitions(name; graph=nothing, root=nothing, path_prefix="", match=:exact)  # also (g, name)
+  Api.callers(name; graph=nothing, root=nothing, path_prefix="", match=:exact)      # also (g, name)
+  Api.locate(name; graph=nothing, root=nothing, path_prefix="", match=:exact)       # abs_path:line via g.root
   Api.references(name; graph=nothing, root=nothing, path_prefix="", match=:exact, kind=nothing, exts=nothing)
       Index & query field accesses (`.rev_full`, `x.field`) and symbol/call reads with file/line/context.
       Prefixing with `.` (e.g. `".rev_full"`) restricts to `:field` accesses.

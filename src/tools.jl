@@ -360,8 +360,51 @@ end
 const CODE_GRAPHS = Dict{String, Pharos.CodeGraph}()
 const MAX_CODE_GRAPHS = 4
 const ACTIVE_CODEGRAPH_ROOT = Ref{Union{Nothing, String}}(nothing)
+const LAST_CODEGRAPH_ROOT = Ref{Union{Nothing, String}}(nothing)
 
-default_codegraph_root() = something(ACTIVE_CODEGRAPH_ROOT[], WORKSPACE_ROOT[])
+function default_codegraph_root()
+    active = ACTIVE_CODEGRAPH_ROOT[]
+    active !== nothing && return active
+    ws = WORKSPACE_ROOT[]
+    return isempty(ws) ? pwd() : ws
+end
+
+function _evict_codegraphs!()
+    keep = Set{String}()
+    ACTIVE_CODEGRAPH_ROOT[] !== nothing && push!(keep, ACTIVE_CODEGRAPH_ROOT[])
+    LAST_CODEGRAPH_ROOT[] !== nothing && push!(keep, LAST_CODEGRAPH_ROOT[])
+    !isempty(WORKSPACE_ROOT[]) && isdir(WORKSPACE_ROOT[]) && push!(keep, String(Pharos._normroot(WORKSPACE_ROOT[])))
+    filter!(kv -> kv.first in keep, CODE_GRAPHS)
+    if length(CODE_GRAPHS) >= MAX_CODE_GRAPHS
+        empty!(CODE_GRAPHS)
+    end
+    return nothing
+end
+
+function _load_codegraph!(root::AbstractString; files=nothing, full::Bool=false)
+    key = String(Pharos._normroot(root))
+    isdir(key) || error("$key is not a directory")
+    g = get(CODE_GRAPHS, key, nothing)
+    if g === nothing
+        length(CODE_GRAPHS) >= MAX_CODE_GRAPHS && _evict_codegraphs!()
+        g = CODE_GRAPHS[key] = Pharos.CodeGraph(key; files)
+    else
+        Pharos.refresh!(g; files, full)
+    end
+    return g, key
+end
+
+function _cite_codegraph!(g::Pharos.CodeGraph, key::AbstractString)
+    key_str = String(key)
+    costs = get(TURN_COSTS, next_call(), nothing)
+    if costs !== nothing
+        cited = get!(Vector{Dict{String, Any}}, costs, "codegraph")
+        filter!(c -> c["root"] != key_str, cited)
+        push!(cited, Dict{String, Any}("root" => key_str, "digest" => Pharos.digest(g), "files" => length(g.files),
+                                       "reparsed_paths" => copy(g.last["reparsed_paths"]), "seconds" => g.last["seconds"]))
+    end
+    return g
+end
 
 """
     codegraph(root = active_root_or_workspace) -> Pharos.CodeGraph
@@ -371,23 +414,19 @@ WGSL files under `root`, brought up to date first. The call's X-Ray cites the
 graph's digest and which files were parsed again.
 """
 function codegraph(root::AbstractString=default_codegraph_root())
-    key = Pharos._normroot(root)
-    isdir(key) || error("$key is not a directory")
-    g = get(CODE_GRAPHS, key, nothing)
-    if g === nothing
-        length(CODE_GRAPHS) >= MAX_CODE_GRAPHS && empty!(CODE_GRAPHS)
-        g = CODE_GRAPHS[key] = Pharos.CodeGraph(key)
-    else
-        Pharos.refresh!(g)
-    end
-    costs = get(TURN_COSTS, next_call(), nothing)
-    if costs !== nothing
-        cited = get!(Vector{Dict{String, Any}}, costs, "codegraph")
-        filter!(c -> c["root"] != key, cited)
-        push!(cited, Dict{String, Any}("root" => key, "digest" => Pharos.digest(g), "files" => length(g.files),
-                                       "reparsed_paths" => copy(g.last["reparsed_paths"]), "seconds" => g.last["seconds"]))
-    end
-    return g
+    g, key = _load_codegraph!(root)
+    LAST_CODEGRAPH_ROOT[] = key
+    return _cite_codegraph!(g, key)
+end
+
+codegraph(g::Pharos.CodeGraph) = (Pharos.refresh!(g); g)
+
+codegraphs() = sort!(collect(keys(CODE_GRAPHS)))
+
+function refresh_active_codegraph!(; files=nothing, full::Bool=false)
+    target = something(ACTIVE_CODEGRAPH_ROOT[], LAST_CODEGRAPH_ROOT[], default_codegraph_root())
+    g, key = _load_codegraph!(target; files, full)
+    return _cite_codegraph!(g, key)
 end
 
 """
@@ -399,7 +438,7 @@ in `open` workspaces whose default workspace directory is separate from the
 target repository), or pass `nothing` to reset back to `WORKSPACE_ROOT[]`.
 """
 function codegraph!(root::AbstractString)
-    key = Pharos._normroot(root)
+    key = String(Pharos._normroot(root))
     isdir(key) || error("$key is not a directory")
     ACTIVE_CODEGRAPH_ROOT[] = key
     return codegraph(key)
@@ -407,11 +446,12 @@ end
 
 function codegraph!(::Nothing)
     ACTIVE_CODEGRAPH_ROOT[] = nothing
+    LAST_CODEGRAPH_ROOT[] = nothing
     return nothing
 end
 
 function codegraph!(g::Pharos.CodeGraph)
-    key = Pharos._normroot(g.root)
+    key = String(Pharos._normroot(g.root))
     isdir(key) || error("$key is not a directory")
     CODE_GRAPHS[key] = g
     ACTIVE_CODEGRAPH_ROOT[] = key
@@ -420,35 +460,57 @@ end
 
 codegraph!() = default_codegraph_root()
 
-import .Pharos: definitions, callers, grep_defs, audit_structs, find_duplicates
+import .Pharos: definitions, callers, locate, grep_defs, audit_structs, find_duplicates
 
-function _resolve_query_graph(graph, root::Union{Nothing, AbstractString})
+function _resolve_query_graph(graph, root)
     if graph !== nothing
         graph isa Pharos.CodeGraph || throw(ArgumentError("graph must be a Pharos.CodeGraph or nothing, got $(typeof(graph))"))
+        if root !== nothing
+            expected = root isa Pharos.CodeGraph ? Pharos._normroot(root.root) : Pharos._normroot(String(root))
+            Pharos._normroot(graph.root) == expected || throw(ArgumentError("pass either graph or root, not conflicting values"))
+        end
         return graph
     end
-    return root === nothing ? codegraph() : codegraph(root)
+    if root === nothing
+        return codegraph()
+    elseif root isa Pharos.CodeGraph
+        return root
+    elseif root isa AbstractString
+        g, _ = _load_codegraph!(String(root))
+        return g
+    else
+        throw(ArgumentError("root must be a directory path, Pharos.CodeGraph, or nothing, got $(typeof(root))"))
+    end
 end
 
-definitions(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kwargs...) =
+definitions(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
     Pharos.definitions(_resolve_query_graph(graph, root), name; match, kwargs...)
+definitions(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
+    Pharos.definitions(g, name; match, kwargs...)
 
-callers(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kwargs...) =
+callers(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
     Pharos.callers(_resolve_query_graph(graph, root), name; match, kwargs...)
+callers(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
+    Pharos.callers(g, name; match, kwargs...)
+
+locate(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
+    Pharos.locate(_resolve_query_graph(graph, root), name; match, kwargs...)
+locate(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
+    Pharos.locate(g, name; match, kwargs...)
 
 references(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; kwargs...) =
     Pharos.references(g, name; kwargs...)
 
-references(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kind::Union{Nothing, Symbol}=nothing, exts=nothing, kwargs...) =
+references(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kind::Union{Nothing, Symbol}=nothing, exts=nothing, kwargs...) =
     Pharos.references(_resolve_query_graph(graph, root), name; match, kind, exts, kwargs...)
 
-grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root::Union{Nothing, AbstractString}=nothing, exts=nothing, kwargs...) =
+grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root=nothing, exts=nothing, kwargs...) =
     Pharos.grep_defs(_resolve_query_graph(graph, root), pattern; path_prefix, exts, kwargs...)
 
-audit_structs(; graph=nothing, root::Union{Nothing, AbstractString}=nothing, path_prefix::AbstractString="") =
+audit_structs(; graph=nothing, root=nothing, path_prefix::AbstractString="") =
     Pharos.audit_structs(_resolve_query_graph(graph, root); path_prefix)
 
-find_duplicates(; graph=nothing, root::Union{Nothing, AbstractString}=nothing, kwargs...) =
+find_duplicates(; graph=nothing, root=nothing, kwargs...) =
     Pharos.find_duplicates(_resolve_query_graph(graph, root); kwargs...)
 
 function summary(g::Pharos.CodeGraph; max_files::Int=50)
@@ -467,8 +529,16 @@ end
 
 Api.definitions(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; match::Symbol=:exact, kwargs...) =
     definitions(g, name; match, kwargs...)
+Api.definitions(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
+    definitions(g, name; match, kwargs...)
 Api.callers(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; match::Symbol=:exact, kwargs...) =
     callers(g, name; match, kwargs...)
+Api.callers(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
+    callers(g, name; match, kwargs...)
+Api.locate(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; match::Symbol=:exact, kwargs...) =
+    locate(g, name; match, kwargs...)
+Api.locate(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
+    locate(g, name; match, kwargs...)
 Api.references(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; kwargs...) =
     Pharos.references(g, name; kwargs...)
 Api.grep_defs(g::Pharos.CodeGraph, pattern::Union{AbstractString, Regex}; path_prefix::AbstractString="", exts=nothing, kwargs...) =
@@ -480,7 +550,9 @@ Api.audit_structs(root::AbstractString; path_prefix::AbstractString="") =
 Api.find_duplicates(g::Pharos.CodeGraph; kwargs...) = Pharos.find_duplicates(g; kwargs...)
 Api.find_duplicates(gs::AbstractVector{Pharos.CodeGraph}; kwargs...) = Pharos.find_duplicates(gs; kwargs...)
 Api.summary(g::Pharos.CodeGraph; max_files::Int=50) = summary(g; max_files)
+Api.codegraph(g::Pharos.CodeGraph) = codegraph(g)
 Api.codegraph!(g::Pharos.CodeGraph) = codegraph!(g)
+Api.refresh!(g::Pharos.CodeGraph; files=nothing, full::Bool=false) = Pharos.refresh!(g; files, full)
 
 const _PALETTE_HELP_TOPICS = Dict{Symbol, String}(
     :pharos => Pharos._PHAROS_HELP_TEXT,

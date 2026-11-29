@@ -8,9 +8,7 @@ end
 
 function named_statement_sources(ex)
     files = Dict{String, Any}()
-    for lit in string_literals!(String[], ex), tok in split(lit, (' ', '\t', '\n', '\'', '"', ';', '|', '<', '>', '(', ')', '=', ','))
-        isempty(tok) && continue
-        length(tok) <= 4096 || continue
+    for tok in _statement_path_tokens(ex)
         path = abspath(WORKSPACE_ROOT[], tok)
         startswith(path, WORKSPACE_ROOT[] * "/") && isfile(path) || continue
         evidence = source_evidence(path)
