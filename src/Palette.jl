@@ -572,6 +572,80 @@ function run_bash(script::AbstractString)
     return ShellResult(exitcode, o, e)
 end
 
+sh_quote(s::AbstractString) = Base.shell_escape_posixly(String(s))
+
+function _kill_process_group(proc, pid::Int, sig::Integer)
+    if Sys.isunix() && pid > 1
+        ccall(:kill, Cint, (Cint, Cint), -Cint(pid), Cint(sig))
+    end
+    try
+        process_running(proc) && kill(proc, sig)
+    catch
+    end
+    return nothing
+end
+
+"""
+    sh_timeout(cmd, secs) -> ShellResult
+
+Run shell command `cmd` with a bounded wall-clock limit of `secs` seconds.
+If the command (or any child process in its process group) exceeds `secs`,
+it is terminated cleanly without crashing the persistent kernel, returning
+`ShellResult(124, stdout, stderr)`.
+"""
+function sh_timeout(cmd::Cmd, secs::Real)
+    (isfinite(secs) && secs > 0) || throw(ArgumentError("timeout seconds must be positive and finite, got $secs"))
+    out, err = tempname(), tempname()
+    timed_out = Ref(false)
+    kill_timer = Ref{Union{Timer, Nothing}}(nothing)
+    local proc
+    try
+        detached = Cmd(ignorestatus(cmd); detach=true)
+        proc = open(out, "a") do o
+            open(err, "a") do e
+                run(pipeline(detached; stdout=o, stderr=e); wait=false)
+            end
+        end
+        pid = try Int(getpid(proc)) catch; 0 end
+        timer = Timer(Float64(secs)) do _
+            if process_running(proc)
+                timed_out[] = true
+                _kill_process_group(proc, pid, Base.SIGTERM)
+                kill_timer[] = Timer(0.2) do _
+                    process_running(proc) && _kill_process_group(proc, pid, Base.SIGKILL)
+                end
+            end
+        end
+        try
+            wait(proc)
+        catch e
+            e isa InterruptException || rethrow()
+            timed_out[] = true
+            _kill_process_group(proc, pid, Base.SIGKILL)
+            try wait(proc) catch; end
+        finally
+            close(timer)
+            kt = kill_timer[]
+            kt === nothing || close(kt)
+        end
+        o = isfile(out) ? read(out, String) : ""
+        e = isfile(err) ? read(err, String) : ""
+        if timed_out[]
+            note = "[sh_timeout: timed out after $(secs)s; process terminated]\n"
+            e = isempty(e) ? note : (endswith(e, '\n') ? e * note : e * "\n" * note)
+        end
+        print(stdout, o)
+        print(stderr, e)
+        exitcode = timed_out[] ? 124 : (proc.termsignal > 0 ? 128 + proc.termsignal : proc.exitcode)
+        return ShellResult(exitcode, o, e)
+    finally
+        rm(out; force=true)
+        rm(err; force=true)
+    end
+end
+
+sh_timeout(cmd::AbstractString, secs::Real) = sh_timeout(`bash -c $cmd`, secs)
+
 const BASH_COMPLETED_COMMAND_CAP = 2000
 const BASH_COMPLETION_SEQ = Threads.Atomic{Int}(0)
 
@@ -914,7 +988,11 @@ taskinfo(t::Task) = Palette.task_observation(t)
 environment(name::AbstractString) = Palette.package_environment(name)
 provenance(name::Symbol; strong::Bool=false) = Palette.binding_provenance(name; strong)
 world() = Palette.get_kernel_state().eval_module
-worldinfo() = Dict("module" => string(nameof(world())), "epoch" => Palette.TASK_EPOCH[], "main_is_world" => getglobal(world(), :Main) === world(), "host_main_is_world" => world() === Main)
+worldinfo() = Dict("module" => string(nameof(world())), "epoch" => Palette.TASK_EPOCH[], "main_is_world" => Palette.latest_global(world(), :Main) === world(), "host_main_is_world" => world() === Main)
+bash(script::AbstractString) = Palette.run_bash(script)
+sh_quote(s::AbstractString) = Palette.sh_quote(s)
+sh_timeout(cmd::AbstractString, secs::Real) = Palette.sh_timeout(cmd, secs)
+sh_timeout(cmd::Cmd, secs::Real) = Palette.sh_timeout(cmd, secs)
 read_artifact(path::AbstractString; kwargs...) = Palette.read_artifact(path; kwargs...)
 changes(; acknowledge::Bool=false) = Palette.changes_since_ack(; acknowledge)
 costs() = deepcopy(Palette.TURN_COSTS)
@@ -922,7 +1000,7 @@ xray(n::Integer) = Palette.xray(n)
 context!(name; kw...) = Palette.context!(name; kw...)
 reference!(f, sig::Type{<:Tuple}, impl) = Palette.reference!(f, sig, impl)
 references() = Palette.references()
-references(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kind::Union{Nothing, Symbol}=nothing, exts=nothing, kwargs...) =
+references(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kind::Union{Nothing, Symbol}=nothing, exts=nothing, kwargs...) =
     Palette.references(name; graph, root, match, kind, exts, kwargs...)
 forget_reference!(f, sig::Type{<:Tuple}) = Palette.forget_reference!(f, sig)
 promote(name::Symbol; doc::Union{Nothing, AbstractString}=nothing) = Palette.promote_tool(name; doc)
@@ -931,15 +1009,19 @@ trust(name::Symbol) = Palette.trust_request(name)
 codegraph(root::AbstractString=Palette.default_codegraph_root()) = Palette.codegraph(root)
 codegraph!(root::Union{Nothing, AbstractString}) = Palette.codegraph!(root)
 codegraph!() = Palette.codegraph!()
-definitions(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kwargs...) =
+codegraphs() = Palette.codegraphs()
+refresh!(; files=nothing, full::Bool=false) = Palette.refresh_active_codegraph!(; files, full)
+definitions(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
     Palette.definitions(name; graph, root, match, kwargs...)
-callers(name::Union{AbstractString, Symbol}; graph=nothing, root::Union{Nothing, AbstractString}=nothing, match::Symbol=:exact, kwargs...) =
+callers(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
     Palette.callers(name; graph, root, match, kwargs...)
-grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root::Union{Nothing, AbstractString}=nothing, exts=nothing, kwargs...) =
+locate(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
+    Palette.locate(name; graph, root, match, kwargs...)
+grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root=nothing, exts=nothing, kwargs...) =
     Palette.grep_defs(pattern; graph, path_prefix, root, exts, kwargs...)
-audit_structs(; graph=nothing, root::Union{Nothing, AbstractString}=nothing, path_prefix::AbstractString="") =
+audit_structs(; graph=nothing, root=nothing, path_prefix::AbstractString="") =
     Palette.audit_structs(; graph, root, path_prefix)
-find_duplicates(; graph=nothing, root::Union{Nothing, AbstractString}=nothing, kwargs...) =
+find_duplicates(; graph=nothing, root=nothing, kwargs...) =
     Palette.find_duplicates(; graph, root, kwargs...)
 help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing) = Palette.help(topic)
 bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, dims::Tuple{Vararg{Integer}}; offset::Integer=0) where {T} =
@@ -1621,7 +1703,21 @@ function enable_shared_depot!(path::AbstractString=joinpath(homedir(), ".julia")
     return copy(Base.DEPOT_PATH)
 end
 
-const _MAIN_SYNC_EXCLUDED_NAMES = Set{Symbol}((:Base, :Core, :Main, :Palette, :Api, :Pharos, :Joovy))
+const _MAIN_SYNC_EXCLUDED_NAMES = Set{Symbol}((
+    :Base, :Core, :Main, :Palette, :Api, :Pharos, :Joovy,
+    :UUIDs, :Dates, :JSON, :SHA, :Sockets, :Serialization, :Test,
+    :Statistics, :PrecompileTools, :REPL, :InteractiveUtils, :LinearAlgebra, :Random,
+))
+
+function _is_user_scope_module(val::Module, scope_mod::Module)
+    cur = val
+    while true
+        cur === scope_mod && return true
+        parent = parentmodule(cur)
+        (parent === cur || cur === Main || cur === Core || cur === Base) && return false
+        cur = parent
+    end
+end
 
 """
     sync_kernel_modules_to_main!(scope_mod::Module) -> Vector{Symbol}
@@ -1629,7 +1725,7 @@ const _MAIN_SYNC_EXCLUDED_NAMES = Set{Symbol}((:Base, :Core, :Main, :Palette, :A
 Mirror user-defined `Module` bindings from `scope_mod` (such as Palette's
 isolated `KernelScope_*` module) into `Core.Main` using safe non-const bindings
 so `Serialization.deserialize` can resolve `Main.<Mod>.<Type>` transparently.
-Skips built-in/kernel modules and any name already bound as a `const` in `Core.Main`.
+Skips built-in/kernel/stdlib/package modules and any name already bound as a `const` in `Core.Main`.
 """
 function sync_kernel_modules_to_main!(scope_mod::Module)
     mirrored = Symbol[]
@@ -1645,6 +1741,7 @@ function sync_kernel_modules_to_main!(scope_mod::Module)
         _is_sandbox_module(val) && continue
         (val === scope_mod || val === Base || val === Core || val === Core.Main ||
          val === Palette || val === Api || val === Pharos || val === Joovy) && continue
+        _is_user_scope_module(val, scope_mod) || continue
         if latest_isdefined(Core.Main, sym)
             if Base.invokelatest(isconst, Core.Main, sym)
                 continue
@@ -3819,7 +3916,8 @@ export demo_setup, run_demo
 export execute, mean
 export request_capability
 export host_request, runtime
-export Api, Pharos, codegraph, codegraph!, definitions, callers, grep_defs, audit_structs, find_duplicates
+export Api, Pharos, codegraph, codegraph!, definitions, callers, locate, grep_defs, audit_structs, find_duplicates
+export sh_timeout, sh_quote
 export bind_mmap, eval_isolated, depot_mode, enable_shared_depot!
 export reload_methods!, sync_kernel_modules_to_main!, pin_cache!, get_cache, cache_get!, clear_cache!, bench, @bench
 export pin, unpin, pinned, map_budgeted

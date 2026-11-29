@@ -40,13 +40,9 @@ call's optional `ceiling` (default `{}`) must lie within this session's own
 ceiling, as for any other `spawn_child_worker` request.
 =#
 using Palette
-
-# Palette's own UUIDs binding: a project that lists only Palette cannot
-# `using UUIDs` itself.
-const UUIDs = Palette.UUIDs
 using Palette: safe_json
 
-const EPOCH = string(UUIDs.uuid4())
+const EPOCH = string(Palette.UUIDs.uuid4())
 Palette.TASK_EPOCH[] = EPOCH
 
 # The protocol gets its own duplicate of fd 1, and fd 1/fd 2 are then pointed
@@ -179,4 +175,4 @@ respond(Dict{String,Any}("kind" => "HELLO", "epoch" => EPOCH, "schema_revision" 
 
 # Request handling lives in the package (Palette.serve_requests), so its
 # image holds the loop's native code and the first call does not compile it.
-Palette.serve_requests(respond, PROTO_IN, request_waiting, EPOCH)
+Base.invokelatest(Palette.serve_requests, respond, PROTO_IN, request_waiting, EPOCH)

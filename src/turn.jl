@@ -171,6 +171,15 @@ function Base.write(w::DisplayWriter, b::UInt8)
     return 1
 end
 
+const _ELIDED_STRING_MARKER_RE = r"\" ⋯ (\d+) bytes ⋯ \""
+
+function _with_string_elision_hint(value, rendered::String)
+    value isa AbstractString && ncodeunits(value) > 512 || return rendered
+    m = match(_ELIDED_STRING_MARKER_RE, rendered)
+    m === nothing && return rendered
+    return rendered * "\n# [elided $(m[1]) bytes of $(ncodeunits(value)) total; read slices with println(ans[1:thisind(ans, min(end, 8000))]) or readlines(path)]"
+end
+
 function text_display(value)
     value === nothing && return nothing
     writer = DisplayWriter(UInt8[])
@@ -181,7 +190,7 @@ function text_display(value)
         else
             write(writer, summary)
         end
-        return scrub(valid_utf8(String(writer.bytes)))
+        return _with_string_elision_hint(value, scrub(valid_utf8(String(writer.bytes))))
     catch e
         e isa InterruptException && rethrow()
         e isa DisplayLimit && return scrub(valid_utf8(String(writer.bytes))) * "\n[display truncated at $MAX_OUTPUT_BYTES bytes]"
@@ -630,6 +639,23 @@ function string_literals!(out::Vector{String}, ex)
     return out
 end
 
+function _statement_path_tokens(ex)
+    tokens = String[]
+    seen = Set{String}()
+    add!(s::AbstractString) = (tok = String(s); isempty(tok) || length(tok) > 4096 || tok in seen || (push!(seen, tok); push!(tokens, tok)))
+    for lit in string_literals!(String[], ex)
+        add!(lit)
+        for qm in eachmatch(r"'([^'\n]+)'|\"([^\"\n]+)\"", lit)
+            sub = something(qm.captures[1], qm.captures[2])
+            add!(sub)
+        end
+        for tok in split(lit, (' ', '\t', '\n', '\'', '"', ';', '|', '<', '>', '(', ')', '=', ','))
+            add!(tok)
+        end
+    end
+    return tokens
+end
+
 """
     note_files_named!(code, call)
 
@@ -642,8 +668,8 @@ function note_files_named!(code::String, call::Int)
     catch
         return
     end
-    for lit in string_literals!(String[], ex), tok in split(lit, (' ', '\t', '\n', '\'', '"', ';', '|', '<', '>', '(', ')', '=', ','))
-        isempty(tok) || length(tok) > 4096 || note_file!(tok, call)
+    for tok in _statement_path_tokens(ex)
+        note_file!(tok, call)
     end
     return
 end
