@@ -1,6 +1,6 @@
 name = "Palette"
 uuid = "9bc630f3-7552-4c63-bf52-3e59549be914"
-version = "1.0.2"
+version = "1.0.3"
 authors = ["Matt C"]
 
 [deps]
