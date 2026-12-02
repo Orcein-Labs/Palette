@@ -808,31 +808,169 @@ end
 # Darwin Wave 3: Disposable Isolated Subprocess Evaluator (sandbox_eval)
 # ==============================================================================
 
+function _merge_subprocess_env(base_overrides::Dict{String, String}, extra::AbstractDict)::Dict{String, String}
+    merged = Dict{String, String}()
+    for (k, v) in ENV
+        merged[String(k)] = String(v)
+    end
+    for (k, v) in base_overrides
+        merged[k] = v
+    end
+    for (k, v) in extra
+        merged[String(k)] = string(v)
+    end
+    return merged
+end
+
+function _run_detached_timed_cmd(
+    argv::Vector{String},
+    work_dir::AbstractString,
+    merged_env::Dict{String, String},
+    t_lim::Float64,
+    out_path::AbstractString,
+    err_path::AbstractString,
+)
+    t0 = time_ns()
+    kill_timer = Ref{Union{Timer, Nothing}}(nothing)
+    timed_out = Ref(false)
+    pid = 0
+    proc::Union{Nothing, Base.Process} = nothing
+
+    detached_cmd = Cmd(ignorestatus(Cmd(argv)); dir=String(work_dir), env=merged_env, detach=true)
+    proc = open(out_path, "w") do o_io
+        open(err_path, "w") do e_io
+            run(pipeline(detached_cmd; stdin=devnull, stdout=o_io, stderr=e_io); wait=false)
+        end
+    end
+    pid = try
+        Int(getpid(proc))
+    catch
+        0
+    end
+
+    timer = Timer(t_lim) do _
+        if proc !== nothing && process_running(proc)
+            timed_out[] = true
+            _kill_process_group(proc, pid, Base.SIGTERM)
+            kill_timer[] = Timer(0.2) do _
+                proc !== nothing && process_running(proc) && _kill_process_group(proc, pid, Base.SIGKILL)
+            end
+        end
+    end
+
+    try
+        wait(proc)
+    catch e
+        e isa InterruptException || rethrow()
+        timed_out[] = true
+        _kill_process_group(proc, pid, Base.SIGKILL)
+        try
+            wait(proc)
+        catch
+        end
+        rethrow()
+    finally
+        close(timer)
+        kt = kill_timer[]
+        kt === nothing || close(kt)
+        if proc !== nothing && process_running(proc)
+            _kill_process_group(proc, pid, Base.SIGKILL)
+            try
+                wait(proc)
+            catch
+            end
+        end
+    end
+
+    out_s = isfile(out_path) ? read(out_path, String) : ""
+    err_s = isfile(err_path) ? read(err_path, String) : ""
+    exit_code = if timed_out[]
+        124
+    elseif proc.termsignal > 0
+        128 + Int(proc.termsignal)
+    else
+        Int(proc.exitcode)
+    end
+    elapsed_s = (time_ns() - t0) / 1.0e9
+    return (
+        ok = !timed_out[] && exit_code == 0,
+        exit_code = exit_code,
+        timed_out = timed_out[],
+        stdout = out_s,
+        stderr = err_s,
+        elapsed_s = elapsed_s,
+    )
+end
+
+function _gnu_time_path()::Union{Nothing, String}
+    Sys.isunix() || return nothing
+    for cand in ("/usr/bin/time", Sys.which("time"))
+        cand === nothing && continue
+        isfile(cand) || continue
+        ok = try
+            success(pipeline(`$cand --version`; stdout=devnull, stderr=devnull))
+        catch
+            false
+        end
+        ok && return String(cand)
+    end
+    return nothing
+end
+
+function _parse_time_v(text::AbstractString)
+    rss_kb = 0
+    swaps = 0
+    m_rss = match(r"Maximum resident set size \(kbytes\):\s*([0-9]+)", text)
+    m_rss !== nothing && (rss_kb = something(tryparse(Int, m_rss.captures[1]), 0))
+    m_swaps = match(r"Swaps:\s*([0-9]+)", text)
+    m_swaps !== nothing && (swaps = something(tryparse(Int, m_swaps.captures[1]), 0))
+    return (max_rss_mib = round(Float64(rss_kb) / 1024.0; digits=2), swaps = swaps)
+end
+
+function _tail_summary(out_s::AbstractString, err_s::AbstractString; max_lines::Int=40, max_bytes::Int=4096)::String
+    combined = isempty(err_s) ? String(out_s) :
+               isempty(out_s) ? String(err_s) : (String(out_s) * "\n" * String(err_s))
+    lines = split(chomp(combined), '\n')
+    length(lines) > max_lines && (lines = lines[(end - max_lines + 1):end])
+    txt = join(lines, '\n')
+    if ncodeunits(txt) > max_bytes
+        start_idx = max(1, ncodeunits(txt) - max_bytes + 1)
+        while start_idx <= ncodeunits(txt) && !isvalid(txt, start_idx)
+            start_idx += 1
+        end
+        txt = SubString(txt, start_idx)
+    end
+    return String(txt)
+end
+
 """
-    Palette.sandbox_eval(code::AbstractString; nthreads=1, timeout_s=30.0, project=nothing, env=Dict{String, String}())
+    Palette.sandbox_eval(code::AbstractString; check_bounds=:yes, nthreads=1, max_threads=nothing, timeout_s=30.0, project=nothing, env=Dict{String, String}())
         -> NamedTuple{(:ok, :exit_code, :timed_out, :stdout, :stderr, :wall_ms), Tuple{Bool, Int, Bool, String, String, Float64}}
 
-Evaluate Julia `code` in a fresh, disposable `julia --startup-file=no --threads=<nthreads>`
+Evaluate Julia `code` in a fresh, disposable `julia --startup-file=no --threads=<threads> --check-bounds=<check_bounds>`
 subprocess so destructive global mutations (e.g. `Base` type piracy), package loads,
 crashes, or runaway hangs cannot contaminate the parent Julia session. Forces
-`JULIA_NUM_THREADS=<nthreads>` and `OPENBLAS_NUM_THREADS=1` (both overridable via `env`),
+`JULIA_NUM_THREADS=<threads>` and `OPENBLAS_NUM_THREADS=1` (both overridable via `env`),
 kills the child process group cleanly on `timeout_s` without leaving zombies, and captures
 `stdout`, `stderr`, `exit_code`, and `wall_ms`.
 """
 function sandbox_eval(
     code::AbstractString;
     nthreads::Integer = 1,
+    max_threads::Union{Nothing, Integer} = nothing,
+    check_bounds::Union{Symbol, AbstractString} = :yes,
     timeout_s::Real = 30.0,
     project::Union{Nothing, AbstractString} = nothing,
     env::AbstractDict = Dict{String, String}(),
 )
-    nt = Int(nthreads)
-    nt >= 1 || throw(ArgumentError("sandbox_eval: nthreads must be >= 1, got $nt"))
+    nt = Int(max_threads === nothing ? nthreads : max_threads)
+    nt >= 1 || throw(ArgumentError("sandbox_eval: max_threads/nthreads must be >= 1, got $nt"))
+    cb = lowercase(strip(String(check_bounds)))
+    cb in ("yes", "no", "auto") || throw(ArgumentError("sandbox_eval: check_bounds must be :yes, :no, or :auto, got $(repr(check_bounds))"))
     t_lim = Float64(timeout_s)
     (isfinite(t_lim) && t_lim > 0.0) || throw(ArgumentError("sandbox_eval: timeout_s must be finite and > 0, got $timeout_s"))
 
     return _timed_op("palette.sandbox_eval", () -> begin
-        t0 = time_ns()
         proj = if project === nothing
             ap = Base.active_project()
             ap === nothing ? "" : dirname(String(ap))
@@ -845,98 +983,96 @@ function sandbox_eval(
         script_path = joinpath(tmp_dir, "eval.jl")
         out_path = joinpath(tmp_dir, "stdout.txt")
         err_path = joinpath(tmp_dir, "stderr.txt")
-        kill_timer = Ref{Union{Timer, Nothing}}(nothing)
-        timed_out = Ref(false)
-        pid = 0
-        proc::Union{Nothing, Base.Process} = nothing
 
         try
             src = String(code)
             write(script_path, src * (isempty(src) || endswith(src, '\n') ? "" : "\n"))
 
-            argv = String[julia_bin, "--startup-file=no", "--threads=$(nt)"]
+            argv = String[julia_bin, "--startup-file=no", "--threads=$(nt)", "--check-bounds=$(cb)"]
             if !isempty(proj)
                 push!(argv, "--project=$(proj)")
             end
             push!(argv, script_path)
 
-            merged_env = Dict{String, String}()
-            for (k, v) in ENV
-                merged_env[String(k)] = String(v)
-            end
-            merged_env["JULIA_NUM_THREADS"] = string(nt)
-            merged_env["OPENBLAS_NUM_THREADS"] = "1"
-            merged_env["PALETTE_BLAS_THREADS"] = "1"
-            for (k, v) in env
-                merged_env[String(k)] = string(v)
-            end
+            merged_env = _merge_subprocess_env(Dict(
+                "JULIA_NUM_THREADS" => string(nt),
+                "OPENBLAS_NUM_THREADS" => "1",
+                "PALETTE_BLAS_THREADS" => "1",
+            ), env)
 
             work_dir = !isempty(WORKSPACE_ROOT[]) && isdir(WORKSPACE_ROOT[]) ? WORKSPACE_ROOT[] : pwd()
-            detached_cmd = Cmd(ignorestatus(Cmd(argv)); dir=work_dir, env=merged_env, detach=true)
-
-            proc = open(out_path, "w") do o_io
-                open(err_path, "w") do e_io
-                    run(pipeline(detached_cmd; stdin=devnull, stdout=o_io, stderr=e_io); wait=false)
-                end
-            end
-            pid = try
-                Int(getpid(proc))
-            catch
-                0
-            end
-
-            timer = Timer(t_lim) do _
-                if proc !== nothing && process_running(proc)
-                    timed_out[] = true
-                    _kill_process_group(proc, pid, Base.SIGTERM)
-                    kill_timer[] = Timer(0.2) do _
-                        proc !== nothing && process_running(proc) && _kill_process_group(proc, pid, Base.SIGKILL)
-                    end
-                end
-            end
-
-            try
-                wait(proc)
-            catch e
-                e isa InterruptException || rethrow()
-                timed_out[] = true
-                _kill_process_group(proc, pid, Base.SIGKILL)
-                try
-                    wait(proc)
-                catch
-                end
-                rethrow()
-            finally
-                close(timer)
-                kt = kill_timer[]
-                kt === nothing || close(kt)
-                if proc !== nothing && process_running(proc)
-                    _kill_process_group(proc, pid, Base.SIGKILL)
-                    try
-                        wait(proc)
-                    catch
-                    end
-                end
-            end
-
-            out_s = isfile(out_path) ? read(out_path, String) : ""
-            err_s = isfile(err_path) ? read(err_path, String) : ""
-            exit_code = if timed_out[]
-                124
-            elseif proc.termsignal > 0
-                128 + Int(proc.termsignal)
-            else
-                Int(proc.exitcode)
-            end
-            ok = !timed_out[] && exit_code == 0
-            wall_ms = round((time_ns() - t0) / 1.0e6; digits=3)
+            res = _run_detached_timed_cmd(argv, work_dir, merged_env, t_lim, out_path, err_path)
+            wall_ms = round(res.elapsed_s * 1000.0; digits=3)
             return (
-                ok = ok,
-                exit_code = exit_code,
-                timed_out = timed_out[],
-                stdout = out_s,
-                stderr = err_s,
+                ok = res.ok,
+                exit_code = res.exit_code,
+                timed_out = res.timed_out,
+                stdout = res.stdout,
+                stderr = res.stderr,
                 wall_ms = wall_ms,
+            )
+        finally
+            rm(tmp_dir; recursive=true, force=true)
+        end
+    end)
+end
+
+"""
+    Palette.pkg_test(pkg_dir::AbstractString; offline=true, max_threads=1, timeout_s=600)
+        -> NamedTuple{(:passed, :exitcode, :elapsed_s, :max_rss_mib, :swaps, :summary_tail), Tuple{Bool, Int, Float64, Float64, Int, String}}
+
+Run an isolated single-purpose `Pkg.test()` subprocess for `pkg_dir` enforcing
+`JULIA_PKG_OFFLINE`, `JULIA_NUM_THREADS=max_threads`, `OPENBLAS_NUM_THREADS=1`, and
+`OMP_NUM_THREADS=1`, with clean timeout termination and GNU `/usr/bin/time -v`
+Max RSS (`MiB`) and `Swaps` telemetry when available.
+"""
+function pkg_test(
+    pkg_dir::AbstractString;
+    offline::Bool = true,
+    max_threads::Integer = 1,
+    timeout_s::Real = 600,
+)
+    dir = abspath(expanduser(strip(String(pkg_dir))))
+    isdir(dir) || throw(ArgumentError("pkg_test: package directory does not exist: $dir"))
+    isfile(joinpath(dir, "Project.toml")) || throw(ArgumentError("pkg_test: missing Project.toml in $dir"))
+    nt = Int(max_threads)
+    nt >= 1 || throw(ArgumentError("pkg_test: max_threads must be >= 1, got $nt"))
+    t_lim = Float64(timeout_s)
+    (isfinite(t_lim) && t_lim > 0.0) || throw(ArgumentError("pkg_test: timeout_s must be finite and > 0, got $timeout_s"))
+
+    return _timed_op("palette.pkg_test", () -> begin
+        julia_bin = joinpath(Sys.BINDIR, Base.julia_exename())
+        tmp_dir = mktempdir(; prefix="palette_pkg_test_")
+        out_path = joinpath(tmp_dir, "stdout.txt")
+        err_path = joinpath(tmp_dir, "stderr.txt")
+        time_path = joinpath(tmp_dir, "time_v.txt")
+        try
+            julia_argv = String[julia_bin, "--startup-file=no", "--threads=$(nt)", "--project=$(dir)", "-e", "using Pkg; Pkg.test()"]
+            gnu_time = _gnu_time_path()
+            argv = gnu_time === nothing ? julia_argv : vcat(String[gnu_time, "-v", "-o", time_path], julia_argv)
+
+            merged_env = _merge_subprocess_env(Dict(
+                "JULIA_PKG_OFFLINE" => offline ? "true" : "false",
+                "JULIA_NUM_THREADS" => string(nt),
+                "OPENBLAS_NUM_THREADS" => "1",
+                "OMP_NUM_THREADS" => "1",
+                "PALETTE_BLAS_THREADS" => "1",
+            ), Dict{String, String}())
+            # Strip caller Pkg.test()/session project & load-path overrides so the
+            # isolated subprocess always resolves `--project=$(dir)` and `@stdlib`.
+            delete!(merged_env, "JULIA_PROJECT")
+            delete!(merged_env, "JULIA_LOAD_PATH")
+
+            res = _run_detached_timed_cmd(argv, dir, merged_env, t_lim, out_path, err_path)
+            rss_mib, swaps = (gnu_time !== nothing && isfile(time_path)) ? _parse_time_v(read(time_path, String)) : (0.0, 0)
+            tail = _tail_summary(res.stdout, res.stderr)
+            return (
+                passed = res.ok,
+                exitcode = res.exit_code,
+                elapsed_s = round(res.elapsed_s; digits=3),
+                max_rss_mib = rss_mib,
+                swaps = swaps,
+                summary_tail = tail,
             )
         finally
             rm(tmp_dir; recursive=true, force=true)

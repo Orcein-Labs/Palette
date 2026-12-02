@@ -460,6 +460,20 @@ end
 
 codegraph!() = default_codegraph_root()
 
+"""
+    use_codegraph!(g::Pharos.CodeGraph) -> Pharos.CodeGraph
+    use_codegraph!(root::AbstractString) -> Pharos.CodeGraph
+    use_codegraph!(nothing) -> Nothing
+
+Bind `g` (e.g. returned by `Palette.codegraph(external_path)`) or `root` as the
+active session `CodeGraph` so parameterless `Api.definitions(name)` and
+`Api.callers(name)` resolve against it instead of falling back to `WORKSPACE_ROOT[]`.
+"""
+use_codegraph!(g::Pharos.CodeGraph) = codegraph!(g)
+use_codegraph!(root::AbstractString) = codegraph!(root)
+use_codegraph!(::Nothing) = codegraph!(nothing)
+use_codegraph!() = codegraph!()
+
 import .Pharos: definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph
 
 function _resolve_query_graph(graph, root)
@@ -500,6 +514,8 @@ locate(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:
 
 references(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; kwargs...) =
     _timed_op("pharos.references", () -> Pharos.references(g, name; kwargs...))
+references(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; kwargs...) =
+    _timed_op("pharos.references", () -> Pharos.references(g, name; kwargs...))
 
 references(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kind::Union{Nothing, Symbol}=nothing, exts=nothing, kwargs...) =
     _timed_op("pharos.references", () -> Pharos.references(_resolve_query_graph(graph, root), name; match, kind, exts, kwargs...))
@@ -516,6 +532,8 @@ callgraph(fn_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; depth::In
 
 grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root=nothing, exts=nothing, kwargs...) =
     _timed_op("pharos.grep_defs", () -> Pharos.grep_defs(_resolve_query_graph(graph, root), pattern; path_prefix, exts, kwargs...))
+grep_defs(pattern::Union{AbstractString, Regex}, g::Pharos.CodeGraph; path_prefix::AbstractString="", exts=nothing, kwargs...) =
+    _timed_op("pharos.grep_defs", () -> Pharos.grep_defs(g, pattern; path_prefix, exts, kwargs...))
 
 audit_structs(; graph=nothing, root=nothing, path_prefix::AbstractString="") =
     _timed_op("pharos.audit_structs", () -> Pharos.audit_structs(_resolve_query_graph(graph, root); path_prefix))
@@ -618,6 +636,8 @@ Api.locate(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symb
     locate(g, name; match, kwargs...)
 Api.references(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; kwargs...) =
     references(g, name; kwargs...)
+Api.references(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; kwargs...) =
+    references(g, name; kwargs...)
 Api.fields(g::Pharos.CodeGraph, struct_name::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact) =
     fields(struct_name, g; path_prefix, match)
 Api.fields(struct_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; path_prefix::AbstractString="", match::Symbol=:exact) =
@@ -628,6 +648,8 @@ Api.callgraph(fn_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; depth
     callgraph(fn_name, g; depth, direction, path_prefix, max_nodes, include_operators)
 Api.grep_defs(g::Pharos.CodeGraph, pattern::Union{AbstractString, Regex}; path_prefix::AbstractString="", exts=nothing, kwargs...) =
     grep_defs(g, pattern; path_prefix, exts, kwargs...)
+Api.grep_defs(pattern::Union{AbstractString, Regex}, g::Pharos.CodeGraph; path_prefix::AbstractString="", exts=nothing, kwargs...) =
+    grep_defs(g, pattern; path_prefix, exts, kwargs...)
 Api.audit_structs(g::Pharos.CodeGraph; path_prefix::AbstractString="") =
     Pharos.audit_structs(g; path_prefix)
 Api.audit_structs(root::AbstractString; path_prefix::AbstractString="") =
@@ -637,6 +659,7 @@ Api.find_duplicates(gs::AbstractVector{Pharos.CodeGraph}; kwargs...) = Pharos.fi
 Api.summary(g::Pharos.CodeGraph; max_files::Int=50) = summary(g; max_files)
 Api.codegraph(g::Pharos.CodeGraph) = codegraph(g)
 Api.codegraph!(g::Pharos.CodeGraph) = codegraph!(g)
+Api.use_codegraph!(g::Pharos.CodeGraph) = use_codegraph!(g)
 Api.refresh!(g::Pharos.CodeGraph; files=nothing, full::Bool=false) = Pharos.refresh!(g; files, full)
 
 const _PALETTE_HELP_TOPICS = Dict{Symbol, String}(
@@ -655,8 +678,13 @@ Palette Session & Code Tools:
   Api.pin(fn, :name; lazy=false)   Zero-byte snapshot pin (rebuilt lazily on revival).
   Api.map_budgeted(f, xs; budget_s=20.0, chunk=16)  Yielding chunked map with soft budget cutoff.
   Api.bench(f, args...) / @bench   Warmup + median/min/alloc benchmark.
+  Api.alloc_breakdown(f, args...; warmup=1) Post-warmup @allocated, wall_ns, return_type & value.
   Api.inspect_ir(f, tt; llvm=false) Compact IRCode + Effects + EscapeAnalysis (+ optional LLVM SIMD/GC certifier).
+  Api.inspect_ircode(f, tt)        Structured IR audit (any_ssa_indices, dynamic_call_sites, alloc_sites).
+  Api.inspect_effects(f, tt)       Decoded Julia 1.12 infer_effects flags & is_pure_read_only.
+  Api.certify_kernel(f, tt, args...; allow_any=false, allow_alloc=false, allow_mut=false, warmup=1)
   Api.warntype_summary(f, args...) Compact Type/Union/Any inference check.
+  Api.use_codegraph!(g_or_root)    Bind an external CodeGraph as active for parameterless Api.definitions/callers.
   Api.patch_file(path, target, replacement; dry_run=false, check_syntax=true) Atomic exact-match edit + Pharos refresh.
   Api.revival_summary_mode!(:compact|:full)  Configure 1-line compact or full revival summary.
   Api.prune_completed_processes!() Drop exited Base.Process / ProcessChain handles in workspace.
@@ -667,7 +695,8 @@ Palette Session & Code Tools:
 """,
     :jobs => """
 Palette Async Detached Background Jobs & Subprocess Isolation:
-  Api.sandbox_eval(code; nthreads=1, timeout_s=30.0, project=nothing, env=Dict())
+  Api.sandbox_eval(code; check_bounds=:yes, max_threads=1, nthreads=1, timeout_s=30.0, project=nothing, env=Dict())
+  Api.pkg_test(pkg_dir; offline=true, max_threads=1, timeout_s=600)
   Api.spawn_job(code_or_file; name="", project=nothing, nthreads=1, blas_threads=1)
   Api.spawn_job(cmd::Cmd; name="", cwd=pwd(), env=nothing)
   Api.poll_job(job_id; tail_lines=20)

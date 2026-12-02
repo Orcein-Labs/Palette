@@ -1,14 +1,13 @@
 module Pharos
 
 using SHA
-using Serialization
 
 export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
        fields, callgraph,
        Reference, StructFieldInfo
 
-const INDEX_CACHE_FORMAT = 2
+const INDEX_CACHE_FORMAT = 3
 
 const SKIP_DIRS = Set([
     "vendor", "target", "node_modules", "__pycache__", "build", "dist", "_build", "venv",
@@ -126,9 +125,9 @@ _language(path::AbstractString) =
     endswith(path, ".rs") ? :rust :
     endswith(path, ".wgsl") ? :wgsl : nothing
 
-function _normroot(root::AbstractString)
+function _normroot(root::AbstractString)::String
     r = rstrip(abspath(root), '/')
-    isempty(r) ? "/" : r
+    return isempty(r) ? "/" : String(r)
 end
 
 # Fast pointer-wrapped SHA-256: avoids Julia SHA.jl scalar fallback on Base.CodeUnits{UInt8, String}.
@@ -167,8 +166,22 @@ function _detect_fs_type(path::AbstractString)
     end
 end
 
+function _has_git_worktree(root::AbstractString)::Bool
+    Sys.which("git") === nothing && return false
+    if !isempty(get(ENV, "GIT_DIR", "")) || !isempty(get(ENV, "GIT_WORK_TREE", ""))
+        return true
+    end
+    d = try realpath(root) catch; abspath(root) end
+    while true
+        ispath(joinpath(d, ".git")) && return true
+        p = dirname(d)
+        p == d && return false
+        d = p
+    end
+end
+
 function _git_head(root::AbstractString)
-    Sys.which("git") === nothing && return ""
+    _has_git_worktree(root) || return ""
     try
         s = read(pipeline(`git -C $root rev-parse HEAD`, stderr=devnull), String)
         return strip(s)
@@ -178,7 +191,7 @@ function _git_head(root::AbstractString)
 end
 
 function _git_status_uall(root::AbstractString)
-    Sys.which("git") === nothing && return nothing
+    _has_git_worktree(root) || return nothing
     try
         return read(pipeline(`git -C $root status --porcelain -uall -- . ':(top).gitignore' ':(top).git/info/exclude'`, stderr=devnull), String)
     catch
@@ -187,7 +200,7 @@ function _git_status_uall(root::AbstractString)
 end
 
 function _git_prefix(root::AbstractString)
-    Sys.which("git") === nothing && return ""
+    _has_git_worktree(root) || return ""
     try
         return String(strip(read(pipeline(`git -C $root rev-parse --show-prefix`, stderr=devnull), String)))
     catch
@@ -196,7 +209,7 @@ function _git_prefix(root::AbstractString)
 end
 
 function _git_untracked_files(root::AbstractString)
-    Sys.which("git") === nothing && return nothing
+    _has_git_worktree(root) || return nothing
     try
         out = read(pipeline(`git -C $root ls-files -z --others --exclude-standard`, stderr=devnull), String)
         return Set{String}(String(p) for p in eachsplit(out, '\0'; keepempty=false) if _language(p) !== nothing)
@@ -314,7 +327,7 @@ hidden, archive/worktree, `.pharosignore`, and build directories. Symlinks are n
 function source_files(root::AbstractString)
     ignore_rules = _load_pharosignore(root)
     listed = try
-        Sys.which("git") === nothing ? nothing :
+        !_has_git_worktree(root) ? nothing :
             read(pipeline(`git -C $root ls-files -z --cached --others --exclude-standard`, stderr=devnull), String)
     catch
         nothing
@@ -971,7 +984,8 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
 
 1. Binding & Inspecting Graphs
   Palette.codegraph(root=active)   / Api.codegraph(...)   Build or incrementally refresh CodeGraph.
-  Palette.codegraph!(root)         / Api.codegraph!(root) Bind external worktree/repo as active default graph.
+  Palette.use_codegraph!(g_or_root)/ Api.use_codegraph!(.) Bind external graph/root as active default graph.
+  Palette.codegraph!(root)         / Api.codegraph!(root) Alias to bind external worktree/repo as active graph.
   Palette.codegraph!(nothing)                             Reset active graph root back to WORKSPACE_ROOT[].
   Pharos.refresh!(g; files=nothing, full=false)           Re-scan changed files only (stamp + SHA-256 + git).
   Pharos.refresh!()                                       Refresh active or last CodeGraph.
@@ -1260,6 +1274,385 @@ function default_index_cache_path(root::AbstractString)
     return joinpath(norm_root, ".palette", "pharos_index_$(key).jls")
 end
 
+const _INDEX_MAGIC = (0x50, 0x48, 0x41, 0x52, 0x4f, 0x53, 0x00, 0x03)
+
+mutable struct _BinCursor
+    data::Vector{UInt8}
+    pos::Int
+    ok::Bool
+end
+
+@inline _bin_wu8(io::IOBuffer, x::UInt8) = write(io, x)
+@inline _bin_wu32(io::IOBuffer, x::Integer) = write(io, htol(UInt32(x)))
+@inline _bin_wi64(io::IOBuffer, x::Integer) = write(io, htol(Int64(x)))
+@inline _bin_wf64(io::IOBuffer, x::Float64) = write(io, htol(x))
+
+@inline function _bin_wstr(io::IOBuffer, s::String)
+    _bin_wu32(io, ncodeunits(s))
+    isempty(s) || write(io, codeunits(s))
+    return nothing
+end
+@inline _bin_wstr(io::IOBuffer, s::AbstractString) = _bin_wstr(io, String(s))
+@inline _bin_wsym(io::IOBuffer, s::Symbol) = _bin_wstr(io, String(s))
+
+function _bin_wlast_val(io::IOBuffer, v)
+    if v === nothing
+        _bin_wu8(io, 0x00)
+    elseif v isa Bool
+        _bin_wu8(io, 0x03)
+        _bin_wu8(io, v ? 0x01 : 0x00)
+    elseif v isa Integer
+        _bin_wu8(io, 0x01)
+        _bin_wi64(io, Int64(v))
+    elseif v isa Float64
+        _bin_wu8(io, 0x02)
+        _bin_wf64(io, v)
+    elseif v isa AbstractString
+        _bin_wu8(io, 0x04)
+        _bin_wstr(io, v)
+    elseif v isa Symbol
+        _bin_wu8(io, 0x05)
+        _bin_wsym(io, v)
+    elseif v isa AbstractVector
+        _bin_wu8(io, 0x06)
+        _bin_wu32(io, length(v))
+        for item in v
+            _bin_wstr(io, item isa AbstractString ? item : "")
+        end
+    else
+        _bin_wu8(io, 0x00)
+    end
+end
+
+function _encode_codegraph(g::CodeGraph)::Vector{UInt8}
+    io = IOBuffer()
+    for b in _INDEX_MAGIC
+        _bin_wu8(io, b)
+    end
+    _bin_wstr(io, g.root)
+    _bin_wstr(io, g.git_head)
+    _bin_wsym(io, g.fs_type)
+
+    _bin_wu32(io, length(g.dirs))
+    for (k, v) in g.dirs
+        _bin_wstr(io, k)
+        _bin_wf64(io, v)
+    end
+
+    _bin_wu32(io, length(g.untracked))
+    for u in g.untracked
+        _bin_wstr(io, u)
+    end
+
+    _bin_wu32(io, length(g.last))
+    for (k, v) in g.last
+        _bin_wstr(io, k)
+        _bin_wlast_val(io, v)
+    end
+
+    _bin_wu32(io, length(g.files))
+    for (k, fe) in g.files
+        _bin_wstr(io, k)
+        _bin_wstr(io, fe.path)
+        _bin_wsym(io, fe.language)
+        _bin_wstr(io, fe.sha256)
+        _bin_wf64(io, fe.stamp[1])
+        _bin_wf64(io, fe.stamp[2])
+        _bin_wf64(io, fe.stamp[3])
+        _bin_wu8(io, fe.approximate ? 0x01 : 0x00)
+
+        _bin_wu32(io, length(fe.definitions))
+        for d in fe.definitions
+            _bin_wstr(io, d.name)
+            _bin_wsym(io, d.kind)
+            _bin_wi64(io, d.line)
+        end
+
+        _bin_wu32(io, length(fe.calls))
+        for cl in fe.calls
+            _bin_wstr(io, cl.caller)
+            _bin_wstr(io, cl.callee)
+            _bin_wi64(io, cl.line)
+        end
+
+        _bin_wu32(io, length(fe.references))
+        for rf in fe.references
+            _bin_wstr(io, rf.enclosing)
+            _bin_wstr(io, rf.name)
+            _bin_wsym(io, rf.kind)
+            _bin_wi64(io, rf.line)
+            _bin_wstr(io, rf.target)
+        end
+
+        _bin_wu32(io, length(fe.includes))
+        for inc in fe.includes
+            _bin_wstr(io, inc)
+        end
+
+        _bin_wu32(io, length(fe.imports))
+        for imp in fe.imports
+            _bin_wstr(io, imp)
+        end
+
+        _bin_wu32(io, length(fe.struct_fields))
+        for sf in fe.struct_fields
+            _bin_wstr(io, sf.struct_name)
+            _bin_wstr(io, sf.field_name)
+            _bin_wstr(io, sf.signature)
+            _bin_wi64(io, sf.line)
+            if sf.issue === nothing
+                _bin_wu8(io, 0x00)
+            else
+                _bin_wu8(io, 0x01)
+                _bin_wsym(io, sf.issue)
+            end
+            _bin_wstr(io, sf.type_expr)
+            _bin_wu32(io, length(sf.type_symbols))
+            for ts in sf.type_symbols
+                _bin_wstr(io, ts)
+            end
+        end
+
+        if fe.error === nothing
+            _bin_wu8(io, 0x00)
+        else
+            _bin_wu8(io, 0x01)
+            _bin_wstr(io, fe.error)
+        end
+    end
+    return take!(io)
+end
+
+@inline function _bin_ru8(c::_BinCursor)::UInt8
+    c.ok || return 0x00
+    p = c.pos
+    if p > length(c.data)
+        c.ok = false
+        return 0x00
+    end
+    c.pos = p + 1
+    return @inbounds c.data[p]
+end
+
+@inline function _bin_ru32(c::_BinCursor)::UInt32
+    c.ok || return UInt32(0)
+    p = c.pos
+    if p + 3 > length(c.data)
+        c.ok = false
+        return UInt32(0)
+    end
+    @inbounds v = UInt32(c.data[p]) |
+                 (UInt32(c.data[p + 1]) << 8) |
+                 (UInt32(c.data[p + 2]) << 16) |
+                 (UInt32(c.data[p + 3]) << 24)
+    c.pos = p + 4
+    return v
+end
+
+@inline function _bin_ru64(c::_BinCursor)::UInt64
+    c.ok || return UInt64(0)
+    p = c.pos
+    if p + 7 > length(c.data)
+        c.ok = false
+        return UInt64(0)
+    end
+    @inbounds v = UInt64(c.data[p]) |
+                 (UInt64(c.data[p + 1]) << 8) |
+                 (UInt64(c.data[p + 2]) << 16) |
+                 (UInt64(c.data[p + 3]) << 24) |
+                 (UInt64(c.data[p + 4]) << 32) |
+                 (UInt64(c.data[p + 5]) << 40) |
+                 (UInt64(c.data[p + 6]) << 48) |
+                 (UInt64(c.data[p + 7]) << 56)
+    c.pos = p + 8
+    return v
+end
+
+@inline _bin_ri64(c::_BinCursor)::Int64 = reinterpret(Int64, _bin_ru64(c))
+@inline _bin_rf64(c::_BinCursor)::Float64 = reinterpret(Float64, _bin_ru64(c))
+
+@inline function _bin_rcount(c::_BinCursor, min_bytes::Int=1)::Int
+    n = Int(_bin_ru32(c))
+    c.ok || return 0
+    rem = length(c.data) - c.pos + 1
+    if n < 0 || (min_bytes > 0 && n > rem ÷ min_bytes)
+        c.ok = false
+        return 0
+    end
+    return n
+end
+
+function _bin_rstr(c::_BinCursor)::String
+    n = Int(_bin_ru32(c))
+    c.ok || return ""
+    p = c.pos
+    if n < 0 || p + n - 1 > length(c.data)
+        c.ok = false
+        return ""
+    end
+    n == 0 && return ""
+    buf = Vector{UInt8}(undef, n)
+    copyto!(buf, 1, c.data, p, n)
+    s = String(buf)
+    if !isvalid(s)
+        c.ok = false
+        return ""
+    end
+    c.pos = p + n
+    return s
+end
+
+@inline _bin_rsym(c::_BinCursor)::Symbol = Symbol(_bin_rstr(c))
+
+function _bin_rstr_vec(c::_BinCursor)::Vector{String}
+    n = _bin_rcount(c, 4)
+    out = Vector{String}(undef, n)
+    for i in 1:n
+        out[i] = _bin_rstr(c)
+        c.ok || return out
+    end
+    return out
+end
+
+function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, AbstractString}=nothing)::Union{Nothing, CodeGraph}
+    length(data) >= length(_INDEX_MAGIC) || return nothing
+    for (i, b) in enumerate(_INDEX_MAGIC)
+        @inbounds data[i] == b || return nothing
+    end
+    c = _BinCursor(data, length(_INDEX_MAGIC) + 1, true)
+    root = _bin_rstr(c)
+    c.ok || return nothing
+    if expected_root !== nothing && _normroot(root) != _normroot(expected_root)
+        return nothing
+    end
+    git_head = _bin_rstr(c)
+    fs_type = _bin_rsym(c)
+    c.ok || return nothing
+
+    ndirs = _bin_rcount(c, 12)
+    dirs = Dict{String,Float64}()
+    sizehint!(dirs, ndirs)
+    for _ in 1:ndirs
+        k = _bin_rstr(c)
+        dirs[k] = _bin_rf64(c)
+        c.ok || return nothing
+    end
+
+    nuntracked = _bin_rcount(c, 4)
+    untracked = Set{String}()
+    sizehint!(untracked, nuntracked)
+    for _ in 1:nuntracked
+        push!(untracked, _bin_rstr(c))
+        c.ok || return nothing
+    end
+
+    nlast = _bin_rcount(c, 5)
+    last = Dict{String,Any}()
+    sizehint!(last, nlast)
+    for _ in 1:nlast
+        k = _bin_rstr(c)
+        tag = _bin_ru8(c)
+        val::Any = if tag == 0x00
+            nothing
+        elseif tag == 0x01
+            Int(_bin_ri64(c))
+        elseif tag == 0x02
+            _bin_rf64(c)
+        elseif tag == 0x03
+            _bin_ru8(c) != 0x00
+        elseif tag == 0x04
+            _bin_rstr(c)
+        elseif tag == 0x05
+            _bin_rsym(c)
+        elseif tag == 0x06
+            _bin_rstr_vec(c)
+        else
+            c.ok = false
+            nothing
+        end
+        c.ok || return nothing
+        last[k] = val
+    end
+
+    nfiles = _bin_rcount(c, 40)
+    files = Dict{String,FileEntry}()
+    sizehint!(files, nfiles)
+    for _ in 1:nfiles
+        key = _bin_rstr(c)
+        fpath = _bin_rstr(c)
+        lang = _bin_rsym(c)
+        sha = _bin_rstr(c)
+        s1 = _bin_rf64(c)
+        s2 = _bin_rf64(c)
+        s3 = _bin_rf64(c)
+        approx = _bin_ru8(c) != 0x00
+        c.ok || return nothing
+
+        ndefs = _bin_rcount(c, 16)
+        defs = Vector{Definition}(undef, ndefs)
+        for i in 1:ndefs
+            defs[i] = Definition(_bin_rstr(c), _bin_rsym(c), Int(_bin_ri64(c)))
+            c.ok || return nothing
+        end
+
+        ncalls = _bin_rcount(c, 16)
+        calls = Vector{Call}(undef, ncalls)
+        for i in 1:ncalls
+            calls[i] = Call(_bin_rstr(c), _bin_rstr(c), Int(_bin_ri64(c)))
+            c.ok || return nothing
+        end
+
+        nrefs = _bin_rcount(c, 24)
+        refs = Vector{Reference}(undef, nrefs)
+        for i in 1:nrefs
+            refs[i] = Reference(_bin_rstr(c), _bin_rstr(c), _bin_rsym(c), Int(_bin_ri64(c)), _bin_rstr(c))
+            c.ok || return nothing
+        end
+
+        incs = _bin_rstr_vec(c)
+        imps = _bin_rstr_vec(c)
+        c.ok || return nothing
+
+        nsf = _bin_rcount(c, 29)
+        sfs = Vector{StructFieldInfo}(undef, nsf)
+        for i in 1:nsf
+            sn = _bin_rstr(c)
+            fn = _bin_rstr(c)
+            sig = _bin_rstr(c)
+            ln = Int(_bin_ri64(c))
+            has_issue = _bin_ru8(c)
+            iss = if has_issue == 0x00
+                nothing
+            elseif has_issue == 0x01
+                _bin_rsym(c)
+            else
+                c.ok = false
+                nothing
+            end
+            texpr = _bin_rstr(c)
+            tsyms = _bin_rstr_vec(c)
+            c.ok || return nothing
+            sfs[i] = StructFieldInfo(sn, fn, sig, ln, iss, texpr, tsyms)
+        end
+
+        has_err = _bin_ru8(c)
+        err = if has_err == 0x00
+            nothing
+        elseif has_err == 0x01
+            _bin_rstr(c)
+        else
+            c.ok = false
+            nothing
+        end
+        c.ok || return nothing
+
+        files[key] = FileEntry(fpath, lang, sha, (s1, s2, s3), approx, defs, calls, refs, incs, imps, sfs, err)
+    end
+
+    (c.ok && c.pos == length(data) + 1) || return nothing
+    return CodeGraph(root, files, last, dirs, git_head, untracked, fs_type)
+end
+
 """
     save_index(g::CodeGraph, path::AbstractString = default_index_cache_path(g.root)) -> String
 
@@ -1270,15 +1663,10 @@ function save_index(g::CodeGraph, path::AbstractString=default_index_cache_path(
     dest = abspath(expanduser(String(path)))
     _ensure_cache_dir!(dirname(dest))
     tmp = dest * ".tmp." * string(getpid()) * "." * string(rand(UInt32))
-    payload = (
-        format=INDEX_CACHE_FORMAT,
-        julia_version=string(VERSION),
-        root=g.root,
-        graph=g,
-    )
+    bytes = _encode_codegraph(g)
     try
         open(tmp, "w") do io
-            Serialization.serialize(io, payload)
+            write(io, bytes)
         end
         Sys.isunix() && chmod(tmp, 0o600)
         mv(tmp, dest; force=true)
@@ -1299,21 +1687,12 @@ is missing, corrupt, from an incompatible format, or for a different `expected_r
 function load_index(path::AbstractString; expected_root::Union{Nothing, AbstractString}=nothing)
     src = abspath(expanduser(String(path)))
     isfile(src) || return nothing
-    payload = try
-        open(src, "r") do io
-            Serialization.deserialize(io)
-        end
+    bytes = try
+        read(src)
     catch
         return nothing
     end
-    payload isa NamedTuple || return nothing
-    get(payload, :format, 0) == INDEX_CACHE_FORMAT || return nothing
-    g = get(payload, :graph, nothing)
-    g isa CodeGraph || return nothing
-    if expected_root !== nothing && _normroot(g.root) != _normroot(expected_root)
-        return nothing
-    end
-    return g
+    return _decode_codegraph(bytes; expected_root=expected_root)
 end
 
 """

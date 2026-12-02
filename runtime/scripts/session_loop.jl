@@ -100,7 +100,9 @@ empty!(Base.Multimedia.displays)
 pushdisplay(Palette.TurnDisplay())
 
 # Without the REPL loaded, `@doc sum` returns a raw DocStr instead of the
-# rendered docstring.
+# rendered docstring. Ensure @stdlib stays reachable even when invoked from a
+# stripped Pkg.test() JULIA_LOAD_PATH environment.
+"@stdlib" in LOAD_PATH || push!(LOAD_PATH, "@stdlib")
 import REPL
 
 

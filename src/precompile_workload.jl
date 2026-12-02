@@ -101,10 +101,14 @@ end
         end
         let p_tmp = mktempdir()
             try
+                p_repo = joinpath(p_tmp, "repo")
+                mkpath(p_repo)
+                write(joinpath(p_repo, "a.jl"), "struct S; x::Int; end\nf_wl(s::S) = s.x + 1\n")
                 p_cache = joinpath(p_tmp, "pharos_wl.jls")
-                g_wl = Pharos.CodeGraph(p_tmp, Dict{String, Pharos.FileEntry}("a.jl" => Pharos._julia_entry("a.jl", "struct S; x::Int; end\n", "0", (0.0, 0.0, 0.0))), Dict{String, Any}())
-                Pharos.save_index(g_wl, p_cache)
-                Pharos.load_index(p_cache; expected_root=p_tmp)
+                Pharos.load_or_build(p_repo; cache_path=p_cache)
+                Pharos.load_or_build(p_repo; cache_path=p_cache)
+                inspect_ircode(+, (Int, Int))
+                inspect_effects(+, (Int, Int))
             finally
                 rm(p_tmp; recursive=true, force=true)
             end
