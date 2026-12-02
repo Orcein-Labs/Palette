@@ -815,6 +815,9 @@ impl Router {
         if action != "create" && args.contains_key("blas_threads") {
             return Err(Fault::value("blas_threads is only valid when creating a workspace"));
         }
+        if action != "create" && args.contains_key("nthreads") {
+            return Err(Fault::value("nthreads is only valid when creating a workspace"));
+        }
         if action != "close" && args.contains_key("purge_snapshot") {
             return Err(Fault::value("purge_snapshot is only valid when closing a workspace"));
         }
@@ -835,6 +838,13 @@ impl Router {
                 Some(v) => match v.as_i64().filter(|&n| (1..=256).contains(&n)) {
                     Some(n) => Some(n as u64),
                     None => return Err(Fault::value("blas_threads must be an integer in 1..=256")),
+                },
+            };
+            let nthreads = match args.get("nthreads") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64().filter(|&n| (1..=256).contains(&n)) {
+                    Some(n) => Some(n as u64),
+                    None => return Err(Fault::value("nthreads must be an integer in 1..=256")),
                 },
             };
             let project_root_id = args.get("project_root_id").and_then(Value::as_str).unwrap_or("default").to_string();
@@ -869,6 +879,9 @@ impl Router {
                 }
                 if let Some(bt) = blas_threads {
                     entry["blas_threads"] = json!(bt);
+                }
+                if let Some(nt) = nthreads {
+                    entry["nthreads"] = json!(nt);
                 }
                 reg["workspaces"][&identifier] = entry.clone();
                 if scope == "project" {
@@ -1326,6 +1339,9 @@ impl Worker {
         if let Some(n) = self.entry.get("blas_threads").and_then(Value::as_u64) {
             command.env("PALETTE_BLAS_THREADS", n.to_string());
         }
+        if let Some(n) = self.entry.get("nthreads").and_then(Value::as_u64) {
+            command.env("PALETTE_NTHREADS", n.to_string());
+        }
         if let Some(path) = &config.host_commands {
             command.env("PALETTE_HOST_COMMANDS", path);
         } else {
@@ -1448,6 +1464,7 @@ fn tools(limits: (f64, f64)) -> Value {
         "attach": {"type": "boolean", "description": "On create (default true), bind context_id as the default route for this workspace; requires context_id on create (explicit attach=true without context_id emits a warning and leaves the default route unchanged)."}, "project_root_id": {"type": "string", "maxLength": 64},
         "depot_mode": {"enum": ["isolated", "shared_readonly"], "description": "isolated (default) uses only the workspace depot; shared_readonly appends the user's standard ~/.julia depot read-only behind the workspace depot to reuse precompiled caches."},
         "blas_threads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional OpenBLAS/BLAS thread count applied automatically on kernel boot and revival (e.g. 1 for deterministic CPU benchmarks)."},
+        "nthreads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional Julia worker thread count (--threads / JULIA_NUM_THREADS) applied automatically on kernel boot and revival (e.g. 1 for strict single-thread isolation during heavy background jobs)."},
         "purge_snapshot": {"type": "boolean", "description": "Only valid on close. When true, deletes saved snapshot and sidecar files for this workspace instead of retaining them."}},
         "required": ["action"], "additionalProperties": false});
     let tools = [
@@ -2623,6 +2640,26 @@ mod tests {
         assert_eq!(res["blas_threads"], json!(1));
 
         let Value::Object(bad) = json!({"action": "list", "blas_threads": 1}) else { unreachable!() };
+        assert!(r.workspace_control(&bad).unwrap_err().message.contains("only valid when creating"));
+    }
+
+    #[test]
+    fn workspace_create_supports_nthreads_option() {
+        let (_tmp, r) = router(4);
+        let schema = tools(r.limits).as_array().unwrap().iter().find(|t| t["name"] == "palette_workspace").unwrap()["inputSchema"].clone();
+        assert!(validate(&json!({"action": "create", "scope": "open", "nthreads": 1}), &schema).is_ok());
+        assert!(validate(&json!({"action": "create", "scope": "open", "nthreads": 4, "blas_threads": 1}), &schema).is_ok());
+        assert!(validate(&json!({"action": "create", "scope": "open", "nthreads": 0}), &schema).is_err());
+        assert!(validate(&json!({"action": "create", "scope": "open", "nthreads": 257}), &schema).is_err());
+        assert!(validate(&json!({"action": "create", "scope": "open", "nthreads": 1.5}), &schema).is_err());
+        assert!(validate(&json!({"action": "create", "scope": "open", "nthreads": "1"}), &schema).is_err());
+
+        let Value::Object(args) = json!({"action": "create", "workspace_id": "t1-world", "scope": "open", "nthreads": 1, "blas_threads": 1}) else { unreachable!() };
+        let res = r.workspace_control(&args).unwrap();
+        assert_eq!(res["nthreads"], json!(1));
+        assert_eq!(res["blas_threads"], json!(1));
+
+        let Value::Object(bad) = json!({"action": "list", "nthreads": 1}) else { unreachable!() };
         assert!(r.workspace_control(&bad).unwrap_err().message.contains("only valid when creating"));
     }
 

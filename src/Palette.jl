@@ -338,7 +338,7 @@ packages and reloads, kept late-output files, the task epoch, restore and
 checkpoint notices, the session context and code graphs. The precompile
 workload runs it so none of its state is baked into the package image.
 """
-function reset_kernel_state!(; process::Bool=false)
+function reset_kernel_state!(; process::Bool=false, keep_state_dir::Bool=false)
     state = GLOBAL_STATE[]
     if state !== nothing
         empty!(state.execution_history)
@@ -360,8 +360,13 @@ function reset_kernel_state!(; process::Bool=false)
     empty!(HOST_JOBS); empty!(HOST_JOB_RESULTS); empty!(HOST_JOB_RESULT_ORDER)
     empty!(TOOL_USES); empty!(TOOL_SOURCES); empty!(TOOL_STUBS); empty!(LOADED_TOOLS)
     process || return nothing
-    isempty(STATE_DIR[]) || rm(STATE_DIR[]; recursive=true, force=true)
-    STATE_DIR[] = ""
+    lock(_JOB_LOCK) do
+        empty!(ACTIVE_JOB_PROCS)
+    end
+    if !keep_state_dir
+        isempty(STATE_DIR[]) || rm(STATE_DIR[]; recursive=true, force=true)
+        STATE_DIR[] = ""
+    end
     REVIVAL_REPORT[] = ""
     revival_observation!()
     LAST_SAVED_CALL[] = 0
@@ -1092,7 +1097,19 @@ macro alloc_barrier(ex)
 end
 warntype_summary(f, args...) = Palette.warntype_summary(f, args...)
 warntype_summary_call(f, args...) = Palette.warntype_summary_call(f, args...)
-inspect_ir(f, args...) = Palette.inspect_ir(f, args...)
+inspect_ir(f, args...; kwargs...) = Palette.inspect_ir(f, args...; kwargs...)
+scratch_dir(; create::Bool=true) = Palette.scratch_dir(; create)
+jobs_dir(; create::Bool=true) = Palette.jobs_dir(; create)
+clear_scratch!(; kwargs...) = Palette.clear_scratch!(; kwargs...)
+spawn_job(cmd::Cmd; kwargs...) = Palette.spawn_job(cmd; kwargs...)
+spawn_job(code_or_file::AbstractString; kwargs...) = Palette.spawn_job(code_or_file; kwargs...)
+poll_job(job_id::AbstractString; kwargs...) = Palette.poll_job(job_id; kwargs...)
+read_job_log(job_id::AbstractString; kwargs...) = Palette.read_job_log(job_id; kwargs...)
+kill_job(job_id::AbstractString; kwargs...) = Palette.kill_job(job_id; kwargs...)
+wait_job(job_id::AbstractString; kwargs...) = Palette.wait_job(job_id; kwargs...)
+list_jobs(; kwargs...) = Palette.list_jobs(; kwargs...)
+patch_file(path::AbstractString, target::AbstractString, replacement::AbstractString; kwargs...) =
+    Palette.patch_file(path, target, replacement; kwargs...)
 set_blas_threads!(n::Integer) = Palette.set_blas_threads!(n)
 get_blas_threads() = Palette.get_blas_threads()
 serve_unix_socket(handler::Function, path::AbstractString; kwargs...) =
@@ -1721,6 +1738,9 @@ const _MAIN_SYNC_EXCLUDED_NAMES = Set{Symbol}((
     :Base, :Core, :Main, :Palette, :Api, :Pharos, :Joovy,
     :UUIDs, :Dates, :JSON, :SHA, :Sockets, :Serialization, :Test,
     :Statistics, :PrecompileTools, :REPL, :InteractiveUtils, :LinearAlgebra, :Random,
+    :Pkg, :Printf, :Mmap, :Markdown, :Logging, :TOML, :Artifacts, :Downloads,
+    :Libdl, :SparseArrays, :Profile, :Unicode, :DelimitedFiles, :Distributed,
+    :SharedArrays, :Base64,
 ))
 
 function _is_user_scope_module(val::Module, scope_mod::Module)
@@ -2735,7 +2755,58 @@ const _INSPECT_STATIC_CORE_BUILTINS = let s = Set{Any}()
     s
 end
 
-function _inspect_ir_tuple(f, tt::Type{<:Tuple})
+const _INTERACTIVE_UTILS_PKG = Base.PkgId(Base.UUID("b77e0a4c-d291-57a0-90e8-8db25a27a240"), "InteractiveUtils")
+const _LLVM_FP_SIMD_RE = r"<(?:vscale\s+x\s+)?[0-9]+\s+x\s+(?:float|double|half|bfloat)>"
+const _LLVM_FMULADD_RE = r"@llvm\.fmuladd\."
+const _LLVM_FMUL_CONTRACT_RE = r"\bfmul\s+(?:[a-z]+\s+)*contract\b"
+const _LLVM_FADD_CONTRACT_RE = r"\bfadd\s+(?:[a-z]+\s+)*contract\b"
+const _LLVM_GENERIC_DISPATCH_RE = r"@i?jl_apply_generic\b"
+const _LLVM_GC_ALLOC_RE = r"@(?:julia\.gc_alloc_obj|i?jl_alloc_genericmemory(?:_unchecked)?|i?jl_alloc_array_[123]d|i?jl_box_[a-z0-9]+|i?jl_genericmemory_copy(?:to|_slice)?)\b"
+const _LLVM_MEMCHECK_RE = r"\bvector\.memcheck\b"
+const _LLVM_COLD_THROW_RE = r"@i?jl_(?:throw|bounds_error|error|type_error|undef_var_error)\b"
+const _LLVM_JULIA_CALLEE_RE = r"\b(?:(?:tail|musttail|notail)\s+)?(?:call|invoke)\b[^\n]*@(j_[A-Za-z0-9_]+|j1_[A-Za-z0-9_]+|julia_[A-Za-z0-9_]+)\("
+
+function _analyze_llvm_ir(f, tt::Type{<:Tuple})
+    iu = Base.require(_INTERACTIVE_UTILS_PKG)
+    io = IOBuffer()
+    Base.invokelatest(iu.code_llvm, io, f, tt; raw=true, debuginfo=:none)
+    ir_text = String(take!(io))
+    has_fp_simd = occursin(_LLVM_FP_SIMD_RE, ir_text)
+    has_fma = occursin(_LLVM_FMULADD_RE, ir_text) ||
+              (occursin(_LLVM_FMUL_CONTRACT_RE, ir_text) && occursin(_LLVM_FADD_CONTRACT_RE, ir_text))
+    has_generic = occursin(_LLVM_GENERIC_DISPATCH_RE, ir_text)
+    has_gc_alloc = occursin(_LLVM_GC_ALLOC_RE, ir_text)
+    has_memcheck = occursin(_LLVM_MEMCHECK_RE, ir_text)
+
+    # Filter out cold error/throw blocks ending in `unreachable` when scanning live returning callees
+    unverified = String[]
+    seen_callees = Set{String}()
+    blocks = split(ir_text, r"\n(?=[A-Za-z0-9_$.]+:\s*(?:;[^\n]*)?\n)")
+    for blk in blocks
+        is_cold = occursin(r"\bunreachable\b", blk) && occursin(_LLVM_COLD_THROW_RE, blk)
+        is_cold && continue
+        for m in eachmatch(_LLVM_JULIA_CALLEE_RE, blk)
+            nm = String(m.captures[1])
+            startswith(nm, "j_throw") && continue
+            if !(nm in seen_callees)
+                push!(seen_callees, nm)
+                length(unverified) < 8 && push!(unverified, nm)
+            end
+        end
+    end
+
+    return (
+        has_fp_simd = has_fp_simd,
+        has_fma = has_fma,
+        has_generic_dispatch = has_generic,
+        has_gc_alloc = has_gc_alloc,
+        has_vector_memcheck = has_memcheck,
+        unverified_callees = unverified,
+        llvm_lines = count('\n', ir_text) + (isempty(ir_text) ? 0 : 1),
+    )
+end
+
+function _inspect_ir_tuple(f, tt::Type{<:Tuple}; llvm::Bool=false)
     return _timed_op("palette.inspect_ir", () -> begin
         CC = Core.Compiler
         EA = CC.EscapeAnalysis
@@ -2828,6 +2899,7 @@ function _inspect_ir_tuple(f, tt::Type{<:Tuple})
         catch
             "$(f)$(tt)"
         end
+        llvm_info = llvm ? _analyze_llvm_ir(f, tt) : nothing
         lines = String[
             "method   : $(first(sig_str, 120))",
             "return   : $(rt) (concrete=$(isconcretetype(rt)), stmts=$(nstmts))",
@@ -2837,8 +2909,11 @@ function _inspect_ir_tuple(f, tt::Type{<:Tuple})
             "allocs   : $(isempty(allocs) ? "none" : join(allocs, "; "))",
             "invokes  : $(isempty(invokes) ? "none" : join(invokes, "; "))",
         ]
+        if llvm_info !== nothing
+            push!(lines, "llvm     : fp_simd=$(llvm_info.has_fp_simd) fma=$(llvm_info.has_fma) gc_alloc=$(llvm_info.has_gc_alloc) memcheck=$(llvm_info.has_vector_memcheck) generic=$(llvm_info.has_generic_dispatch) callees=$(isempty(llvm_info.unverified_callees) ? "none" : join(llvm_info.unverified_callees, ",")) (lines=$(llvm_info.llvm_lines))")
+        end
         summary_str = join(lines, "\n")
-        return (
+        base_res = (
             method=sig_str,
             return_type=rt,
             is_concrete=isconcretetype(rt) && isempty(any_ssas),
@@ -2850,22 +2925,25 @@ function _inspect_ir_tuple(f, tt::Type{<:Tuple})
             non_inlined_invokes=invokes,
             summary=summary_str,
         )
+        return llvm_info === nothing ? base_res : merge(base_res, (llvm=llvm_info,))
     end)
 end
 
 """
-    Palette.inspect_ir(f, argtypes_or_args...)
+    Palette.inspect_ir(f, argtypes_or_args...; llvm=false)
 
 Compact (< 20-line) Julia 1.12 compiler diagnostic combining `Base.code_ircode`,
 `Base.infer_effects`, `Core.Compiler.EscapeAnalysis`, dynamic `:call` detection,
-and non-inlined `:invoke` calls.
+and non-inlined `:invoke` calls. Pass `llvm=true` to also certify emitted LLVM
+IR for FP-SIMD, FMA, GC alloc calls, `vector.memcheck`, generic dispatch, and
+live unverified Julia callees.
 """
-function inspect_ir(f, argtypes)
+function inspect_ir(f, argtypes; llvm::Bool=false)
     tt = _is_argtype_spec(argtypes) ? _normalize_argtypes(argtypes) : Tuple{Core.Typeof(argtypes)}
-    return _inspect_ir_tuple(f, tt)
+    return _inspect_ir_tuple(f, tt; llvm)
 end
-inspect_ir(f) = _inspect_ir_tuple(f, Tuple{})
-inspect_ir(f, arg1, arg2, args...) = _inspect_ir_tuple(f, Base.typesof(arg1, arg2, args...))
+inspect_ir(f; llvm::Bool=false) = _inspect_ir_tuple(f, Tuple{}; llvm)
+inspect_ir(f, arg1, arg2, args...; llvm::Bool=false) = _inspect_ir_tuple(f, Base.typesof(arg1, arg2, args...); llvm)
 
 function _git_short_head(dir::AbstractString)::String
     (isempty(dir) || !isdir(dir) || Sys.which("git") === nothing) && return ""
@@ -4121,6 +4199,7 @@ include("pharos.jl")
 # without this const, `isdefined(Palette, :Pharos)` is false in turn code.
 Core.eval(Api, :(const Pharos = $(Pharos)))
 include("tools.jl")
+include("jobs.jl")
 include("precompile_workload.jl")
 
 export KernelState, ExecutionRecord
@@ -4140,6 +4219,7 @@ export request_capability
 export host_request, runtime
 export Api, Pharos, codegraph, codegraph!, definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph, check_files
 export inspect_ir, version, with_reference, revival_mode, revival_mode!, materialize_revival!, fitness_report, telemetry_path
+export scratch_dir, jobs_dir, clear_scratch!, spawn_job, poll_job, read_job_log, kill_job, wait_job, list_jobs, patch_file
 export sh_timeout, sh_quote
 export bind_mmap, eval_isolated, depot_mode, enable_shared_depot!
 export reload_methods!, sync_kernel_modules_to_main!, pin_cache!, get_cache, cache_get!, clear_cache!, bench, @bench

@@ -655,10 +655,23 @@ Palette Session & Code Tools:
   Api.pin(fn, :name; lazy=false)   Zero-byte snapshot pin (rebuilt lazily on revival).
   Api.map_budgeted(f, xs; budget_s=20.0, chunk=16)  Yielding chunked map with soft budget cutoff.
   Api.bench(f, args...) / @bench   Warmup + median/min/alloc benchmark.
+  Api.inspect_ir(f, tt; llvm=false) Compact IRCode + Effects + EscapeAnalysis (+ optional LLVM SIMD/GC certifier).
   Api.warntype_summary(f, args...) Compact Type/Union/Any inference check.
+  Api.patch_file(path, target, replacement; dry_run=false, check_syntax=true) Atomic exact-match edit + Pharos refresh.
+  Api.clear_scratch!(; include_jobs=false, dry_run=false) Clean workspace scratch safely (protects running jobs).
   Api.reinclude_module!(path)      Isolated reload without polluting Main/eval_module.
   Api.reset_bindings!(:x, ...)     Remove stale bindings cleanly.
   Api.promote(:f) / Api.tools()    Promote session helper to `.palette/tools/`.
+""",
+    :jobs => """
+Palette Async Detached Background Jobs (Revival-Proof):
+  Api.spawn_job(code_or_file; name="", project=nothing, nthreads=1, blas_threads=1)
+  Api.spawn_job(cmd::Cmd; name="", cwd=pwd(), env=nothing)
+  Api.poll_job(job_id; tail_lines=20)
+  Api.read_job_log(job_id; offset=0, max_bytes=16384, tail_lines=nothing)
+  Api.wait_job(job_id; timeout_s=30.0, interval_s=0.1)
+  Api.kill_job(job_id; grace_s=2.0)
+  Api.list_jobs(; include_finished=true)
 """,
 )
 
@@ -672,7 +685,7 @@ or list available help topics when called with no arguments.
 function help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing)
     if topic === nothing
         return """
-        Palette.help(topic) — available topics: :Pharos, :contexts, :tools
+        Palette.help(topic) — available topics: :Pharos, :contexts, :tools, :jobs
         Example: Palette.help(:Pharos)
         """
     end
