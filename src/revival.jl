@@ -81,6 +81,22 @@ const INITIAL_ENV = Ref{Dict{String, String}}(Dict{String, String}())
 # What the first call after a revival is told.
 const REVIVAL_REPORT = Ref("")
 const REVIVAL_OBSERVATION = Ref{Dict{String, Any}}(Dict("state" => "fresh_empty_world", "states" => ["fresh_empty_world"]))
+const REVIVAL_MODE = Ref{Union{Nothing, Symbol}}(nothing)
+const LAZY_REVIVAL_MANIFEST = Ref{Union{Nothing, Dict{String, Any}}}(nothing)
+
+function revival_mode()::Symbol
+    override = REVIVAL_MODE[]
+    override !== nothing && return override
+    raw = lowercase(strip(get(ENV, "PALETTE_REVIVAL_MODE", "eager")))
+    return raw == "lazy" ? :lazy : :eager
+end
+
+function revival_mode!(mode::Union{Symbol, AbstractString})::Symbol
+    sym = Symbol(lowercase(strip(String(mode))))
+    sym in (:eager, :lazy) || throw(ArgumentError("revival_mode! expects :eager or :lazy, got $(repr(mode))"))
+    REVIVAL_MODE[] = sym
+    return sym
+end
 
 # Disk-backed read-only mmap bindings: stored in the manifest as tiny metadata
 # recipes (path, eltype, dims, offset, stamp) instead of serializing raw array
@@ -1821,10 +1837,16 @@ first call shows.
 """
 read_or_empty(path) = isfile(path) ? read(path, String) : ""
 
-function revive_state!()
+function revive_state!(; mode::Union{Nothing, Symbol, AbstractString}=nothing)
+    eff_mode = mode === nothing ? revival_mode() : begin
+        s = Symbol(lowercase(strip(String(mode))))
+        s in (:eager, :lazy) || throw(ArgumentError("revive_state! mode must be :eager or :lazy, got $(repr(mode))"))
+        s
+    end
     dir = effective_state_dir()
     path = joinpath(dir, "manifest.json")
     if isempty(dir) || !isfile(path)
+        LAZY_REVIVAL_MANIFEST[] = nothing
         previous = !isempty(dir) && (isfile(joinpath(dir, "last_call")) || isfile(joinpath(dir, "started_call")))
         return revival_observation!(; lost=previous ? ["previous live state: no complete snapshot remains"] : String[],
             text=previous ? "[revival] No complete snapshot remains. Prior live state is lost; workspace files remain." : "")
@@ -1832,6 +1854,7 @@ function revive_state!()
     m = try
         read_json(path)
     catch e
+        LAZY_REVIVAL_MANIFEST[] = nothing
         return revival_observation!(; lost=["previous bindings (snapshot inventory unreadable)"],
             uncertain=["previous binding inventory could not be established"],
             text="[revival] The previous kernel stopped, and its snapshot could not be read " *
@@ -1841,6 +1864,23 @@ function revive_state!()
         text="[revival] The previous kernel's snapshot is in an unknown format ($(get(m, "format", 0)); current $REVIVAL_FORMAT). Nothing was revived.")
     # A state saved for another workspace belongs to another task.
     get(m, "workspace", nothing) == WORKSPACE_ROOT[] || return revival_observation!()
+    return _revive_from_manifest!(m, eff_mode)
+end
+
+"""
+    Palette.materialize_revival!() -> String
+
+Replays a snapshot that was deferred under `revival_mode="lazy"` (`PALETTE_REVIVAL_MODE=lazy`),
+materializing all saved definitions and bindings on demand. No-op when nothing is deferred.
+"""
+function materialize_revival!()
+    m = LAZY_REVIVAL_MANIFEST[]
+    m === nothing && return ""
+    LAZY_REVIVAL_MANIFEST[] = nothing
+    return _revive_from_manifest!(m, :eager)
+end
+
+function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol)
     state = get_kernel_state()
     mod = state.eval_module
     call = Int(m["call"])
@@ -1866,6 +1906,29 @@ function revive_state!()
         apply_configured_blas_threads!()
     catch
     end
+
+    if eff_mode === :lazy
+        LAZY_REVIVAL_MANIFEST[] = m
+        deferred_names = String[string(b["name"]) for b in get(m, "bindings", Any[])]
+        n_defs = length(get(m, "definitions", Any[]))
+        msg = "[revival:lazy] Deferred $(length(deferred_names)) binding(s) and $(n_defs) definition(s) from call $(call); call Palette.materialize_revival!() to replay on demand."
+        REVIVAL_OBSERVATION[] = Dict{String, Any}(
+            "state" => "lazy_deferred",
+            "states" => ["lazy_deferred"],
+            "saved_call" => call,
+            "restored" => String[],
+            "rebuilt" => String[],
+            "stale" => String[],
+            "lost" => String[],
+            "uncertain" => String[],
+            "deferred" => deferred_names,
+            "deferred_count" => length(deferred_names),
+            "deferred_definitions" => n_defs,
+            "text" => msg,
+        )
+        return msg
+    end
+    LAZY_REVIVAL_MANIFEST[] = nothing
 
     bindings_by_name = Dict(b["name"] => b for b in m["bindings"])
     include_alias_names = Set{String}(n for (n, b) in bindings_by_name if b["type"] == "module" && b["class"] == "definition")

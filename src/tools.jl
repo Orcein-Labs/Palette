@@ -460,7 +460,7 @@ end
 
 codegraph!() = default_codegraph_root()
 
-import .Pharos: definitions, callers, locate, grep_defs, audit_structs, find_duplicates
+import .Pharos: definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph
 
 function _resolve_query_graph(graph, root)
     if graph !== nothing
@@ -484,34 +484,111 @@ function _resolve_query_graph(graph, root)
 end
 
 definitions(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
-    Pharos.definitions(_resolve_query_graph(graph, root), name; match, kwargs...)
+    _timed_op("pharos.definitions", () -> Pharos.definitions(_resolve_query_graph(graph, root), name; match, kwargs...))
 definitions(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
-    Pharos.definitions(g, name; match, kwargs...)
+    _timed_op("pharos.definitions", () -> Pharos.definitions(g, name; match, kwargs...))
 
 callers(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
-    Pharos.callers(_resolve_query_graph(graph, root), name; match, kwargs...)
+    _timed_op("pharos.callers", () -> Pharos.callers(_resolve_query_graph(graph, root), name; match, kwargs...))
 callers(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
-    Pharos.callers(g, name; match, kwargs...)
+    _timed_op("pharos.callers", () -> Pharos.callers(g, name; match, kwargs...))
 
 locate(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
-    Pharos.locate(_resolve_query_graph(graph, root), name; match, kwargs...)
+    _timed_op("pharos.locate", () -> Pharos.locate(_resolve_query_graph(graph, root), name; match, kwargs...))
 locate(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
-    Pharos.locate(g, name; match, kwargs...)
+    _timed_op("pharos.locate", () -> Pharos.locate(g, name; match, kwargs...))
 
 references(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; kwargs...) =
-    Pharos.references(g, name; kwargs...)
+    _timed_op("pharos.references", () -> Pharos.references(g, name; kwargs...))
 
 references(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kind::Union{Nothing, Symbol}=nothing, exts=nothing, kwargs...) =
-    Pharos.references(_resolve_query_graph(graph, root), name; match, kind, exts, kwargs...)
+    _timed_op("pharos.references", () -> Pharos.references(_resolve_query_graph(graph, root), name; match, kind, exts, kwargs...))
+
+fields(struct_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, path_prefix::AbstractString="", match::Symbol=:exact) =
+    _timed_op("pharos.fields", () -> Pharos.fields(_resolve_query_graph(graph, root), struct_name; path_prefix, match))
+fields(struct_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; path_prefix::AbstractString="", match::Symbol=:exact) =
+    _timed_op("pharos.fields", () -> Pharos.fields(g, struct_name; path_prefix, match))
+
+callgraph(fn_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
+    _timed_op("pharos.callgraph", () -> Pharos.callgraph(_resolve_query_graph(graph, root), fn_name; depth, direction, path_prefix, max_nodes, include_operators))
+callgraph(fn_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
+    _timed_op("pharos.callgraph", () -> Pharos.callgraph(g, fn_name; depth, direction, path_prefix, max_nodes, include_operators))
 
 grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root=nothing, exts=nothing, kwargs...) =
-    Pharos.grep_defs(_resolve_query_graph(graph, root), pattern; path_prefix, exts, kwargs...)
+    _timed_op("pharos.grep_defs", () -> Pharos.grep_defs(_resolve_query_graph(graph, root), pattern; path_prefix, exts, kwargs...))
 
 audit_structs(; graph=nothing, root=nothing, path_prefix::AbstractString="") =
-    Pharos.audit_structs(_resolve_query_graph(graph, root); path_prefix)
+    _timed_op("pharos.audit_structs", () -> Pharos.audit_structs(_resolve_query_graph(graph, root); path_prefix))
 
 find_duplicates(; graph=nothing, root=nothing, kwargs...) =
-    Pharos.find_duplicates(_resolve_query_graph(graph, root); kwargs...)
+    _timed_op("pharos.find_duplicates", () -> Pharos.find_duplicates(_resolve_query_graph(graph, root); kwargs...))
+
+"""
+    Palette.check_files(paths; graph=nothing, root=nothing)
+
+Fast syntax validation (`Meta.parseall` on every `.jl` file) paired with targeted
+incremental `Pharos.refresh!(g; files=...)` over the specified file(s).
+"""
+function check_files(paths::AbstractVector{<:AbstractString}; graph=nothing, root=nothing)
+    return _timed_op("palette.check_files", () -> begin
+        t0 = time_ns()
+        ErrT = NamedTuple{(:file, :line, :error), Tuple{String, Int, String}}
+        errors = ErrT[]
+        abs_paths = String[]
+        for p in paths
+            ap = abspath(String(p))
+            push!(abs_paths, ap)
+            if !isfile(ap)
+                push!(errors, (file=ap, line=0, error="file not found"))
+                continue
+            end
+            if endswith(ap, ".jl")
+                src = read(ap, String)
+                try
+                    ex = Meta.parseall(src; filename=ap)
+                    err_msg = check_parse_errors(ex)
+                    err_msg !== nothing && push!(errors, (file=ap, line=0, error=String(err_msg)))
+                catch e
+                    push!(errors, (file=ap, line=0, error=sprint(showerror, e)))
+                end
+            end
+        end
+
+        reparsed = String[]
+        g = try
+            (graph !== nothing || root !== nothing || ACTIVE_CODEGRAPH_ROOT[] !== nothing || LAST_CODEGRAPH_ROOT[] !== nothing) ?
+                _resolve_query_graph(graph, root) : nothing
+        catch
+            nothing
+        end
+        if g !== nothing
+            g_root = Pharos._normroot(g.root)
+            rel_list = String[]
+            for ap in abs_paths
+                isfile(ap) || continue
+                norm_ap = replace(normpath(ap), '\\' => '/')
+                prefix = g_root == "/" ? "/" : g_root * "/"
+                if startswith(norm_ap, prefix)
+                    push!(rel_list, norm_ap[ncodeunits(prefix)+1:end])
+                end
+            end
+            if !isempty(rel_list)
+                Pharos.refresh!(g; files=rel_list)
+                append!(reparsed, get(g.last, "reparsed_paths", String[]))
+            end
+        end
+        return (
+            ok=isempty(errors),
+            checked=length(abs_paths),
+            errors=errors,
+            reparsed_paths=reparsed,
+            seconds=(time_ns() - t0) / 1.0e9,
+        )
+    end)
+end
+
+check_files(path::AbstractString; graph=nothing, root=nothing) =
+    check_files(String[String(path)]; graph, root)
 
 function summary(g::Pharos.CodeGraph; max_files::Int=50)
     return Pharos.summary(g; max_files)
@@ -540,7 +617,15 @@ Api.locate(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; match::Symb
 Api.locate(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
     locate(g, name; match, kwargs...)
 Api.references(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; kwargs...) =
-    Pharos.references(g, name; kwargs...)
+    references(g, name; kwargs...)
+Api.fields(g::Pharos.CodeGraph, struct_name::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact) =
+    fields(struct_name, g; path_prefix, match)
+Api.fields(struct_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; path_prefix::AbstractString="", match::Symbol=:exact) =
+    fields(struct_name, g; path_prefix, match)
+Api.callgraph(g::Pharos.CodeGraph, fn_name::Union{AbstractString, Symbol}; depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
+    callgraph(fn_name, g; depth, direction, path_prefix, max_nodes, include_operators)
+Api.callgraph(fn_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
+    callgraph(fn_name, g; depth, direction, path_prefix, max_nodes, include_operators)
 Api.grep_defs(g::Pharos.CodeGraph, pattern::Union{AbstractString, Regex}; path_prefix::AbstractString="", exts=nothing, kwargs...) =
     grep_defs(g, pattern; path_prefix, exts, kwargs...)
 Api.audit_structs(g::Pharos.CodeGraph; path_prefix::AbstractString="") =
