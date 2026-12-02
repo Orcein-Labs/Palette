@@ -803,3 +803,143 @@ function patch_file(path::AbstractString,
         )
     end)
 end
+
+# ==============================================================================
+# Darwin Wave 3: Disposable Isolated Subprocess Evaluator (sandbox_eval)
+# ==============================================================================
+
+"""
+    Palette.sandbox_eval(code::AbstractString; nthreads=1, timeout_s=30.0, project=nothing, env=Dict{String, String}())
+        -> NamedTuple{(:ok, :exit_code, :timed_out, :stdout, :stderr, :wall_ms), Tuple{Bool, Int, Bool, String, String, Float64}}
+
+Evaluate Julia `code` in a fresh, disposable `julia --startup-file=no --threads=<nthreads>`
+subprocess so destructive global mutations (e.g. `Base` type piracy), package loads,
+crashes, or runaway hangs cannot contaminate the parent Julia session. Forces
+`JULIA_NUM_THREADS=<nthreads>` and `OPENBLAS_NUM_THREADS=1` (both overridable via `env`),
+kills the child process group cleanly on `timeout_s` without leaving zombies, and captures
+`stdout`, `stderr`, `exit_code`, and `wall_ms`.
+"""
+function sandbox_eval(
+    code::AbstractString;
+    nthreads::Integer = 1,
+    timeout_s::Real = 30.0,
+    project::Union{Nothing, AbstractString} = nothing,
+    env::AbstractDict = Dict{String, String}(),
+)
+    nt = Int(nthreads)
+    nt >= 1 || throw(ArgumentError("sandbox_eval: nthreads must be >= 1, got $nt"))
+    t_lim = Float64(timeout_s)
+    (isfinite(t_lim) && t_lim > 0.0) || throw(ArgumentError("sandbox_eval: timeout_s must be finite and > 0, got $timeout_s"))
+
+    return _timed_op("palette.sandbox_eval", () -> begin
+        t0 = time_ns()
+        proj = if project === nothing
+            ap = Base.active_project()
+            ap === nothing ? "" : dirname(String(ap))
+        else
+            strip(String(project))
+        end
+
+        julia_bin = joinpath(Sys.BINDIR, Base.julia_exename())
+        tmp_dir = mktempdir(; prefix="palette_sandbox_eval_")
+        script_path = joinpath(tmp_dir, "eval.jl")
+        out_path = joinpath(tmp_dir, "stdout.txt")
+        err_path = joinpath(tmp_dir, "stderr.txt")
+        kill_timer = Ref{Union{Timer, Nothing}}(nothing)
+        timed_out = Ref(false)
+        pid = 0
+        proc::Union{Nothing, Base.Process} = nothing
+
+        try
+            src = String(code)
+            write(script_path, src * (isempty(src) || endswith(src, '\n') ? "" : "\n"))
+
+            argv = String[julia_bin, "--startup-file=no", "--threads=$(nt)"]
+            if !isempty(proj)
+                push!(argv, "--project=$(proj)")
+            end
+            push!(argv, script_path)
+
+            merged_env = Dict{String, String}()
+            for (k, v) in ENV
+                merged_env[String(k)] = String(v)
+            end
+            merged_env["JULIA_NUM_THREADS"] = string(nt)
+            merged_env["OPENBLAS_NUM_THREADS"] = "1"
+            merged_env["PALETTE_BLAS_THREADS"] = "1"
+            for (k, v) in env
+                merged_env[String(k)] = string(v)
+            end
+
+            work_dir = !isempty(WORKSPACE_ROOT[]) && isdir(WORKSPACE_ROOT[]) ? WORKSPACE_ROOT[] : pwd()
+            detached_cmd = Cmd(ignorestatus(Cmd(argv)); dir=work_dir, env=merged_env, detach=true)
+
+            proc = open(out_path, "w") do o_io
+                open(err_path, "w") do e_io
+                    run(pipeline(detached_cmd; stdin=devnull, stdout=o_io, stderr=e_io); wait=false)
+                end
+            end
+            pid = try
+                Int(getpid(proc))
+            catch
+                0
+            end
+
+            timer = Timer(t_lim) do _
+                if proc !== nothing && process_running(proc)
+                    timed_out[] = true
+                    _kill_process_group(proc, pid, Base.SIGTERM)
+                    kill_timer[] = Timer(0.2) do _
+                        proc !== nothing && process_running(proc) && _kill_process_group(proc, pid, Base.SIGKILL)
+                    end
+                end
+            end
+
+            try
+                wait(proc)
+            catch e
+                e isa InterruptException || rethrow()
+                timed_out[] = true
+                _kill_process_group(proc, pid, Base.SIGKILL)
+                try
+                    wait(proc)
+                catch
+                end
+                rethrow()
+            finally
+                close(timer)
+                kt = kill_timer[]
+                kt === nothing || close(kt)
+                if proc !== nothing && process_running(proc)
+                    _kill_process_group(proc, pid, Base.SIGKILL)
+                    try
+                        wait(proc)
+                    catch
+                    end
+                end
+            end
+
+            out_s = isfile(out_path) ? read(out_path, String) : ""
+            err_s = isfile(err_path) ? read(err_path, String) : ""
+            exit_code = if timed_out[]
+                124
+            elseif proc.termsignal > 0
+                128 + Int(proc.termsignal)
+            else
+                Int(proc.exitcode)
+            end
+            ok = !timed_out[] && exit_code == 0
+            wall_ms = round((time_ns() - t0) / 1.0e6; digits=3)
+            return (
+                ok = ok,
+                exit_code = exit_code,
+                timed_out = timed_out[],
+                stdout = out_s,
+                stderr = err_s,
+                wall_ms = wall_ms,
+            )
+        finally
+            rm(tmp_dir; recursive=true, force=true)
+        end
+    end)
+end

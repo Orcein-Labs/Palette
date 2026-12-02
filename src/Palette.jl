@@ -987,7 +987,12 @@ reloads() = deepcopy(Palette.RELOAD_REPORTS)
 revival() = deepcopy(Palette.REVIVAL_OBSERVATION[])
 revival_mode() = Palette.revival_mode()
 revival_mode!(mode::Union{Symbol, AbstractString}) = Palette.revival_mode!(mode)
-materialize_revival!() = Palette.materialize_revival!()
+revival_summary_mode() = Palette.revival_summary_mode()
+revival_summary_mode!(mode::Union{Nothing, Symbol, AbstractString}) = Palette.revival_summary_mode!(mode)
+materialize_revival!(; revival_summary::Union{Nothing, Symbol, AbstractString}=nothing) =
+    Palette.materialize_revival!(; revival_summary)
+prune_completed_processes!(mod::Module=Palette.get_kernel_state().eval_module) =
+    Palette.prune_completed_processes!(mod)
 fitness_report(; path::AbstractString=Palette.telemetry_path()) = Palette.fitness_report(; path)
 telemetry_path(; create::Bool=false) = Palette.telemetry_path(; create)
 version(; workspace_root::AbstractString=Palette.WORKSPACE_ROOT[]) = Palette.version(; workspace_root)
@@ -1110,6 +1115,7 @@ wait_job(job_id::AbstractString; kwargs...) = Palette.wait_job(job_id; kwargs...
 list_jobs(; kwargs...) = Palette.list_jobs(; kwargs...)
 patch_file(path::AbstractString, target::AbstractString, replacement::AbstractString; kwargs...) =
     Palette.patch_file(path, target, replacement; kwargs...)
+sandbox_eval(code::AbstractString; kwargs...) = Palette.sandbox_eval(code; kwargs...)
 set_blas_threads!(n::Integer) = Palette.set_blas_threads!(n)
 get_blas_threads() = Palette.get_blas_threads()
 serve_unix_socket(handler::Function, path::AbstractString; kwargs...) =
@@ -1771,6 +1777,7 @@ function sync_kernel_modules_to_main!(scope_mod::Module)
         startswith(string(sym), '#') && continue
         latest_isdefined(scope_mod, sym) || continue
         val = latest_global(scope_mod, sym)
+        _is_completed_process_handle(val) && continue
         val isa Module || continue
         _is_sandbox_module(val) && continue
         (val === scope_mod || val === Base || val === Core || val === Core.Main ||
@@ -4218,8 +4225,8 @@ export execute, mean
 export request_capability
 export host_request, runtime
 export Api, Pharos, codegraph, codegraph!, definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph, check_files
-export inspect_ir, version, with_reference, revival_mode, revival_mode!, materialize_revival!, fitness_report, telemetry_path
-export scratch_dir, jobs_dir, clear_scratch!, spawn_job, poll_job, read_job_log, kill_job, wait_job, list_jobs, patch_file
+export inspect_ir, version, with_reference, revival_mode, revival_mode!, revival_summary_mode, revival_summary_mode!, materialize_revival!, prune_completed_processes!, fitness_report, telemetry_path
+export scratch_dir, jobs_dir, clear_scratch!, spawn_job, poll_job, read_job_log, kill_job, wait_job, list_jobs, patch_file, sandbox_eval
 export sh_timeout, sh_quote
 export bind_mmap, eval_isolated, depot_mode, enable_shared_depot!
 export reload_methods!, sync_kernel_modules_to_main!, pin_cache!, get_cache, cache_get!, clear_cache!, bench, @bench

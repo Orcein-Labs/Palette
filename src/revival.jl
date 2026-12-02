@@ -80,8 +80,16 @@ const CALL_FILES = Dict{Int, Vector{Tuple{String, Tuple{Float64, Int}}}}()
 const INITIAL_ENV = Ref{Dict{String, String}}(Dict{String, String}())
 # What the first call after a revival is told.
 const REVIVAL_REPORT = Ref("")
-const REVIVAL_OBSERVATION = Ref{Dict{String, Any}}(Dict("state" => "fresh_empty_world", "states" => ["fresh_empty_world"]))
+const REVIVAL_OBSERVATION = Ref{Dict{String, Any}}(Dict(
+    "state" => "fresh_empty_world",
+    "states" => ["fresh_empty_world"],
+    "dropped_processes" => String[],
+    "dropped_process_count" => 0,
+    "summary_mode" => "full",
+    "elapsed_ms" => nothing,
+))
 const REVIVAL_MODE = Ref{Union{Nothing, Symbol}}(nothing)
+const REVIVAL_SUMMARY_MODE = Ref{Union{Nothing, Symbol}}(nothing)
 const LAZY_REVIVAL_MANIFEST = Ref{Union{Nothing, Dict{String, Any}}}(nothing)
 
 function revival_mode()::Symbol
@@ -96,6 +104,91 @@ function revival_mode!(mode::Union{Symbol, AbstractString})::Symbol
     sym in (:eager, :lazy) || throw(ArgumentError("revival_mode! expects :eager or :lazy, got $(repr(mode))"))
     REVIVAL_MODE[] = sym
     return sym
+end
+
+function _normalize_revival_summary_mode(mode::Union{Symbol, AbstractString})::Symbol
+    sym = Symbol(lowercase(strip(String(mode))))
+    sym in (:full, :compact) || throw(ArgumentError("revival_summary must be :full or :compact, got $(repr(mode))"))
+    return sym
+end
+
+function _workspace_revival_summary_setting()::Union{Nothing, Symbol}
+    ws = WORKSPACE_ROOT[]
+    isempty(ws) && return nothing
+    for rel in (joinpath(".palette", "settings.json"), joinpath(".palette", "config.json"), joinpath(".palette", "revival.json"))
+        p = joinpath(ws, rel)
+        isfile(p) || continue
+        cfg = try
+            read_json(p)
+        catch
+            nothing
+        end
+        cfg isa AbstractDict || continue
+        raw = get(cfg, "revival_summary", nothing)
+        raw === nothing && continue
+        (raw isa AbstractString && isempty(strip(raw))) && continue
+        return _normalize_revival_summary_mode(raw isa Symbol ? raw : string(raw))
+    end
+    return nothing
+end
+
+function revival_summary_mode()::Symbol
+    override = REVIVAL_SUMMARY_MODE[]
+    override !== nothing && return override
+    raw = strip(get(ENV, "PALETTE_REVIVAL_SUMMARY", ""))
+    isempty(raw) || return _normalize_revival_summary_mode(raw)
+    ws_setting = _workspace_revival_summary_setting()
+    ws_setting !== nothing && return ws_setting
+    return :full
+end
+
+function revival_summary_mode!(mode::Union{Symbol, AbstractString})::Symbol
+    sym = _normalize_revival_summary_mode(mode)
+    REVIVAL_SUMMARY_MODE[] = sym
+    return sym
+end
+revival_summary_mode!(::Nothing) = (REVIVAL_SUMMARY_MODE[] = nothing; revival_summary_mode())
+
+@inline function _is_completed_process_handle(@nospecialize(v))::Bool
+    (v isa Base.Process || v isa Base.ProcessChain) || return false
+    return try
+        Base.process_exited(v) || !Base.process_running(v)
+    catch
+        false
+    end
+end
+
+"""
+    Palette.prune_completed_processes!(mod::Module=get_kernel_state().eval_module) -> Vector{String}
+
+Drop non-const exited `Base.Process` / `Base.ProcessChain` bindings in `mod`
+(resetting them to `nothing` and clearing tracking metadata) while leaving
+still-running process handles untouched. Returns sorted dropped binding names.
+"""
+function prune_completed_processes!(mod::Module=get_kernel_state().eval_module)::Vector{String}
+    dropped = String[]
+    state = GLOBAL_STATE[]
+    is_session_mod = state !== nothing && mod === state.eval_module
+    for sym in sort!(Base.invokelatest(names, mod; all=true, imported=false))
+        sym in KERNEL_BINDINGS && continue
+        startswith(string(sym), '#') && continue
+        latest_isdefined(mod, sym) || continue
+        v = latest_global(mod, sym)
+        _is_completed_process_handle(v) || continue
+        Base.invokelatest(isconst, mod, sym) && continue
+        try
+            Core.eval(mod, Expr(:global, Expr(:(=), sym, QuoteNode(nothing))))
+            push!(dropped, string(sym))
+            if is_session_mod
+                delete!(BINDING_SEEN, sym)
+                delete!(BINDING_ORIGINS, sym)
+                delete!(BINDING_IDENTITIES, sym)
+                delete!(state.variables, string(sym))
+            end
+        catch
+        end
+    end
+    return dropped
 end
 
 # Disk-backed read-only mmap bindings: stored in the manifest as tiny metadata
@@ -623,24 +716,27 @@ function pinned()
 end
 
 function revival_observation!(; restored=String[], rebuilt=String[], stale=String[], lost=String[],
-                               uncertain=String[], saved_call=nothing, text="")
+                               uncertain=String[], dropped_processes=String[], saved_call=nothing,
+                               summary_mode="full", elapsed_ms=nothing, text="")
     positive = !isempty(restored) || !isempty(rebuilt)
     attention = !isempty(stale) || !isempty(lost) || !isempty(uncertain)
     state = positive && attention ? "partially_restored" : !isempty(uncertain) ? "uncertain" :
             !isempty(lost) ? "lost" : !isempty(stale) ? "stale" : positive ? "restored" : "fresh_empty_world"
     states = unique([state; positive ? ["restored"] : String[]; isempty(stale) ? String[] : ["stale"];
                      isempty(lost) ? String[] : ["lost"]; isempty(uncertain) ? String[] : ["uncertain"]])
+    dp = collect(String, dropped_processes)
     REVIVAL_OBSERVATION[] = Dict{String, Any}("state" => state, "states" => states, "saved_call" => saved_call,
         "restored" => restored, "rebuilt" => rebuilt, "stale" => stale, "lost" => lost,
-        "uncertain" => uncertain, "text" => text)
+        "uncertain" => uncertain, "dropped_processes" => dp, "dropped_process_count" => length(dp),
+        "summary_mode" => string(summary_mode), "elapsed_ms" => elapsed_ms, "text" => text)
     return text
 end
 
 function revival_summary()
     report = REVIVAL_OBSERVATION[]
-    summary = Dict{String, Any}(k => get(report, k, nothing) for k in ("state", "states", "saved_call"))
-    summary["counts"] = Dict(k => length(get(report, k, String[])) for k in ("restored", "rebuilt", "stale", "lost", "uncertain"))
-    for key in ("stale", "lost", "uncertain")
+    summary = Dict{String, Any}(k => get(report, k, nothing) for k in ("state", "states", "saved_call", "summary_mode", "elapsed_ms"))
+    summary["counts"] = Dict(k => length(get(report, k, String[])) for k in ("restored", "rebuilt", "stale", "lost", "uncertain", "dropped_processes"))
+    for key in ("stale", "lost", "uncertain", "dropped_processes")
         summary[key] = [first(s, 240) for s in first(get(report, key, String[]), 6)]
     end
     haskey(report, "checkpoint") && (summary["checkpoint"] = checkpoint_summary(report["checkpoint"]))
@@ -1560,12 +1656,17 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
     end
     bindings = Dict{String, Any}[]
     groups = Group[]
+    dropped_processes = String[]
     for (k, sym) in enumerate(sort!(Base.invokelatest(names, mod; all=true)))
         k % 32 == 0 && give_way() && return nothing
         session_binding(mod, sym) || continue
         latest_isdefined(mod, sym) || continue
         v = latest_global(mod, sym)
         name = string(sym)
+        if _is_completed_process_handle(v)
+            push!(dropped_processes, name)
+            continue
+        end
         setcall = get(BINDING_SEEN, sym, (UInt(0), call))[2]
         b = Dict{String, Any}("name" => name, "type" => short_type(v), "call" => setcall,
                               # Asked of Julia: a const from an included file has no const entry.
@@ -1775,6 +1876,8 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
         "used_files" => [[p, collect(s), c] for (p, (s, c)) in USED_FILES],
         "workspace_packages" => Dict(string(nameof(mod_)) => Dict(k => collect(v) for (k, v) in snap) for (mod_, snap) in WORKSPACE_PACKAGES),
         "processes" => [first(cmd, 200) for (_, cmd, _) in background_processes()],
+        "dropped_processes" => dropped_processes,
+        "dropped_process_count" => length(dropped_processes),
         "bytes" => total, "sidecar_bytes" => sidecar_total, "seconds" => round(time() - started, digits=3))
     for f in written
         dest = joinpath(dir, f)
@@ -1837,18 +1940,23 @@ first call shows.
 """
 read_or_empty(path) = isfile(path) ? read(path, String) : ""
 
-function revive_state!(; mode::Union{Nothing, Symbol, AbstractString}=nothing)
+function revive_state!(; mode::Union{Nothing, Symbol, AbstractString}=nothing,
+                       revival_summary::Union{Nothing, Symbol, AbstractString}=nothing)
+    t0 = time_ns()
     eff_mode = mode === nothing ? revival_mode() : begin
         s = Symbol(lowercase(strip(String(mode))))
         s in (:eager, :lazy) || throw(ArgumentError("revive_state! mode must be :eager or :lazy, got $(repr(mode))"))
         s
     end
+    eff_summary = revival_summary === nothing ? revival_summary_mode() : _normalize_revival_summary_mode(revival_summary)
+    elapsed_ms() = round((time_ns() - t0) / 1.0e6; digits=1)
     dir = effective_state_dir()
     path = joinpath(dir, "manifest.json")
     if isempty(dir) || !isfile(path)
         LAZY_REVIVAL_MANIFEST[] = nothing
         previous = !isempty(dir) && (isfile(joinpath(dir, "last_call")) || isfile(joinpath(dir, "started_call")))
         return revival_observation!(; lost=previous ? ["previous live state: no complete snapshot remains"] : String[],
+            summary_mode=string(eff_summary), elapsed_ms=elapsed_ms(),
             text=previous ? "[revival] No complete snapshot remains. Prior live state is lost; workspace files remain." : "")
     end
     m = try
@@ -1857,30 +1965,35 @@ function revive_state!(; mode::Union{Nothing, Symbol, AbstractString}=nothing)
         LAZY_REVIVAL_MANIFEST[] = nothing
         return revival_observation!(; lost=["previous bindings (snapshot inventory unreadable)"],
             uncertain=["previous binding inventory could not be established"],
+            summary_mode=string(eff_summary), elapsed_ms=elapsed_ms(),
             text="[revival] The previous kernel stopped, and its snapshot could not be read " *
                  "($(first(sprint(showerror, e), 160))). Nothing was revived; files in the workspace remain.")
     end
     get(m, "format", 0) == REVIVAL_FORMAT || return revival_observation!(; lost=["previous snapshot: incompatible format"],
+        summary_mode=string(eff_summary), elapsed_ms=elapsed_ms(),
         text="[revival] The previous kernel's snapshot is in an unknown format ($(get(m, "format", 0)); current $REVIVAL_FORMAT). Nothing was revived.")
     # A state saved for another workspace belongs to another task.
-    get(m, "workspace", nothing) == WORKSPACE_ROOT[] || return revival_observation!()
-    return _revive_from_manifest!(m, eff_mode)
+    get(m, "workspace", nothing) == WORKSPACE_ROOT[] ||
+        return revival_observation!(; summary_mode=string(eff_summary), elapsed_ms=elapsed_ms())
+    return _revive_from_manifest!(m, eff_mode, eff_summary, t0)
 end
 
 """
-    Palette.materialize_revival!() -> String
+    Palette.materialize_revival!(; revival_summary=nothing) -> String
 
 Replays a snapshot that was deferred under `revival_mode="lazy"` (`PALETTE_REVIVAL_MODE=lazy`),
 materializing all saved definitions and bindings on demand. No-op when nothing is deferred.
 """
-function materialize_revival!()
+function materialize_revival!(; revival_summary::Union{Nothing, Symbol, AbstractString}=nothing)
+    eff_summary = revival_summary === nothing ? revival_summary_mode() : _normalize_revival_summary_mode(revival_summary)
+    t0 = time_ns()
     m = LAZY_REVIVAL_MANIFEST[]
     m === nothing && return ""
     LAZY_REVIVAL_MANIFEST[] = nothing
-    return _revive_from_manifest!(m, :eager)
+    return _revive_from_manifest!(m, :eager, eff_summary, t0)
 end
 
-function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol)
+function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summary::Symbol=:full, t0::UInt64=time_ns())
     state = get_kernel_state()
     mod = state.eval_module
     call = Int(m["call"])
@@ -1911,7 +2024,13 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol)
         LAZY_REVIVAL_MANIFEST[] = m
         deferred_names = String[string(b["name"]) for b in get(m, "bindings", Any[])]
         n_defs = length(get(m, "definitions", Any[]))
-        msg = "[revival:lazy] Deferred $(length(deferred_names)) binding(s) and $(n_defs) definition(s) from call $(call); call Palette.materialize_revival!() to replay on demand."
+        dropped_procs = String[string(p) for p in get(m, "dropped_processes", String[])]
+        elapsed_ms = round((time_ns() - t0) / 1.0e6; digits=1)
+        msg = if eff_summary === :compact
+            "[revival:lazy] call $(call): deferred=$(length(deferred_names)), defs=$(n_defs), dropped_processes=$(length(dropped_procs)), $(elapsed_ms) ms"
+        else
+            "[revival:lazy] Deferred $(length(deferred_names)) binding(s) and $(n_defs) definition(s) from call $(call); call Palette.materialize_revival!() to replay on demand."
+        end
         REVIVAL_OBSERVATION[] = Dict{String, Any}(
             "state" => "lazy_deferred",
             "states" => ["lazy_deferred"],
@@ -1921,6 +2040,10 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol)
             "stale" => String[],
             "lost" => String[],
             "uncertain" => String[],
+            "dropped_processes" => dropped_procs,
+            "dropped_process_count" => length(dropped_procs),
+            "summary_mode" => string(eff_summary),
+            "elapsed_ms" => elapsed_ms,
             "deferred" => deferred_names,
             "deferred_count" => length(deferred_names),
             "deferred_definitions" => n_defs,
@@ -2095,13 +2218,15 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol)
 
     # Everything after the replay runs in the world the replay made: checks
     # call methods it defined (an @enum's names, a type's `show`).
-    return Base.invokelatest(finish_revival, m, mod, state, call, pending, failed, errors, changed_files, replay, attempted)
+    return Base.invokelatest(finish_revival, m, mod, state, call, pending, failed, errors, changed_files, replay, attempted, eff_summary, t0)
 end
 
-function finish_revival(m, mod, state, call, pending, failed, errors, changed_files, replay, attempted)
+function finish_revival(m, mod, state, call, pending, failed, errors, changed_files, replay, attempted,
+                        eff_summary::Symbol=:full, t0::UInt64=time_ns())
     dir = effective_state_dir()
     lines = String[]
     exact = String[]; rebuilt = String[]; approx = String[]; stale = String[]; lost = String[]; ephem = String[]
+    dropped_procs = String[string(p) for p in get(m, "dropped_processes", String[])]
     # Bindings found the same as when they were saved, for a restore's receipt.
     same = Set{String}()
     pins = pinned_files(m["definitions"])
@@ -2360,6 +2485,8 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
             end
         elseif cls == "ephemeral"
             push!(ephem, fmt_binding(b))
+        elseif cls == "dropped_process"
+            n in dropped_procs || push!(dropped_procs, n)
         else
             r = get(b, "recipe", "")
             push!(lost, "$(fmt_binding(b)): $(get(b, "reason", "not revived"))" * (isempty(r) ? "" : "; it came from `$r`"))
@@ -2431,7 +2558,8 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     isempty(rebuilt) || push!(lines, short_list("rebuilt from source", rebuilt))
     isempty(exact) || push!(lines, short_list("restored exactly", exact))
     isempty(ephem) || push!(lines, short_list("ephemeral (RAM-only, skipped by design)", ephem))
-    isempty(bindings) && push!(lines, "  (the previous kernel had no bindings)")
+    isempty(dropped_procs) || push!(lines, short_list("auto-dropped completed processes", dropped_procs))
+    isempty(bindings) && isempty(dropped_procs) && push!(lines, "  (the previous kernel had no bindings)")
     unseen = filter(unseen_path, unique!([String(m["active_project"]); String.(m["load_path"])]))
     isempty(unseen) || push!(lines, "  The saved active project or LOAD_PATH named " * join(("`$p`" for p in unseen), ", ") *
                                     ", which is not visible to this kernel (a new runtime generation or a removed checkout); " *
@@ -2442,7 +2570,27 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     uncertain = copy(approx)
     !restoring && last > call && push!(uncertain, "$(calls_text(call + 1, last)) completed after the saved snapshot")
     stopped === nothing || push!(uncertain, "call $(stopped.call) stopped before it completed")
-    text = revival_observation!(; restored=exact, rebuilt, stale, lost, uncertain, saved_call=call, text=join(lines, "\n"))
+    elapsed_ms = round((time_ns() - t0) / 1.0e6; digits=1)
+    report_text = if eff_summary === :compact
+        restored_count = length(exact) + length(rebuilt) + length(stale) + length(approx)
+        skipped_count = length(lost) + length(ephem)
+        state_tag = (!isempty(lost) || !isempty(uncertain)) ? "partial" : "ok"
+        extras = String["exact=$(length(exact))", "rebuilt=$(length(rebuilt))"]
+        isempty(stale) || push!(extras, "stale=$(length(stale))")
+        isempty(approx) || push!(extras, "changed=$(length(approx))")
+        attn = String[]
+        data_block === nothing || push!(attn, "data_blocked=true")
+        (!restoring && last > call) && push!(attn, "post_snapshot_calls=$(last - call)")
+        stopped === nothing || push!(attn, "stopped_call=$(stopped.call)")
+        isempty(procs) || push!(attn, "stopped_bg_procs=$(length(procs))")
+        attn_str = isempty(attn) ? "" : ", " * join(attn, ", ")
+        "[revival] call $(call) ($(state_tag)): restored=$(restored_count) ($(join(extras, ", "))), skipped=$(skipped_count) (lost=$(length(lost)), ephemeral=$(length(ephem))), dropped_processes=$(length(dropped_procs))$(attn_str), $(elapsed_ms) ms"
+    else
+        join(lines, "\n")
+    end
+    text = revival_observation!(; restored=exact, rebuilt, stale, lost, uncertain,
+        dropped_processes=dropped_procs, saved_call=call,
+        summary_mode=string(eff_summary), elapsed_ms=elapsed_ms, text=report_text)
     receipt === nothing || (REVIVAL_OBSERVATION[]["checkpoint"] = receipt)
     return text
 end

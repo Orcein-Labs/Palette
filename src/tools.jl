@@ -658,13 +658,16 @@ Palette Session & Code Tools:
   Api.inspect_ir(f, tt; llvm=false) Compact IRCode + Effects + EscapeAnalysis (+ optional LLVM SIMD/GC certifier).
   Api.warntype_summary(f, args...) Compact Type/Union/Any inference check.
   Api.patch_file(path, target, replacement; dry_run=false, check_syntax=true) Atomic exact-match edit + Pharos refresh.
+  Api.revival_summary_mode!(:compact|:full)  Configure 1-line compact or full revival summary.
+  Api.prune_completed_processes!() Drop exited Base.Process / ProcessChain handles in workspace.
   Api.clear_scratch!(; include_jobs=false, dry_run=false) Clean workspace scratch safely (protects running jobs).
   Api.reinclude_module!(path)      Isolated reload without polluting Main/eval_module.
   Api.reset_bindings!(:x, ...)     Remove stale bindings cleanly.
   Api.promote(:f) / Api.tools()    Promote session helper to `.palette/tools/`.
 """,
     :jobs => """
-Palette Async Detached Background Jobs (Revival-Proof):
+Palette Async Detached Background Jobs & Subprocess Isolation:
+  Api.sandbox_eval(code; nthreads=1, timeout_s=30.0, project=nothing, env=Dict())
   Api.spawn_job(code_or_file; name="", project=nothing, nthreads=1, blas_threads=1)
   Api.spawn_job(cmd::Cmd; name="", cwd=pwd(), env=nothing)
   Api.poll_job(job_id; tail_lines=20)
