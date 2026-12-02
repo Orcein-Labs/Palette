@@ -1026,6 +1026,8 @@ trust(name::Symbol) = Palette.trust_request(name)
 codegraph(root::AbstractString=Palette.default_codegraph_root()) = Palette.codegraph(root)
 codegraph!(root::Union{Nothing, AbstractString}) = Palette.codegraph!(root)
 codegraph!() = Palette.codegraph!()
+use_codegraph!(root::Union{Nothing, AbstractString}) = Palette.use_codegraph!(root)
+use_codegraph!() = Palette.use_codegraph!()
 codegraphs() = Palette.codegraphs()
 refresh!(; files=nothing, full::Bool=false) = Palette.refresh_active_codegraph!(; files, full)
 definitions(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
@@ -1103,6 +1105,11 @@ end
 warntype_summary(f, args...) = Palette.warntype_summary(f, args...)
 warntype_summary_call(f, args...) = Palette.warntype_summary_call(f, args...)
 inspect_ir(f, args...; kwargs...) = Palette.inspect_ir(f, args...; kwargs...)
+inspect_ircode(f, args...) = Palette.inspect_ircode(f, args...)
+inspect_effects(f, args...) = Palette.inspect_effects(f, args...)
+alloc_breakdown(f, args...; warmup::Int=1) = Palette.alloc_breakdown(f, args...; warmup)
+certify_kernel(f, tt, args...; allow_any::Bool=false, allow_alloc::Bool=false, allow_mut::Bool=false, warmup::Int=1) =
+    Palette.certify_kernel(f, tt, args...; allow_any, allow_alloc, allow_mut, warmup)
 scratch_dir(; create::Bool=true) = Palette.scratch_dir(; create)
 jobs_dir(; create::Bool=true) = Palette.jobs_dir(; create)
 clear_scratch!(; kwargs...) = Palette.clear_scratch!(; kwargs...)
@@ -1116,6 +1123,7 @@ list_jobs(; kwargs...) = Palette.list_jobs(; kwargs...)
 patch_file(path::AbstractString, target::AbstractString, replacement::AbstractString; kwargs...) =
     Palette.patch_file(path, target, replacement; kwargs...)
 sandbox_eval(code::AbstractString; kwargs...) = Palette.sandbox_eval(code; kwargs...)
+pkg_test(pkg_dir::AbstractString; kwargs...) = Palette.pkg_test(pkg_dir; kwargs...)
 set_blas_threads!(n::Integer) = Palette.set_blas_threads!(n)
 get_blas_threads() = Palette.get_blas_threads()
 serve_unix_socket(handler::Function, path::AbstractString; kwargs...) =
@@ -2813,127 +2821,163 @@ function _analyze_llvm_ir(f, tt::Type{<:Tuple})
     )
 end
 
+function _analyze_ir_core(f, tt::Type{<:Tuple})
+    CC = Core.Compiler
+    EA = CC.EscapeAnalysis
+    ir_pairs = Base.invokelatest(Base.code_ircode, f, tt)
+    isempty(ir_pairs) && error("no matching method found for $(f) with argtypes $(tt)")
+    ir, raw_rt = ir_pairs[1]
+    rt = CC.widenconst(raw_rt)
+    eff = Base.invokelatest(Base.infer_effects, f, tt)
+    nargs = length(ir.argtypes)
+    interp = CC.NativeInterpreter()
+    ea = try
+        EA.analyze_escapes(ir, nargs, CC.optimizer_lattice(interp), CC.get_escape_cache(interp))
+    catch
+        nothing
+    end
+
+    nstmts = length(ir.stmts)
+    used = falses(nstmts)
+    function _mark_use(x)
+        if x isa Core.SSAValue && 1 <= x.id <= nstmts
+            used[x.id] = true
+        elseif x isa Expr
+            foreach(_mark_use, x.args)
+        elseif x isa Core.ReturnNode && isdefined(x, :val)
+            _mark_use(x.val)
+        elseif x isa Core.GotoIfNot
+            _mark_use(x.cond)
+        elseif x isa Core.PhiNode
+            for k in eachindex(x.values)
+                isassigned(x.values, k) && _mark_use(x.values[k])
+            end
+        elseif isdefined(Core, :PhiCNode) && x isa Core.PhiCNode
+            for k in eachindex(x.values)
+                isassigned(x.values, k) && _mark_use(x.values[k])
+            end
+        elseif (x isa Core.PiNode || x isa Core.UpsilonNode) && isdefined(x, :val)
+            _mark_use(x.val)
+        end
+    end
+    for i in 1:nstmts
+        _mark_use(ir.stmts[i][:stmt])
+    end
+
+    any_ssa_indices = Int[]
+    any_ssas = String[]
+    dyn_calls = String[]
+    allocs = String[]
+    invokes = String[]
+
+    for i in 1:nstmts
+        st = ir.stmts[i][:stmt]
+        (st === nothing || st isa Core.GotoNode || st isa Core.GotoIfNot || st isa Core.ReturnNode ||
+         (isdefined(Core, :EnterNode) && st isa Core.EnterNode) ||
+         (isdefined(Core, :NewvarNode) && st isa Core.NewvarNode) ||
+         (st isa Expr && st.head in (:enter, :leave, :pop_exception, :loopinfo, :boundscheck, :inbounds,
+                                     :gc_preserve_begin, :gc_preserve_end, :meta, :code_coverage_effect))) && continue
+        ty = CC.widenconst(ir.stmts[i][:type])
+        ty === Union{} && continue
+
+        # Skip dead void :invoke nodes whose IR slot falls back to Any while the callee returns Nothing.
+        eff_ty = (st isa Expr && st.head === :invoke && !used[i] && !isempty(st.args) && st.args[1] isa Core.CodeInstance) ?
+                 CC.widenconst(st.args[1].rettype) : ty
+        if used[i] && eff_ty === Any
+            push!(any_ssa_indices, i)
+            length(any_ssas) < 6 && push!(any_ssas, "%$(i)::Any = $(first(string(st), 60))")
+        end
+
+        esc_info = (ea === nothing || (nargs + i) > length(ea.escapes)) ? nothing : ea.escapes[nargs + i]
+        if st isa Expr && st.head === :call && !isempty(st.args)
+            c = st.args[1]
+            val = c isa GlobalRef ? (isdefined(c.mod, c.name) ? getfield(c.mod, c.name) : nothing) : c
+            if val === Core.memorynew
+                push!(allocs, "%$(i) memorynew($(ty))")
+            elseif !(val isa Core.IntrinsicFunction || val in _INSPECT_STATIC_CORE_BUILTINS)
+                push!(dyn_calls, "%$(i) call $(c)")
+            end
+        elseif st isa Expr && st.head === :foreigncall && !isempty(st.args)
+            cname = st.args[1]
+            cname_str = cname isa QuoteNode ? string(cname.value) : string(cname)
+            if occursin(r"^(?:i?jl_alloc_|i?jl_gc_alloc|i?jl_box_|i?jl_new_struct|i?jl_string_to_variable)", cname_str)
+                push!(allocs, "%$(i) foreigncall($(cname_str))::$(ty)")
+            end
+        elseif st isa Expr && st.head === :new
+            if ty === Core.Box || (ty isa DataType && !Base.isbitstype(ty) && Base.ismutabletype(ty) &&
+               (esc_info === nothing || !EA.has_no_escape(esc_info)))
+                esc_tag = esc_info === nothing ? "unknown" :
+                          (EA.has_return_escape(esc_info) ? "ret" : EA.has_arg_escape(esc_info) ? "arg" :
+                           EA.has_thrown_escape(esc_info) ? "throw" : "all")
+                push!(allocs, "%$(i) %new($(ty)) [esc=$(esc_tag)]")
+            end
+        elseif st isa Expr && st.head === :invoke && !isempty(st.args) && st.args[1] isa Core.CodeInstance
+            mi = st.args[1].def
+            if mi isa Core.MethodInstance && mi.def isa Method
+                nm = string(mi.def.name)
+                if !startswith(nm, "throw") && length(invokes) < 6
+                    push!(invokes, "%$(i) $(nm)::$(CC.widenconst(st.args[1].rettype))")
+                end
+            end
+        end
+    end
+
+    sig_str = try
+        string(Base.invokelatest(which, f, tt))
+    catch
+        "$(f)$(tt)"
+    end
+    return (
+        method = sig_str,
+        return_type = rt,
+        is_concrete_return = isconcretetype(rt),
+        effects = eff,
+        n_stmts = nstmts,
+        any_ssa_indices = any_ssa_indices,
+        any_ssas = any_ssas,
+        dynamic_call_sites = dyn_calls,
+        alloc_sites = allocs,
+        non_inlined_invokes = invokes,
+    )
+end
+
 function _inspect_ir_tuple(f, tt::Type{<:Tuple}; llvm::Bool=false)
     return _timed_op("palette.inspect_ir", () -> begin
-        CC = Core.Compiler
-        EA = CC.EscapeAnalysis
-        ir_pairs = Base.invokelatest(Base.code_ircode, f, tt)
-        isempty(ir_pairs) && error("no matching method found for $(f) with argtypes $(tt)")
-        ir, raw_rt = ir_pairs[1]
-        rt = CC.widenconst(raw_rt)
-        eff = Base.invokelatest(Base.infer_effects, f, tt)
-        nargs = length(ir.argtypes)
-        interp = CC.NativeInterpreter()
-        ea = try
-            EA.analyze_escapes(ir, nargs, CC.optimizer_lattice(interp), CC.get_escape_cache(interp))
-        catch
-            nothing
-        end
-
-        nstmts = length(ir.stmts)
-        used = falses(nstmts)
-        function _mark_use(x)
-            if x isa Core.SSAValue && 1 <= x.id <= nstmts
-                used[x.id] = true
-            elseif x isa Expr
-                foreach(_mark_use, x.args)
-            elseif x isa Core.ReturnNode && isdefined(x, :val)
-                _mark_use(x.val)
-            elseif x isa Core.GotoIfNot
-                _mark_use(x.cond)
-            elseif x isa Core.PhiNode
-                for k in eachindex(x.values)
-                    isassigned(x.values, k) && _mark_use(x.values[k])
-                end
-            elseif (x isa Core.PiNode || x isa Core.UpsilonNode) && isdefined(x, :val)
-                _mark_use(x.val)
-            end
-        end
-        for i in 1:nstmts
-            _mark_use(ir.stmts[i][:stmt])
-        end
-
-        any_ssas = String[]
-        dyn_calls = String[]
-        allocs = String[]
-        invokes = String[]
-
-        for i in 1:nstmts
-            st = ir.stmts[i][:stmt]
-            (st === nothing || st isa Core.GotoNode || st isa Core.GotoIfNot || st isa Core.ReturnNode ||
-             (isdefined(Core, :EnterNode) && st isa Core.EnterNode) ||
-             (isdefined(Core, :NewvarNode) && st isa Core.NewvarNode) ||
-             (st isa Expr && st.head in (:enter, :leave, :pop_exception, :loopinfo, :boundscheck, :inbounds, :gc_preserve_begin, :gc_preserve_end, :meta))) && continue
-            ty = CC.widenconst(ir.stmts[i][:type])
-            ty === Union{} && continue
-
-            eff_ty = (st isa Expr && st.head === :invoke && !used[i] && !isempty(st.args) && st.args[1] isa Core.CodeInstance) ?
-                     CC.widenconst(st.args[1].rettype) : ty
-            if eff_ty === Any && length(any_ssas) < 6
-                push!(any_ssas, "%$(i)::Any = $(first(string(st), 60))")
-            end
-
-            esc_info = (ea === nothing || (nargs + i) > length(ea.escapes)) ? nothing : ea.escapes[nargs + i]
-            if st isa Expr && st.head === :call && !isempty(st.args)
-                c = st.args[1]
-                val = c isa GlobalRef ? (isdefined(c.mod, c.name) ? getfield(c.mod, c.name) : nothing) : c
-                if val === Core.memorynew
-                    length(allocs) < 6 && push!(allocs, "%$(i) memorynew($(ty))")
-                elseif !(val isa Core.IntrinsicFunction || val in _INSPECT_STATIC_CORE_BUILTINS)
-                    length(dyn_calls) < 6 && push!(dyn_calls, "%$(i) call $(c)")
-                end
-            elseif st isa Expr && st.head === :new
-                if ty === Core.Box || (ty isa DataType && !Base.isbitstype(ty) && Base.ismutabletype(ty) &&
-                   (esc_info === nothing || !EA.has_no_escape(esc_info)))
-                    esc_tag = esc_info === nothing ? "unknown" :
-                              (EA.has_return_escape(esc_info) ? "ret" : EA.has_arg_escape(esc_info) ? "arg" :
-                               EA.has_thrown_escape(esc_info) ? "throw" : "all")
-                    length(allocs) < 6 && push!(allocs, "%$(i) %new($(ty)) [esc=$(esc_tag)]")
-                end
-            elseif st isa Expr && st.head === :invoke && !isempty(st.args) && st.args[1] isa Core.CodeInstance
-                mi = st.args[1].def
-                if mi isa Core.MethodInstance && mi.def isa Method
-                    nm = string(mi.def.name)
-                    if !startswith(nm, "throw") && length(invokes) < 6
-                        push!(invokes, "%$(i) $(nm)::$(CC.widenconst(st.args[1].rettype))")
-                    end
-                end
-            end
-        end
-
-        sig_str = try
-            string(Base.invokelatest(which, f, tt))
-        catch
-            "$(f)$(tt)"
-        end
+        core = _analyze_ir_core(f, tt)
+        dyn_preview = core.dynamic_call_sites[1:min(6, length(core.dynamic_call_sites))]
+        alloc_preview = core.alloc_sites[1:min(6, length(core.alloc_sites))]
         llvm_info = llvm ? _analyze_llvm_ir(f, tt) : nothing
         lines = String[
-            "method   : $(first(sig_str, 120))",
-            "return   : $(rt) (concrete=$(isconcretetype(rt)), stmts=$(nstmts))",
-            "effects  : $(eff)",
-            "any_ssa  : $(isempty(any_ssas) ? "none" : join(any_ssas, "; "))",
-            "dyn_call : $(isempty(dyn_calls) ? "none" : join(dyn_calls, "; "))",
-            "allocs   : $(isempty(allocs) ? "none" : join(allocs, "; "))",
-            "invokes  : $(isempty(invokes) ? "none" : join(invokes, "; "))",
+            "method   : $(first(core.method, 120))",
+            "return   : $(core.return_type) (concrete=$(core.is_concrete_return), stmts=$(core.n_stmts))",
+            "effects  : $(core.effects)",
+            "any_ssa  : $(isempty(core.any_ssas) ? "none" : join(core.any_ssas, "; "))",
+            "dyn_call : $(isempty(dyn_preview) ? "none" : join(dyn_preview, "; "))",
+            "allocs   : $(isempty(alloc_preview) ? "none" : join(alloc_preview, "; "))",
+            "invokes  : $(isempty(core.non_inlined_invokes) ? "none" : join(core.non_inlined_invokes, "; "))",
         ]
         if llvm_info !== nothing
             push!(lines, "llvm     : fp_simd=$(llvm_info.has_fp_simd) fma=$(llvm_info.has_fma) gc_alloc=$(llvm_info.has_gc_alloc) memcheck=$(llvm_info.has_vector_memcheck) generic=$(llvm_info.has_generic_dispatch) callees=$(isempty(llvm_info.unverified_callees) ? "none" : join(llvm_info.unverified_callees, ",")) (lines=$(llvm_info.llvm_lines))")
         end
         summary_str = join(lines, "\n")
         base_res = (
-            method=sig_str,
-            return_type=rt,
-            is_concrete=isconcretetype(rt) && isempty(any_ssas),
-            effects=eff,
-            n_stmts=nstmts,
-            any_ssas=any_ssas,
-            dynamic_calls=dyn_calls,
-            allocations=allocs,
-            non_inlined_invokes=invokes,
+            method=core.method,
+            return_type=core.return_type,
+            is_concrete=core.is_concrete_return && isempty(core.any_ssas),
+            effects=core.effects,
+            n_stmts=core.n_stmts,
+            any_ssas=core.any_ssas,
+            dynamic_calls=dyn_preview,
+            allocations=alloc_preview,
+            non_inlined_invokes=core.non_inlined_invokes,
             summary=summary_str,
         )
         return llvm_info === nothing ? base_res : merge(base_res, (llvm=llvm_info,))
     end)
+end
+
+function _resolve_inspect_argtypes(f, argtypes)
+    return _is_argtype_spec(argtypes) ? _normalize_argtypes(argtypes) : Tuple{Core.Typeof(argtypes)}
 end
 
 """
@@ -2945,12 +2989,154 @@ and non-inlined `:invoke` calls. Pass `llvm=true` to also certify emitted LLVM
 IR for FP-SIMD, FMA, GC alloc calls, `vector.memcheck`, generic dispatch, and
 live unverified Julia callees.
 """
-function inspect_ir(f, argtypes; llvm::Bool=false)
-    tt = _is_argtype_spec(argtypes) ? _normalize_argtypes(argtypes) : Tuple{Core.Typeof(argtypes)}
-    return _inspect_ir_tuple(f, tt; llvm)
-end
+inspect_ir(f, argtypes; llvm::Bool=false) = _inspect_ir_tuple(f, _resolve_inspect_argtypes(f, argtypes); llvm)
 inspect_ir(f; llvm::Bool=false) = _inspect_ir_tuple(f, Tuple{}; llvm)
 inspect_ir(f, arg1, arg2, args...; llvm::Bool=false) = _inspect_ir_tuple(f, Base.typesof(arg1, arg2, args...); llvm)
+
+function _inspect_ircode_tuple(f, tt::Type{<:Tuple})
+    return _timed_op("palette.inspect_ircode", () -> begin
+        core = _analyze_ir_core(f, tt)
+        return (
+            method = core.method,
+            return_type = core.return_type,
+            is_concrete_return = core.is_concrete_return,
+            any_ssa_indices = core.any_ssa_indices,
+            dynamic_call_sites = core.dynamic_call_sites,
+            alloc_sites = core.alloc_sites,
+            non_inlined_invokes = core.non_inlined_invokes,
+            n_stmts = core.n_stmts,
+        )
+    end)
+end
+
+"""
+    Palette.inspect_ircode(f, tt_or_args...)
+
+Structured Julia 1.12 `Base.code_ircode` audit returning `return_type`,
+`is_concrete_return`, `any_ssa_indices` (live value-producing SSAs inferred
+`Any`, skipping dead void `:invoke` and non-value control nodes),
+`dynamic_call_sites`, `alloc_sites`, `non_inlined_invokes`, and `n_stmts`.
+"""
+inspect_ircode(f, argtypes) = _inspect_ircode_tuple(f, _resolve_inspect_argtypes(f, argtypes))
+inspect_ircode(f) = _inspect_ircode_tuple(f, Tuple{})
+inspect_ircode(f, arg1, arg2, args...) = _inspect_ircode_tuple(f, Base.typesof(arg1, arg2, args...))
+
+function _inspect_effects_tuple(f, tt::Type{<:Tuple})
+    return _timed_op("palette.inspect_effects", () -> begin
+        CC = Core.Compiler
+        eff = Base.invokelatest(Base.infer_effects, f, tt)
+        c = CC.is_consistent(eff)
+        ef = CC.is_effect_free(eff)
+        nt = CC.is_nothrow(eff)
+        term = CC.is_terminates(eff)
+        im = CC.is_inaccessiblememonly(eff)
+        argm = CC.is_inaccessiblemem_or_argmemonly(eff)
+        return (
+            consistent = c,
+            effect_free = ef,
+            nothrow = nt,
+            terminates = term,
+            inaccessiblememonly = im,
+            argmem_only = argm,
+            raw = string(eff),
+            is_pure_read_only = ef && (im || argm),
+        )
+    end)
+end
+
+"""
+    Palette.inspect_effects(f, tt_or_args...)
+
+Decode Julia 1.12 `Base.infer_effects` bitfields into `(consistent, effect_free,
+nothrow, terminates, inaccessiblememonly, argmem_only, raw, is_pure_read_only)`.
+"""
+inspect_effects(f, argtypes) = _inspect_effects_tuple(f, _resolve_inspect_argtypes(f, argtypes))
+inspect_effects(f) = _inspect_effects_tuple(f, Tuple{})
+inspect_effects(f, arg1, arg2, args...) = _inspect_effects_tuple(f, Base.typesof(arg1, arg2, args...))
+
+"""
+    Palette.alloc_breakdown(f, args...; warmup=1)
+        -> NamedTuple{(:allocated_bytes, :is_zero_alloc, :wall_ns, :return_type, :value)}
+
+Run `warmup` unmeasured barrier calls and one measured call, returning post-warmup
+`allocated_bytes::Int64`, `is_zero_alloc::Bool`, `wall_ns::UInt64`,
+`return_type::String`, and `value`.
+"""
+function alloc_breakdown(f::F, args::Vararg{Any, N}; warmup::Int=1) where {F, N}
+    warmup >= 0 || throw(ArgumentError("alloc_breakdown: warmup must be >= 0, got $warmup"))
+    return _timed_op("palette.alloc_breakdown", () -> begin
+        for _ in 1:warmup
+            _bench_sample(f, args)
+        end
+        val, dt_ns, alloc = _bench_sample(f, args)
+        return (
+            allocated_bytes = Int64(alloc),
+            is_zero_alloc = alloc == 0,
+            wall_ns = UInt64(dt_ns),
+            return_type = string(typeof(val)),
+            value = val,
+        )
+    end)
+end
+
+"""
+    Palette.certify_kernel(f, tt, args...; allow_any=false, allow_alloc=false, allow_mut=false, warmup=1)
+        -> NamedTuple{(:ok, :violations, :allocated_bytes, :wall_ns, :ir_summary, :effects_summary)}
+
+One-shot static IR (`inspect_ircode`) + `Base.infer_effects` (`inspect_effects`)
++ post-warmup `alloc_breakdown` certification gate.
+"""
+function certify_kernel(
+    f::F,
+    tt,
+    args::Vararg{Any, N};
+    allow_any::Bool = false,
+    allow_alloc::Bool = false,
+    allow_mut::Bool = false,
+    warmup::Int = 1,
+) where {F, N}
+    _is_argtype_spec(tt) || throw(ArgumentError("certify_kernel: tt must be a Tuple{...} DataType or Tuple of types, got $(typeof(tt))"))
+    tt_norm = _normalize_argtypes(tt)
+    length(args) == length(tt_norm.parameters) || throw(ArgumentError(
+        "certify_kernel: expected $(length(tt_norm.parameters)) runtime arg(s) matching $(tt_norm), got $(length(args))"
+    ))
+    return _timed_op("palette.certify_kernel", () -> begin
+        ir_summary = _inspect_ircode_tuple(f, tt_norm)
+        effects_summary = _inspect_effects_tuple(f, tt_norm)
+        alloc = alloc_breakdown(f, args...; warmup)
+
+        violations = String[]
+        if !allow_any
+            ir_summary.is_concrete_return ||
+                push!(violations, "non-concrete return_type: $(ir_summary.return_type)")
+            isempty(ir_summary.any_ssa_indices) ||
+                push!(violations, "live Any SSAs at indices $(ir_summary.any_ssa_indices)")
+            isempty(ir_summary.dynamic_call_sites) ||
+                push!(violations, "dynamic call sites: $(join(ir_summary.dynamic_call_sites, "; "))")
+        end
+        if !allow_alloc
+            isempty(ir_summary.alloc_sites) ||
+                push!(violations, "static heap alloc sites: $(join(ir_summary.alloc_sites, "; "))")
+            alloc.allocated_bytes == 0 ||
+                push!(violations, "runtime post-warmup allocation: $(alloc.allocated_bytes) bytes")
+        end
+        if !allow_mut
+            if !effects_summary.effect_free
+                push!(violations, "mutating or impure effect_free=false ($(effects_summary.raw))")
+            elseif !effects_summary.is_pure_read_only
+                push!(violations, "non-read-only or global memory access ($(effects_summary.raw))")
+            end
+        end
+        return (
+            ok = isempty(violations),
+            violations = violations,
+            allocated_bytes = alloc.allocated_bytes,
+            wall_ns = alloc.wall_ns,
+            ir_summary = ir_summary,
+            effects_summary = effects_summary,
+        )
+    end)
+end
 
 function _git_short_head(dir::AbstractString)::String
     (isempty(dir) || !isdir(dir) || Sys.which("git") === nothing) && return ""
@@ -4224,9 +4410,9 @@ export demo_setup, run_demo
 export execute, mean
 export request_capability
 export host_request, runtime
-export Api, Pharos, codegraph, codegraph!, definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph, check_files
-export inspect_ir, version, with_reference, revival_mode, revival_mode!, revival_summary_mode, revival_summary_mode!, materialize_revival!, prune_completed_processes!, fitness_report, telemetry_path
-export scratch_dir, jobs_dir, clear_scratch!, spawn_job, poll_job, read_job_log, kill_job, wait_job, list_jobs, patch_file, sandbox_eval
+export Api, Pharos, codegraph, codegraph!, use_codegraph!, definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph, check_files
+export inspect_ir, inspect_ircode, inspect_effects, alloc_breakdown, certify_kernel, version, with_reference, revival_mode, revival_mode!, revival_summary_mode, revival_summary_mode!, materialize_revival!, prune_completed_processes!, fitness_report, telemetry_path
+export scratch_dir, jobs_dir, clear_scratch!, spawn_job, poll_job, read_job_log, kill_job, wait_job, list_jobs, patch_file, sandbox_eval, pkg_test
 export sh_timeout, sh_quote
 export bind_mmap, eval_isolated, depot_mode, enable_shared_depot!
 export reload_methods!, sync_kernel_modules_to_main!, pin_cache!, get_cache, cache_get!, clear_cache!, bench, @bench
