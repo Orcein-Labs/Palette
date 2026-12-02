@@ -100,6 +100,7 @@ struct Args {
     mode: SessionMode,
     depot_mode: crate::sandbox::DepotMode,
     blas_threads: Option<usize>,
+    nthreads: Option<usize>,
     private_dir: Option<String>,
     private_strict: bool,
     config_revision: Option<String>,
@@ -117,13 +118,14 @@ struct Args {
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
-    let mut a = Args { mode: SessionMode::default(), depot_mode: crate::sandbox::DepotMode::default(), blas_threads: None,
+    let mut a = Args { mode: SessionMode::default(), depot_mode: crate::sandbox::DepotMode::default(), blas_threads: None, nthreads: None,
                        private_dir: None, private_strict: false, config_revision: None,
                        project_dir: String::new(), repo_dir: None, ceiling: "{}".into(), network: false,
                        turn_timeout: 60.0, max_turn_timeout: None, startup_timeout: 180.0, workspace_dir: None, state_dir: None, receipts_dir: None, scratch_root: None };
     let mut explicit_mode = None;
     let mut explicit_depot_mode = None;
     let mut explicit_blas_threads = None;
+    let mut explicit_nthreads = None;
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String, String> {
         *i += 1;
@@ -140,6 +142,14 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     return Err("--blas-threads must be an integer in 1..=256".into());
                 }
                 explicit_blas_threads = Some(parsed);
+            }
+            "--nthreads" => {
+                let raw = val(&mut i)?;
+                let parsed = raw.parse::<usize>().map_err(|e| format!("--nthreads: {e}"))?;
+                if parsed == 0 || parsed > 256 {
+                    return Err("--nthreads must be an integer in 1..=256".into());
+                }
+                explicit_nthreads = Some(parsed);
             }
             "--private-dir" => a.private_dir = Some(val(&mut i)?),
             "--private-strict" => a.private_strict = true,
@@ -178,6 +188,19 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 let parsed = raw.trim().parse::<usize>().map_err(|e| format!("PALETTE_BLAS_THREADS: {e}"))?;
                 if parsed == 0 || parsed > 256 {
                     return Err("PALETTE_BLAS_THREADS must be an integer in 1..=256".into());
+                }
+                Some(parsed)
+            }
+            None => None,
+        },
+    };
+    a.nthreads = match explicit_nthreads {
+        Some(n) => Some(n),
+        None => match std::env::var("PALETTE_NTHREADS").ok().filter(|v| !v.trim().is_empty()) {
+            Some(raw) => {
+                let parsed = raw.trim().parse::<usize>().map_err(|e| format!("PALETTE_NTHREADS: {e}"))?;
+                if parsed == 0 || parsed > 256 {
+                    return Err("PALETTE_NTHREADS must be an integer in 1..=256".into());
                 }
                 Some(parsed)
             }
@@ -310,6 +333,7 @@ pub fn main(argv: &[String]) -> i32 {
         mode: args.mode,
         depot_mode: args.depot_mode,
         blas_threads: args.blas_threads,
+        nthreads: args.nthreads,
         config_revision: args.config_revision,
         project_dir: args.project_dir.clone(),
         repo_dir: args.repo_dir.clone().unwrap_or_default(),
@@ -527,5 +551,29 @@ fn truthy(v: &Value) -> bool {
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_nthreads() {
+        let argv: Vec<String> = ["--project-dir", "/tmp/proj", "--nthreads", "1", "--blas-threads", "2"]
+            .iter().map(|s| s.to_string()).collect();
+        let parsed = parse_args(&argv).unwrap();
+        assert_eq!(parsed.nthreads, Some(1));
+        assert_eq!(parsed.blas_threads, Some(2));
+
+        let max_ok: Vec<String> = ["--project-dir", "/tmp/proj", "--nthreads", "256"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(parse_args(&max_ok).unwrap().nthreads, Some(256));
+
+        for bad in ["0", "257", "auto", "-1"] {
+            let argv: Vec<String> = ["--project-dir", "/tmp/proj", "--nthreads", bad]
+                .iter().map(|s| s.to_string()).collect();
+            assert!(parse_args(&argv).is_err(), "expected --nthreads {bad} to fail");
+        }
     }
 }

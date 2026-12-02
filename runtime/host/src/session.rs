@@ -75,6 +75,7 @@ pub struct SessionOptions {
     pub mode: SessionMode,
     pub depot_mode: sandbox::DepotMode,
     pub blas_threads: Option<usize>,
+    pub nthreads: Option<usize>,
     pub config_revision: Option<String>,
     pub project_dir: String,
     pub repo_dir: String,
@@ -433,6 +434,11 @@ impl PaletteSession {
                     setenv("PALETTE_BLAS_THREADS", s.clone());
                     setenv("OPENBLAS_NUM_THREADS", s);
                 }
+                if let Some(n) = o.nthreads {
+                    let s = n.to_string();
+                    setenv("PALETTE_NTHREADS", s.clone());
+                    setenv("JULIA_NUM_THREADS", s);
+                }
                 for name in [
                     "PALETTE_STATE_MAX_BINDING_BYTES", "PALETTE_STATE_MAX_BYTES", "PALETTE_AUTO_CHECKPOINTS",
                     "PALETTE_HOME", "PALETTE_PRIVATE_DIR", "PALETTE_PRIVATE_MODE", "PALETTE_PRIVATE_STRICT",
@@ -442,7 +448,11 @@ impl PaletteSession {
                         setenv(name, v);
                     }
                 }
-                argv.extend(["--".into(), julia.clone(), "--startup-file=no".into(), loop_script.to_string_lossy().into_owned()]);
+                argv.extend(["--".into(), julia.clone(), "--startup-file=no".into()]);
+                if let Some(n) = o.nthreads {
+                    argv.push(format!("--threads={n}"));
+                }
+                argv.push(loop_script.to_string_lossy().into_owned());
                 let mut command = Command::new(&argv[0]);
                 command.args(&argv[1..]);
                 command
@@ -455,7 +465,11 @@ impl PaletteSession {
                 let provenance = std::env::var_os("PALETTE_PROVENANCE_DIR").map(PathBuf::from)
                     .unwrap_or_else(|| tmp_root.join("home").join(".palette"));
                 let mut command = Command::new(&julia);
-                command.args(["--startup-file=no"]).arg(&loop_script)
+                command.arg("--startup-file=no");
+                if let Some(n) = o.nthreads {
+                    command.arg(format!("--threads={n}"));
+                }
+                command.arg(&loop_script)
                     .current_dir(&workspace)
                     .env("PALETTE_BROKER_SOCKET", sock_dir.join("broker.sock"))
                     .env("PALETTE_PROVENANCE_DIR", provenance)
@@ -475,6 +489,11 @@ impl PaletteSession {
                     let s = n.to_string();
                     command.env("PALETTE_BLAS_THREADS", &s);
                     command.env("OPENBLAS_NUM_THREADS", &s);
+                }
+                if let Some(n) = o.nthreads {
+                    let s = n.to_string();
+                    command.env("PALETTE_NTHREADS", &s);
+                    command.env("JULIA_NUM_THREADS", &s);
                 }
                 command
             }

@@ -481,6 +481,7 @@ struct Adapter {
     mode: String,
     depot_mode: String,
     blas_threads: Option<usize>,
+    nthreads: Option<usize>,
     configured_revision: Option<String>,
     registry: Registry,
     repair: Arc<RepairBroker>,
@@ -589,6 +590,17 @@ impl Adapter {
             }
             None => None,
         };
+        let nthreads = match env("PALETTE_NTHREADS").filter(|v| !v.trim().is_empty()) {
+            Some(raw) => {
+                let n = raw.trim().parse::<usize>()
+                    .map_err(|_| format!("ValueError: PALETTE_NTHREADS must be an integer in 1..=256, got {raw:?}"))?;
+                if n == 0 || n > 256 {
+                    return Err(format!("ValueError: PALETTE_NTHREADS must be an integer in 1..=256, got {n}"));
+                }
+                Some(n)
+            }
+            None => None,
+        };
         let configured_revision = env("PALETTE_CONFIG_REVISION");
         let state_dir = util::absolute(&env("PALETTE_STATE_DIR").map(PathBuf::from).unwrap_or_else(|| default_state_dir(&workspace)));
         let receipts_dir = receipts_dir(&state_dir);
@@ -624,6 +636,7 @@ impl Adapter {
             mode,
             depot_mode,
             blas_threads,
+            nthreads,
             configured_revision,
             registry,
             repair: Arc::new(repair),
@@ -752,6 +765,9 @@ impl Adapter {
         ];
         if let Some(n) = self.blas_threads {
             command.extend(["--blas-threads".into(), n.to_string()]);
+        }
+        if let Some(n) = self.nthreads {
+            command.extend(["--nthreads".into(), n.to_string()]);
         }
         if let Some(scratch) = env("PALETTE_SCRATCH_ROOT").filter(|s| !s.is_empty()) {
             command.extend(["--scratch-root".into(), scratch]);
