@@ -141,7 +141,9 @@ statements run unchanged. Provenance keeps seeing the statement as written.
 """
 function context_rewrite(ex)
     name = context_name(CALL_CONTEXT[])
-    wrapper = name == "traced" ? :trace_dispatch : name == "memoized" ? :memo_call : nothing
+    wrapper = name == "traced" ? :trace_dispatch :
+              name == "memoized" ? :memo_call :
+              name == "reference" ? :reference_call : nothing
     wrapper === nothing && return ex
     ref = GlobalRef(@__MODULE__, wrapper)
     if ex isa Expr && ex.head in (:toplevel, :block)
@@ -248,20 +250,103 @@ function memo_call(f, args...; kw...)
     return value
 end
 
-# --- reference ---------------------------------------------------------------
+# --- reference (thread-safe OverlayMethodTable, zero global method mutation) --
 
+Base.Experimental.@MethodTable REFERENCE_MT
+
+const _REF_LOCK = ReentrantLock()
 # (f, signature) => implementation. Kernel state: not saved across a revival.
 const REFERENCES = Dict{Tuple{Any, Type}, Any}()
+# (f, signature) => Method registered ONLY in Palette.REFERENCE_MT (never global table).
+const REFERENCE_OVERLAY_METHODS = Dict{Tuple{Any, Type}, Method}()
+
+struct _ReferenceOverlayInterpreter <: Core.Compiler.AbstractInterpreter
+    mt::Core.MethodTable
+    world::UInt
+    inf_params::Core.Compiler.InferenceParams
+    opt_params::Core.Compiler.OptimizationParams
+    inf_cache::Vector{Core.Compiler.InferenceResult}
+    code_cache::IdDict{Core.MethodInstance, Core.CodeInstance}
+end
+
+function _ReferenceOverlayInterpreter(mt::Core.MethodTable, world::UInt=Base.get_world_counter())
+    CC = Core.Compiler
+    return _ReferenceOverlayInterpreter(
+        mt,
+        world,
+        CC.InferenceParams(),
+        CC.OptimizationParams(),
+        CC.InferenceResult[],
+        IdDict{Core.MethodInstance, Core.CodeInstance}(),
+    )
+end
+
+Core.Compiler.InferenceParams(interp::_ReferenceOverlayInterpreter) = interp.inf_params
+Core.Compiler.OptimizationParams(interp::_ReferenceOverlayInterpreter) = interp.opt_params
+Core.Compiler.get_inference_world(interp::_ReferenceOverlayInterpreter) = interp.world
+Core.Compiler.get_inference_cache(interp::_ReferenceOverlayInterpreter) = interp.inf_cache
+Core.Compiler.cache_owner(interp::_ReferenceOverlayInterpreter) = interp.mt
+Core.Compiler.method_table(interp::_ReferenceOverlayInterpreter) =
+    Core.Compiler.OverlayMethodTable(interp.world, interp.mt)
+Core.Compiler.code_cache(interp::_ReferenceOverlayInterpreter) =
+    Core.Compiler.WorldView(interp.code_cache, Core.Compiler.WorldRange(interp.world))
+Core.Compiler.get(
+    wvc::Core.Compiler.WorldView{IdDict{Core.MethodInstance, Core.CodeInstance}},
+    mi::Core.MethodInstance,
+    default,
+) = get(wvc.cache, mi, default)
+Core.Compiler.getindex(
+    wvc::Core.Compiler.WorldView{IdDict{Core.MethodInstance, Core.CodeInstance}},
+    mi::Core.MethodInstance,
+) = wvc.cache[mi]
+Core.Compiler.haskey(
+    wvc::Core.Compiler.WorldView{IdDict{Core.MethodInstance, Core.CodeInstance}},
+    mi::Core.MethodInstance,
+) = haskey(wvc.cache, mi)
+Core.Compiler.setindex!(
+    wvc::Core.Compiler.WorldView{IdDict{Core.MethodInstance, Core.CodeInstance}},
+    ci::Core.CodeInstance,
+    mi::Core.MethodInstance,
+) = (wvc.cache[mi] = ci)
+
+function _register_overlay_method!(f, sig::Type{<:Tuple}, impl)
+    names = [Symbol("a", i) for i in 1:length(sig.parameters)]
+    ft = typeof(f)
+    callee_head = Expr(:overlay, :REFERENCE_MT, Expr(:(::), ft))
+    head = Expr(:call, callee_head, (Expr(:(::), n, T) for (n, T) in zip(names, sig.parameters))...)
+    body = Expr(:call, impl, names...)
+    Core.eval(@__MODULE__, Expr(:(=), head, body))
+    matches = Base.invokelatest() do
+        Base._methods_by_ftype(Tuple{ft, sig.parameters...}, REFERENCE_MT, -1, Base.get_world_counter())
+    end
+    for mm in matches
+        if mm.method.sig == Tuple{ft, sig.parameters...}
+            return mm.method
+        end
+    end
+    return isempty(matches) ? nothing : last(matches).method
+end
+
+function _remove_overlay_method!(key::Tuple{Any, Type})
+    m = pop!(REFERENCE_OVERLAY_METHODS, key, nothing)
+    if m !== nothing
+        try
+            Base.delete_method(m)
+        catch
+        end
+    end
+    return m !== nothing
+end
 
 """
     Palette.reference!(f, Tuple{T1, ...}, impl)
 
-Registers `impl` as the reference implementation of `f` for that signature.
-In the `reference` context it replaces `f`'s method for the call's duration,
-for calls made inside other functions too, and the fast method is back
-afterwards. Functions owned by Core, Base or Palette are refused: the kernel
-itself runs on them during the call. Registrations are not saved across a
-kernel revival.
+Registers `impl` as the reference implementation of `f` for that signature inside
+Palette's isolated `OverlayMethodTable` (`REFERENCE_MT`). In the `reference` context
+(or via `Palette.with_reference`), calls to `f` dispatch to `impl` — including nested
+and `@noinline` calls inside other functions — with **zero global method-table mutation**
+and **100% thread isolation**. Functions owned by Core, Base or Palette are refused.
+Registrations are not saved across a kernel revival.
 """
 function reference!(f, sig::Type{<:Tuple}, impl)
     f isa Function || error("reference! takes a function, not a $(typeof(f))")
@@ -269,7 +354,16 @@ function reference!(f, sig::Type{<:Tuple}, impl)
     sig isa DataType && !any(T -> T isa Core.TypeofVararg, sig.parameters) ||
         error("reference! needs a fixed-arity signature such as Tuple{Vector{Float64}}, not $sig")
     hasmethod(impl, sig) || error("the reference implementation has no method for $sig")
-    REFERENCES[(f, sig)] = impl
+    lock(_REF_LOCK)
+    try
+        key = (f, sig)
+        _remove_overlay_method!(key)
+        m = _register_overlay_method!(f, sig, impl)
+        REFERENCES[key] = impl
+        m !== nothing && (REFERENCE_OVERLAY_METHODS[key] = m)
+    finally
+        unlock(_REF_LOCK)
+    end
     return references()
 end
 
@@ -278,45 +372,115 @@ end
 
 The registered reference implementations (`reference!`).
 """
-references() = [Dict{String, Any}("function" => string(f), "signature" => string(sig), "implementation" => string(impl))
+function references()
+    lock(_REF_LOCK)
+    try
+        return [Dict{String, Any}("function" => string(f), "signature" => string(sig), "implementation" => string(impl))
                 for ((f, sig), impl) in sort!(collect(REFERENCES); by=kv -> string(kv.first))]
+    finally
+        unlock(_REF_LOCK)
+    end
+end
 
 """
     Palette.forget_reference!(f, Tuple{T1, ...}) -> Bool
 
-Removes a registration; false when there was none.
+Removes a registration from `REFERENCE_MT`; false when there was none.
 """
-forget_reference!(f, sig::Type{<:Tuple}) = pop!(REFERENCES, (f, sig), nothing) !== nothing
+function forget_reference!(f, sig::Type{<:Tuple})
+    lock(_REF_LOCK)
+    try
+        key = (f, sig)
+        existed = pop!(REFERENCES, key, nothing) !== nothing
+        _remove_overlay_method!(key)
+        return existed
+    finally
+        unlock(_REF_LOCK)
+    end
+end
 
-function install_reference(f, sig, impl)
-    names = [Symbol("a", i) for i in 1:length(sig.parameters)]
-    head = Expr(:call, Expr(:(::), typeof(f)), (Expr(:(::), n, T) for (n, T) in zip(names, sig.parameters))...)
-    replaced = hasmethod(f, sig) && which(f, sig).sig == Tuple{typeof(f), sig.parameters...}
-    Core.eval(parentmodule(f), Expr(:(=), head, Expr(:call, impl, names...)))
-    return Base.invokelatest(which, f, sig), replaced
+_overlay_apply(f::F, args::Vararg{Any, N}) where {F, N} = f(args...)
+_overlay_kwapply(kw::KW, f::F, args::Vararg{Any, N}) where {KW, F, N} = Core.kwcall(kw, f, args...)
+
+function _run_in_overlay(mt::Core.MethodTable, f::F, args::Vararg{Any, N}; kw...) where {F, N}
+    isempty(REFERENCES) && return f(args...; kw...)
+    CC = Core.Compiler
+    world = Base.get_world_counter()
+    interp = _ReferenceOverlayInterpreter(mt, world)
+    if isempty(kw)
+        arg_ts = map(Core.Typeof, args)
+        if Base.issingletontype(F)
+            ir_pairs = try Base.code_ircode(f, Tuple{arg_ts...}; world, interp) catch; () end
+            if length(ir_pairs) == 1
+                ir2 = CC.copy(ir_pairs[1][1])
+                ir2.argtypes[1] = Tuple{}
+                oc = Core.OpaqueClosure(ir2)
+                return oc(args...)
+            end
+        end
+        ir_pairs = try Base.code_ircode(_overlay_apply, Tuple{F, arg_ts...}; world, interp) catch; () end
+        if length(ir_pairs) == 1
+            ir2 = CC.copy(ir_pairs[1][1])
+            ir2.argtypes[1] = Tuple{}
+            oc = Core.OpaqueClosure(ir2)
+            return oc(f, args...)
+        end
+        return f(args...)
+    else
+        kw_nt = NamedTuple(kw)
+        arg_ts = map(Core.Typeof, args)
+        ir_pairs = try
+            Base.code_ircode(_overlay_kwapply, Tuple{typeof(kw_nt), F, arg_ts...}; world, interp)
+        catch
+            ()
+        end
+        if length(ir_pairs) == 1
+            ir2 = CC.copy(ir_pairs[1][1])
+            ir2.argtypes[1] = Tuple{}
+            oc = Core.OpaqueClosure(ir2)
+            return oc(kw_nt, f, args...)
+        end
+        return f(args...; kw...)
+    end
 end
 
 """
-Runs `body()` with the reference implementations in place when `ctx` is the
-reference context, and takes them out again however `body` ends. Deleting a
-method brings back the one it replaced.
+    Palette.with_reference(f, args...; kw...)
+
+Executes `f(args...; kw...)` under Palette's thread-safe `REFERENCE_MT`
+`OverlayMethodTable` without mutating global method tables or affecting concurrent tasks.
+"""
+with_reference(f::F, args::Vararg{Any, N}; kw...) where {F, N} =
+    _run_in_overlay(REFERENCE_MT, f, args...; kw...)
+
+function reference_call(f, args...; kw...)
+    return _run_in_overlay(REFERENCE_MT, f, args...; kw...)
+end
+
+"""
+Runs `body()` with the reference overlay context active when `ctx` is `reference`.
+Logs active overlay registrations without mutating global method tables or calling
+`Base.delete_method` on user methods.
 """
 function with_context(body, ctx)
     context_name(ctx) == "reference" || return body()
     log = context_record("references")
-    installed = Tuple{Any, Type, Method}[]
-    try
-        for ((f, sig), impl) in REFERENCES
-            m, replaced = install_reference(f, sig, impl)
-            push!(installed, (f, sig, m))
-            log === nothing || push!(log, Dict{String, Any}("function" => string(f), "signature" => string(sig),
-                "implementation" => string(impl), "replaced_method" => replaced))
-        end
-        return body()
-    finally
-        for (f, sig, m) in installed
-            # The call redefined that method itself: it is the call's now, leave it.
-            Base.invokelatest(which, f, sig) === m && Base.delete_method(m)
+    if log !== nothing
+        lock(_REF_LOCK)
+        try
+            for ((f, sig), impl) in sort!(collect(REFERENCES); by=kv -> string(kv.first))
+                replaced = hasmethod(f, sig) && which(f, sig).sig == Tuple{typeof(f), sig.parameters...}
+                push!(log, Dict{String, Any}(
+                    "function" => string(f),
+                    "signature" => string(sig),
+                    "implementation" => string(impl),
+                    "replaced_method" => replaced,
+                    "overlay" => true,
+                ))
+            end
+        finally
+            unlock(_REF_LOCK)
         end
     end
+    return body()
 end

@@ -5,11 +5,20 @@ using Serialization
 
 export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
+       fields, callgraph,
        Reference, StructFieldInfo
 
 const INDEX_CACHE_FORMAT = 2
 
-const SKIP_DIRS = Set(["vendor", "target", "node_modules", "__pycache__", "build", "dist", "_build", "venv"])
+const SKIP_DIRS = Set([
+    "vendor", "target", "node_modules", "__pycache__", "build", "dist", "_build", "venv",
+    ".worktrees", "worktrees", "models", "checkpoints", "artifacts", ".palette", ".cache",
+])
+const GIT_SKIP_DIRS = Set([
+    ".worktrees", "worktrees", "models", "checkpoints", "artifacts", ".palette", ".cache",
+])
+const SKIP_DIR_PREFIXES = ("sealed-pregate-", "hlx_evidence_package_")
+const SKIP_DIR_REGEXES = (r"^r\d+_(?:run|autopsy|eval)(?:$|[-_])",)
 const MAX_FILES = 50_000
 const PY_TIMEOUT = 120
 const _DOT = Symbol(".")
@@ -219,24 +228,110 @@ function _record_dirs(root::AbstractString, rel_files)
     return dirs
 end
 
+@inline function _is_git_skipped_dirname(name::AbstractString)::Bool
+    name in GIT_SKIP_DIRS && return true
+    for pref in SKIP_DIR_PREFIXES
+        startswith(name, pref) && return true
+    end
+    for re in SKIP_DIR_REGEXES
+        occursin(re, name) && return true
+    end
+    return false
+end
+
+@inline function _is_skipped_dirname(name::AbstractString)::Bool
+    (startswith(name, ".") || name in SKIP_DIRS) && return true
+    return _is_git_skipped_dirname(name)
+end
+
+function _glob_to_regex(pat::AbstractString)::Regex
+    buf = IOBuffer()
+    write(buf, "^")
+    for c in pat
+        if c == '*'
+            write(buf, "[^/]*")
+        elseif c == '?'
+            write(buf, "[^/]")
+        elseif c in ('.', '+', '(', ')', '[', ']', '{', '}', '^', '$', '|', '\\')
+            write(buf, '\\', c)
+        else
+            write(buf, c)
+        end
+    end
+    write(buf, "\$")
+    return Regex(String(take!(buf)))
+end
+
+function _load_pharosignore(root::AbstractString)::Vector{Tuple{Bool, Regex}}
+    p = joinpath(String(root), ".pharosignore")
+    isfile(p) || return Tuple{Bool, Regex}[]
+    rules = Tuple{Bool, Regex}[]
+    for raw in try readlines(p) catch; String[] end
+        line = strip(raw)
+        (isempty(line) || startswith(line, "#")) && continue
+        dir_only = endswith(line, "/")
+        pat = rstrip(lstrip(line, '/'), '/')
+        isempty(pat) && continue
+        has_slash = occursin('/', pat)
+        re = _glob_to_regex(pat)
+        push!(rules, (has_slash || dir_only, re))
+    end
+    return rules
+end
+
+function _matches_ignore(rel::AbstractString, is_dir::Bool, rules::Vector{Tuple{Bool, Regex}}; git_mode::Bool=false)::Bool
+    norm = replace(String(rel), '\\' => '/')
+    parts = split(norm, '/'; keepempty=false)
+    for (i, seg) in enumerate(parts)
+        is_seg_dir = is_dir || i < length(parts)
+        if is_seg_dir
+            skip = git_mode ? _is_git_skipped_dirname(seg) : _is_skipped_dirname(seg)
+            skip && return true
+        end
+    end
+    isempty(rules) && return false
+    for (path_or_dir, re) in rules
+        occursin(re, norm) && return true
+        for seg in parts
+            occursin(re, seg) && return true
+        end
+        if path_or_dir
+            acc = ""
+            for (i, seg) in enumerate(parts)
+                acc = i == 1 ? seg : acc * "/" * seg
+                occursin(re, acc) && return true
+            end
+        end
+    end
+    return false
+end
+
 """
 Relative paths of .jl, .py, .rs and .wgsl files under root, sorted: the files git
 tracks or would track when root is in a work tree, else a walk that skips
-hidden and build directories. Symlinks are not followed.
+hidden, archive/worktree, `.pharosignore`, and build directories. Symlinks are not followed.
 """
 function source_files(root::AbstractString)
+    ignore_rules = _load_pharosignore(root)
     listed = try
         Sys.which("git") === nothing ? nothing :
             read(pipeline(`git -C $root ls-files -z --cached --others --exclude-standard`, stderr=devnull), String)
     catch
         nothing
     end
-    listed === nothing && return sort!(_walk!(String[], String(root), ""))
-    out = [String(p) for p in eachsplit(listed, '\0'; keepempty=false) if _language(p) !== nothing]
+    if listed === nothing
+        return sort!(_walk!(String[], String(root), "", ignore_rules))
+    end
+    out = String[]
+    for p in eachsplit(listed, '\0'; keepempty=false)
+        _language(p) === nothing && continue
+        _matches_ignore(p, false, ignore_rules; git_mode=true) && continue
+        push!(out, String(p))
+    end
     return sort!(unique!(out))[1:min(end, MAX_FILES)]
 end
 
-function _walk!(out::Vector{String}, dir::String, rel::String)
+function _walk!(out::Vector{String}, dir::String, rel::String, ignore_rules::Vector{Tuple{Bool, Regex}})
     entries = try
         readdir(dir)
     catch
@@ -248,9 +343,10 @@ function _walk!(out::Vector{String}, dir::String, rel::String)
         sub = isempty(rel) ? name : rel * "/" * name
         islink(full) && continue
         if isdir(full)
-            (startswith(name, ".") || name in SKIP_DIRS) && continue
-            _walk!(out, full, sub)
+            (_is_skipped_dirname(name) || _matches_ignore(sub, true, ignore_rules)) && continue
+            _walk!(out, full, sub, ignore_rules)
         elseif isfile(full) && _language(name) !== nothing
+            _matches_ignore(sub, false, ignore_rules) && continue
             push!(out, sub)
         end
     end
@@ -687,6 +783,136 @@ function audit_structs(target::AbstractString; path_prefix::AbstractString="")
     return audit_structs(CodeGraph(String(target)); path_prefix)
 end
 
+"""
+    fields(g::CodeGraph, struct_name; path_prefix="", match=:exact)
+
+Return all indexed fields for Julia struct(s) matching `struct_name` as sorted
+`(file, line, location, struct_name, field, signature, type_expr, issue)` NamedTuples.
+"""
+function fields(g::CodeGraph, struct_name::Union{AbstractString, Symbol};
+                path_prefix::AbstractString="", match::Symbol=:exact)
+    matches = _matcher(String(struct_name), match)
+    prefix = _norm_relpath(path_prefix)
+    out = NamedTuple{(:file, :line, :location, :struct_name, :field, :signature, :type_expr, :issue),
+                     Tuple{String, Int, String, String, String, String, String, Union{Nothing, Symbol}}}[]
+    for (path, e) in g.files
+        _prefix_match(path, prefix) || continue
+        norm_path = _norm_relpath(path)
+        for sf in e.struct_fields
+            matches(sf.struct_name) || continue
+            push!(out, (
+                file=norm_path,
+                line=sf.line,
+                location="$(norm_path):$(sf.line)",
+                struct_name=sf.struct_name,
+                field=sf.field_name,
+                signature=sf.signature,
+                type_expr=sf.type_expr,
+                issue=sf.issue,
+            ))
+        end
+    end
+    return sort!(out; by=t -> (t.file, t.line, t.struct_name, t.field))
+end
+
+@inline function _is_operator_callee(name::AbstractString)::Bool
+    isempty(name) && return true
+    c = first(name)
+    return !(isletter(c) || c == '_' || c == '@')
+end
+
+"""
+    callgraph(g::CodeGraph, fn_name; depth=2, direction=:both, path_prefix="", max_nodes=64, include_operators=false)
+
+Build a bounded BFS caller/callee graph around `fn_name` up to `depth` hops
+(`direction` in `:callers`, `:callees`, `:both`). Skips infix operator callees (`+`, `*`, `==`, ...)
+by default (`include_operators=false`) so traversals do not explode across arithmetic edges.
+Returns a compact NamedTuple `(root_fn, depth, direction, truncated, nodes, edges)`.
+"""
+function callgraph(g::CodeGraph, fn_name::Union{AbstractString, Symbol};
+                   depth::Int=2, direction::Symbol=:both,
+                   path_prefix::AbstractString="", max_nodes::Int=64,
+                   include_operators::Bool=false)
+    depth >= 0 || throw(ArgumentError("callgraph depth must be >= 0, got $(depth)"))
+    direction in (:callers, :callees, :both) ||
+        throw(ArgumentError("callgraph direction must be :callers, :callees, or :both, got $(repr(direction))"))
+    max_nodes >= 1 || throw(ArgumentError("callgraph max_nodes must be >= 1, got $(max_nodes)"))
+    prefix = _norm_relpath(path_prefix)
+    root_name = String(fn_name)
+
+    EdgeT = NamedTuple{(:caller, :callee, :file, :line, :hop), Tuple{String, String, String, Int, Int}}
+    by_callee = Dict{String, Vector{Tuple{String, String, Int}}}()
+    by_caller = Dict{String, Vector{Tuple{String, String, Int}}}()
+    for (path, e) in g.files
+        _prefix_match(path, prefix) || continue
+        norm_path = _norm_relpath(path)
+        for c in e.calls
+            isempty(c.caller) && continue
+            (!include_operators && _is_operator_callee(c.callee)) && continue
+            push!(get!(Vector{Tuple{String, String, Int}}, by_callee, c.callee), (c.caller, norm_path, c.line))
+            push!(get!(Vector{Tuple{String, String, Int}}, by_caller, c.caller), (c.callee, norm_path, c.line))
+        end
+    end
+
+    visited = Set{String}([root_name])
+    nodes = String[root_name]
+    edges = EdgeT[]
+    seen_edges = Set{Tuple{String, String, String, Int}}()
+    frontier = Tuple{String, Int}[(root_name, 0)]
+    truncated = false
+
+    while !isempty(frontier)
+        cur, hop = popfirst!(frontier)
+        hop >= depth && continue
+        if direction === :callers || direction === :both
+            for (clr, f, ln) in get(by_callee, cur, Tuple{String, String, Int}[])
+                ek = (clr, cur, f, ln)
+                if !(ek in seen_edges)
+                    push!(seen_edges, ek)
+                    push!(edges, (caller=clr, callee=cur, file=f, line=ln, hop=hop + 1))
+                end
+                if !(clr in visited)
+                    if length(nodes) >= max_nodes
+                        truncated = true
+                    else
+                        push!(visited, clr)
+                        push!(nodes, clr)
+                        push!(frontier, (clr, hop + 1))
+                    end
+                end
+            end
+        end
+        if direction === :callees || direction === :both
+            for (cle, f, ln) in get(by_caller, cur, Tuple{String, String, Int}[])
+                ek = (cur, cle, f, ln)
+                if !(ek in seen_edges)
+                    push!(seen_edges, ek)
+                    push!(edges, (caller=cur, callee=cle, file=f, line=ln, hop=hop + 1))
+                end
+                if !(cle in visited)
+                    if length(nodes) >= max_nodes
+                        truncated = true
+                    else
+                        push!(visited, cle)
+                        push!(nodes, cle)
+                        push!(frontier, (cle, hop + 1))
+                    end
+                end
+            end
+        end
+    end
+
+    sort!(edges; by=e -> (e.hop, e.file, e.line, e.caller, e.callee))
+    return (
+        root_fn=root_name,
+        depth=depth,
+        direction=direction,
+        truncated=truncated,
+        nodes=nodes,
+        edges=edges,
+    )
+end
+
 const _DUP_DEFAULT_KINDS = (:function, :struct, :fn)
 
 function _dup_kind_category(k::Symbol)
@@ -762,6 +988,12 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
       Prefixing with `.` (e.g. `".rev_full"`) restricts to `:field` accesses.
   Api.grep_defs(pattern; graph=nothing, root=nothing, path_prefix="", exts=nothing, ignorecase=false, match=:substring)
       Structured `(file, line, kind, name)` search across Julia/Python/Rust/WGSL.
+  Api.fields(struct_name; graph=nothing, root=nothing, path_prefix="", match=:exact)
+      Return all indexed fields, types, and hygiene issues for matching Julia struct(s).
+  Api.callgraph(fn_name; graph=nothing, root=nothing, depth=2, direction=:both, path_prefix="", max_nodes=64)
+      Bounded BFS caller/callee graph around `fn_name` up to `depth` hops.
+  Api.check_files(paths; graph=nothing, root=nothing)
+      Fast `Meta.parseall` syntax check + targeted `Pharos.refresh!` over edited files.
 
 3. Julia Hygiene Auditors
   Pharos.audit_structs(g; path_prefix="") / Api.audit_structs(; graph=nothing, root=nothing, path_prefix="")

@@ -980,6 +980,13 @@ host_commands(; kwargs...) = Palette.host_commands(; kwargs...)
 fs_digest(paths::Vector{String}) = Palette.fs_digest(paths)
 reloads() = deepcopy(Palette.RELOAD_REPORTS)
 revival() = deepcopy(Palette.REVIVAL_OBSERVATION[])
+revival_mode() = Palette.revival_mode()
+revival_mode!(mode::Union{Symbol, AbstractString}) = Palette.revival_mode!(mode)
+materialize_revival!() = Palette.materialize_revival!()
+fitness_report(; path::AbstractString=Palette.telemetry_path()) = Palette.fitness_report(; path)
+telemetry_path(; create::Bool=false) = Palette.telemetry_path(; create)
+version(; workspace_root::AbstractString=Palette.WORKSPACE_ROOT[]) = Palette.version(; workspace_root)
+with_reference(f, args...; kw...) = Palette.with_reference(f, args...; kw...)
 checkpoint(name::AbstractString; note::AbstractString="") = Palette.checkpoint(name; note)
 checkpoints() = Palette.checkpoints()
 forget_checkpoint(name::AbstractString) = Palette.forget_checkpoint(name)
@@ -1023,6 +1030,12 @@ audit_structs(; graph=nothing, root=nothing, path_prefix::AbstractString="") =
     Palette.audit_structs(; graph, root, path_prefix)
 find_duplicates(; graph=nothing, root=nothing, kwargs...) =
     Palette.find_duplicates(; graph, root, kwargs...)
+fields(struct_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, path_prefix::AbstractString="", match::Symbol=:exact) =
+    Palette.fields(struct_name; graph, root, path_prefix, match)
+callgraph(fn_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
+    Palette.callgraph(fn_name; graph, root, depth, direction, path_prefix, max_nodes, include_operators)
+check_files(paths; graph=nothing, root=nothing) =
+    Palette.check_files(paths; graph, root)
 help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing) = Palette.help(topic)
 bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, dims::Tuple{Vararg{Integer}}; offset::Integer=0) where {T} =
     Palette.bind_mmap(name, path, T, dims; offset)
@@ -1079,6 +1092,7 @@ macro alloc_barrier(ex)
 end
 warntype_summary(f, args...) = Palette.warntype_summary(f, args...)
 warntype_summary_call(f, args...) = Palette.warntype_summary_call(f, args...)
+inspect_ir(f, args...) = Palette.inspect_ir(f, args...)
 set_blas_threads!(n::Integer) = Palette.set_blas_threads!(n)
 get_blas_threads() = Palette.get_blas_threads()
 serve_unix_socket(handler::Function, path::AbstractString; kwargs...) =
@@ -2709,6 +2723,213 @@ warntype_summary(f, arg1, arg2, args...) =
     _warntype_summary_tuple(f, Base.typesof(arg1, arg2, args...))
 warntype_summary_call(f, args...) = _warntype_summary_tuple(f, Base.typesof(args...))
 
+const _INSPECT_STATIC_CORE_BUILTINS = let s = Set{Any}()
+    for nm in (:getfield, :setfield!, :modifyfield!, :replacefield!, :swapfield!, :setfieldonce!,
+               :memoryrefnew, :memoryrefoffset, :memoryrefget, :memoryrefset!,
+               :memoryrefmodify!, :memoryrefreplace!, :memoryrefswap!, :memoryrefsetonce!,
+               :memoryref_isassigned, :memorynew, :tuple, :svec, :nfields, :fieldtype,
+               :isdefined, :sizeof, :getglobal, :setglobal!, :ifelse, :(===), :isa, :(<:),
+               :typeof, :typeassert, :throw, :donotdelete, :compilerbarrier)
+        isdefined(Core, nm) && push!(s, getfield(Core, nm))
+    end
+    s
+end
+
+function _inspect_ir_tuple(f, tt::Type{<:Tuple})
+    return _timed_op("palette.inspect_ir", () -> begin
+        CC = Core.Compiler
+        EA = CC.EscapeAnalysis
+        ir_pairs = Base.invokelatest(Base.code_ircode, f, tt)
+        isempty(ir_pairs) && error("no matching method found for $(f) with argtypes $(tt)")
+        ir, raw_rt = ir_pairs[1]
+        rt = CC.widenconst(raw_rt)
+        eff = Base.invokelatest(Base.infer_effects, f, tt)
+        nargs = length(ir.argtypes)
+        interp = CC.NativeInterpreter()
+        ea = try
+            EA.analyze_escapes(ir, nargs, CC.optimizer_lattice(interp), CC.get_escape_cache(interp))
+        catch
+            nothing
+        end
+
+        nstmts = length(ir.stmts)
+        used = falses(nstmts)
+        function _mark_use(x)
+            if x isa Core.SSAValue && 1 <= x.id <= nstmts
+                used[x.id] = true
+            elseif x isa Expr
+                foreach(_mark_use, x.args)
+            elseif x isa Core.ReturnNode && isdefined(x, :val)
+                _mark_use(x.val)
+            elseif x isa Core.GotoIfNot
+                _mark_use(x.cond)
+            elseif x isa Core.PhiNode
+                for k in eachindex(x.values)
+                    isassigned(x.values, k) && _mark_use(x.values[k])
+                end
+            elseif (x isa Core.PiNode || x isa Core.UpsilonNode) && isdefined(x, :val)
+                _mark_use(x.val)
+            end
+        end
+        for i in 1:nstmts
+            _mark_use(ir.stmts[i][:stmt])
+        end
+
+        any_ssas = String[]
+        dyn_calls = String[]
+        allocs = String[]
+        invokes = String[]
+
+        for i in 1:nstmts
+            st = ir.stmts[i][:stmt]
+            (st === nothing || st isa Core.GotoNode || st isa Core.GotoIfNot || st isa Core.ReturnNode ||
+             (isdefined(Core, :EnterNode) && st isa Core.EnterNode) ||
+             (isdefined(Core, :NewvarNode) && st isa Core.NewvarNode) ||
+             (st isa Expr && st.head in (:enter, :leave, :pop_exception, :loopinfo, :boundscheck, :inbounds, :gc_preserve_begin, :gc_preserve_end, :meta))) && continue
+            ty = CC.widenconst(ir.stmts[i][:type])
+            ty === Union{} && continue
+
+            eff_ty = (st isa Expr && st.head === :invoke && !used[i] && !isempty(st.args) && st.args[1] isa Core.CodeInstance) ?
+                     CC.widenconst(st.args[1].rettype) : ty
+            if eff_ty === Any && length(any_ssas) < 6
+                push!(any_ssas, "%$(i)::Any = $(first(string(st), 60))")
+            end
+
+            esc_info = (ea === nothing || (nargs + i) > length(ea.escapes)) ? nothing : ea.escapes[nargs + i]
+            if st isa Expr && st.head === :call && !isempty(st.args)
+                c = st.args[1]
+                val = c isa GlobalRef ? (isdefined(c.mod, c.name) ? getfield(c.mod, c.name) : nothing) : c
+                if val === Core.memorynew
+                    length(allocs) < 6 && push!(allocs, "%$(i) memorynew($(ty))")
+                elseif !(val isa Core.IntrinsicFunction || val in _INSPECT_STATIC_CORE_BUILTINS)
+                    length(dyn_calls) < 6 && push!(dyn_calls, "%$(i) call $(c)")
+                end
+            elseif st isa Expr && st.head === :new
+                if ty === Core.Box || (ty isa DataType && !Base.isbitstype(ty) && Base.ismutabletype(ty) &&
+                   (esc_info === nothing || !EA.has_no_escape(esc_info)))
+                    esc_tag = esc_info === nothing ? "unknown" :
+                              (EA.has_return_escape(esc_info) ? "ret" : EA.has_arg_escape(esc_info) ? "arg" :
+                               EA.has_thrown_escape(esc_info) ? "throw" : "all")
+                    length(allocs) < 6 && push!(allocs, "%$(i) %new($(ty)) [esc=$(esc_tag)]")
+                end
+            elseif st isa Expr && st.head === :invoke && !isempty(st.args) && st.args[1] isa Core.CodeInstance
+                mi = st.args[1].def
+                if mi isa Core.MethodInstance && mi.def isa Method
+                    nm = string(mi.def.name)
+                    if !startswith(nm, "throw") && length(invokes) < 6
+                        push!(invokes, "%$(i) $(nm)::$(CC.widenconst(st.args[1].rettype))")
+                    end
+                end
+            end
+        end
+
+        sig_str = try
+            string(Base.invokelatest(which, f, tt))
+        catch
+            "$(f)$(tt)"
+        end
+        lines = String[
+            "method   : $(first(sig_str, 120))",
+            "return   : $(rt) (concrete=$(isconcretetype(rt)), stmts=$(nstmts))",
+            "effects  : $(eff)",
+            "any_ssa  : $(isempty(any_ssas) ? "none" : join(any_ssas, "; "))",
+            "dyn_call : $(isempty(dyn_calls) ? "none" : join(dyn_calls, "; "))",
+            "allocs   : $(isempty(allocs) ? "none" : join(allocs, "; "))",
+            "invokes  : $(isempty(invokes) ? "none" : join(invokes, "; "))",
+        ]
+        summary_str = join(lines, "\n")
+        return (
+            method=sig_str,
+            return_type=rt,
+            is_concrete=isconcretetype(rt) && isempty(any_ssas),
+            effects=eff,
+            n_stmts=nstmts,
+            any_ssas=any_ssas,
+            dynamic_calls=dyn_calls,
+            allocations=allocs,
+            non_inlined_invokes=invokes,
+            summary=summary_str,
+        )
+    end)
+end
+
+"""
+    Palette.inspect_ir(f, argtypes_or_args...)
+
+Compact (< 20-line) Julia 1.12 compiler diagnostic combining `Base.code_ircode`,
+`Base.infer_effects`, `Core.Compiler.EscapeAnalysis`, dynamic `:call` detection,
+and non-inlined `:invoke` calls.
+"""
+function inspect_ir(f, argtypes)
+    tt = _is_argtype_spec(argtypes) ? _normalize_argtypes(argtypes) : Tuple{Core.Typeof(argtypes)}
+    return _inspect_ir_tuple(f, tt)
+end
+inspect_ir(f) = _inspect_ir_tuple(f, Tuple{})
+inspect_ir(f, arg1, arg2, args...) = _inspect_ir_tuple(f, Base.typesof(arg1, arg2, args...))
+
+function _git_short_head(dir::AbstractString)::String
+    (isempty(dir) || !isdir(dir) || Sys.which("git") === nothing) && return ""
+    try
+        return String(strip(read(pipeline(`git -C $dir rev-parse --short HEAD`, stderr=devnull), String)))
+    catch
+        return ""
+    end
+end
+
+"""
+    Palette.version(; workspace_root=WORKSPACE_ROOT[])
+
+Reports the loaded Palette package version, loaded source directory & git HEAD,
+and warns if a workspace `Palette/src` tree is at a different revision (server-vs-source skew).
+"""
+function version(; workspace_root::AbstractString=WORKSPACE_ROOT[])
+    return _timed_op("palette.version", () -> begin
+        loaded_src = abspath(@__DIR__)
+        loaded_repo = dirname(loaded_src)
+        loaded_head = _git_short_head(loaded_repo)
+        pkg_ver = try
+            toml = Base.parsed_toml(joinpath(loaded_repo, "Project.toml"))
+            string(get(toml, "version", "unknown"))
+        catch
+            "unknown"
+        end
+        ws_src = ""
+        ws_head = ""
+        ws = strip(String(workspace_root))
+        if !isempty(ws) && isdir(ws)
+            for cand in (joinpath(ws, "Palette", "src"), joinpath(ws, "src"))
+                if isfile(joinpath(cand, "Palette.jl")) && isfile(joinpath(cand, "pharos.jl"))
+                    ws_src = abspath(cand)
+                    ws_head = _git_short_head(dirname(ws_src))
+                    break
+                end
+            end
+        end
+        skewed = false
+        warning = nothing
+        if !isempty(ws_src) && ws_src != loaded_src
+            if !isempty(ws_head) && !isempty(loaded_head) && ws_head != loaded_head
+                skewed = true
+                warning = "Loaded Palette ($(loaded_src) @ $(loaded_head)) differs from workspace Palette ($(ws_src) @ $(ws_head))."
+            elseif isfile(joinpath(ws_src, "pharos.jl")) && isfile(joinpath(loaded_src, "pharos.jl")) &&
+                   bytes2hex(sha256(read(joinpath(ws_src, "pharos.jl")))) != bytes2hex(sha256(read(joinpath(loaded_src, "pharos.jl"))))
+                skewed = true
+                warning = "Loaded Palette ($(loaded_src)) source differs from workspace Palette ($(ws_src))."
+            end
+        end
+        return (
+            package_version=pkg_ver,
+            julia_version=string(VERSION),
+            loaded_src_dir=loaded_src,
+            loaded_git_head=loaded_head,
+            workspace_src_dir=ws_src,
+            workspace_git_head=ws_head,
+            skewed=skewed,
+            warning=warning,
+        )
+    end)
+end
+
 #==============================================================================
 Wave 3: Private Lab Isolation, BLAS Thread Control, and AF_UNIX Warm Worker
 ==============================================================================#
@@ -3887,6 +4108,7 @@ Exports
 include("contexts.jl")
 include("turn.jl")
 include("revival.jl")
+include("telemetry.jl")
 include("time_machine.jl")
 include("provenance.jl")
 include("digest.jl")
@@ -3916,7 +4138,8 @@ export demo_setup, run_demo
 export execute, mean
 export request_capability
 export host_request, runtime
-export Api, Pharos, codegraph, codegraph!, definitions, callers, locate, grep_defs, audit_structs, find_duplicates
+export Api, Pharos, codegraph, codegraph!, definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph, check_files
+export inspect_ir, version, with_reference, revival_mode, revival_mode!, materialize_revival!, fitness_report, telemetry_path
 export sh_timeout, sh_quote
 export bind_mmap, eval_isolated, depot_mode, enable_shared_depot!
 export reload_methods!, sync_kernel_modules_to_main!, pin_cache!, get_cache, cache_get!, clear_cache!, bench, @bench
