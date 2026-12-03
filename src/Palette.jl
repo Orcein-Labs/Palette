@@ -321,6 +321,7 @@ function reset_kernel_state()
     empty!(SANDBOX_MODULES)
     empty!(SANDBOX_MODULE_GENERATIONS)
     _clear_workspace_checkpoints!()
+    _clear_workspace_branches!()
     ACTIVE_CODEGRAPH_ROOT[] = nothing
     return nothing
 end
@@ -361,6 +362,7 @@ function reset_kernel_state!(; process::Bool=false, keep_state_dir::Bool=false)
     empty!(HOST_JOBS); empty!(HOST_JOB_RESULTS); empty!(HOST_JOB_RESULT_ORDER)
     empty!(TOOL_USES); empty!(TOOL_SOURCES); empty!(TOOL_STUBS); empty!(LOADED_TOOLS)
     _clear_workspace_checkpoints!()
+    _clear_workspace_branches!()
     process || return nothing
     lock(_JOB_LOCK) do
         empty!(ACTIVE_JOB_PROCS)
@@ -1013,6 +1015,19 @@ diff_checkpoint(from::Symbol, to::Union{Nothing, Symbol}=nothing; mod::Union{Not
     Palette.diff_checkpoint(from, to; mod)
 restore_checkpoint!(name::Symbol; mod::Union{Nothing, Module}=nothing) = Palette.restore_checkpoint!(name; mod)
 drop_checkpoint!(name::Symbol) = Palette.drop_checkpoint!(name)
+branch!(name::Symbol; from::Union{Nothing, Symbol}=nothing, switch::Bool=false, mod::Union{Nothing, Module}=nothing) =
+    Palette.branch!(name; from, switch, mod)
+branches(; mod::Union{Nothing, Module}=nothing) = Palette.branches(; mod)
+active_branch(; mod::Union{Nothing, Module}=nothing) = Palette.active_branch(; mod)
+switch_branch!(name::Symbol; mod::Union{Nothing, Module}=nothing) = Palette.switch_branch!(name; mod)
+diff_branch(branch_name::Symbol, base_name::Symbol=:main; mod::Union{Nothing, Module}=nothing) =
+    Palette.diff_branch(branch_name, base_name; mod)
+counterfactual_eval(branch_name::Symbol, code::AbstractString; from::Union{Nothing, Symbol}=nothing,
+                    keep::Bool=false, mod::Union{Nothing, Module}=nothing) =
+    Palette.counterfactual_eval(branch_name, code; from, keep, mod)
+merge_branch!(source::Symbol; into::Union{Nothing, Symbol}=nothing, dry_run::Bool=true, mod::Union{Nothing, Module}=nothing) =
+    Palette.merge_branch!(source; into, dry_run, mod)
+drop_branch!(name::Symbol; mod::Union{Nothing, Module}=nothing) = Palette.drop_branch!(name; mod)
 jobs() = Palette.task_observations()
 taskinfo(t::Task) = Palette.task_observation(t)
 environment(name::AbstractString) = Palette.package_environment(name)
@@ -4663,6 +4678,7 @@ Core.eval(Api, :(const Pharos = $(Pharos)))
 include("tools.jl")
 include("jobs.jl")
 include("workspace_checkpoints.jl")
+include("counterfactual_branches.jl")
 include("precompile_workload.jl")
 
 export KernelState, ExecutionRecord
@@ -4693,6 +4709,8 @@ export @ephemeral, ephemeral!, unephemeral!, ephemerals, safe_summarysize
 export isolate_module, reset_sandbox_module!, sandbox_modules, warntype_summary
 export reinclude_module!, reset_bindings!, @alloc_barrier, warntype_summary_call
 export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!, drop_checkpoint!
+export branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!
+export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
 export bench_compare, pharos_impact
 
 """

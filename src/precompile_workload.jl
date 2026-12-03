@@ -114,6 +114,13 @@ end
                 bench_compare(x -> x + 1, x -> x + 1, 1; warmup=0, samples=2)
                 inspect_ircode(+, (Int, Int))
                 inspect_effects(+, (Int, Int))
+                branch!(:_wl_b; mod=WorkloadScope)
+                branches(; mod=WorkloadScope)
+                diff_branch(:_wl_b, :main; mod=WorkloadScope)
+                switch_branch!(:_wl_b; mod=WorkloadScope)
+                switch_branch!(:main; mod=WorkloadScope)
+                merge_branch!(:_wl_b; dry_run=true, mod=WorkloadScope)
+                drop_branch!(:_wl_b; mod=WorkloadScope)
             finally
                 rm(p_tmp; recursive=true, force=true)
             end

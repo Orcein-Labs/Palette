@@ -64,13 +64,44 @@ function _clone_cow(@nospecialize(x))
     end
 end
 
-function _structural_hash(@nospecialize(x), seen::IdDict{Any, UInt64}=IdDict{Any, UInt64}())::UInt64
+@inline function _hash_isbits_array_bytes(x::Array{T}, h::UInt64)::UInt64 where {T}
+    bytes = reinterpret(UInt8, vec(x))
+    n = length(bytes)
+    nwords = n >>> 3
+    if nwords > 0
+        words = reinterpret(UInt64, view(bytes, 1:(nwords << 3)))
+        @inbounds for i in 1:nwords
+            w = ltoh(words[i])
+            h = xor(h, w) * UInt64(0x9e3779b97f4a7c15)
+            h = xor(h, h >>> 30)
+        end
+    end
+    rem_start = (nwords << 3) + 1
+    if rem_start <= n
+        tail = UInt64(0)
+        @inbounds for j in rem_start:n
+            tail |= UInt64(bytes[j]) << (8 * (j - rem_start))
+        end
+        h = xor(h, tail) * UInt64(0x9e3779b97f4a7c15)
+        h = xor(h, h >>> 30)
+    end
+    return h
+end
+
+function _structural_hash(@nospecialize(x), seen::Union{Nothing, IdDict{Any, UInt64}}=nothing)::UInt64
     h = UInt64(hash(typeof(x)))
     if isbits(x) || x isa String || x isa Symbol || x isa _CP_SKIP_VALUES
         return UInt64(hash(x, h))
+    elseif x isa Array && isbitstype(eltype(x))
+        h = UInt64(hash(axes(x), h))
+        return _hash_isbits_array_bytes(x, h)
     end
-    existing = get(seen, x, UInt64(0))
-    existing != UInt64(0) && return existing
+    if seen === nothing
+        seen = IdDict{Any, UInt64}()
+    else
+        existing = get(seen, x, UInt64(0))
+        existing != UInt64(0) && return existing
+    end
     token = UInt64(hash(UInt64(length(seen) + 1), _STRUCT_HASH_SEED))
     seen[x] = token
     if x isa AbstractArray
@@ -126,14 +157,29 @@ function _structural_hash(@nospecialize(x), seen::IdDict{Any, UInt64}=IdDict{Any
     end
 end
 
+function _equal_isbits_arrays(a::Array{T}, b::Array{T})::Bool where {T}
+    axes(a) == axes(b) || return false
+    @inbounds for i in eachindex(a)
+        a[i] === b[i] || return false
+    end
+    return true
+end
+
 function _structural_equal(@nospecialize(a), @nospecialize(b),
-                           seen::IdDict{Tuple{UInt, UInt}, Bool}=IdDict{Tuple{UInt, UInt}, Bool}())::Bool
+                           seen::Union{Nothing, IdDict{Tuple{UInt, UInt}, Bool}}=nothing)::Bool
     typeof(a) === typeof(b) || return false
     a === b && return true
     (isbits(a) || a isa Symbol || a isa _CP_SKIP_VALUES) && return false
     a isa String && return a == b
+    if a isa Array && isbitstype(eltype(a))
+        return _equal_isbits_arrays(a, b)
+    end
     pair = (objectid(a), objectid(b))
-    haskey(seen, pair) && return seen[pair]
+    if seen === nothing
+        seen = IdDict{Tuple{UInt, UInt}, Bool}()
+    elseif haskey(seen, pair)
+        return seen[pair]
+    end
     seen[pair] = true
     if a isa AbstractArray
         axes(a) == axes(b) || return false
