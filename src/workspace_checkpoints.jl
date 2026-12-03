@@ -92,7 +92,7 @@ function _structural_hash(@nospecialize(x), seen::Union{Nothing, IdDict{Any, UIn
     h = UInt64(hash(typeof(x)))
     if isbits(x) || x isa String || x isa Symbol || x isa _CP_SKIP_VALUES
         return UInt64(hash(x, h))
-    elseif x isa Array && isbitstype(eltype(x))
+    elseif x isa Array && isprimitivetype(eltype(x))
         h = UInt64(hash(axes(x), h))
         return _hash_isbits_array_bytes(x, h)
     end
