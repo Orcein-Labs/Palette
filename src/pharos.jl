@@ -106,6 +106,18 @@ struct FileEntry
     error::Union{Nothing,String}
 end
 
+struct _RefPosting
+    path::String
+    ref::Reference
+end
+
+struct _PharosInvertedIndex
+    defs_exact::Dict{String, Vector{Tuple{String, Definition}}}
+    defs_lower::Dict{String, Vector{Tuple{String, Definition}}}
+    calls_exact::Dict{String, Vector{Tuple{String, Call}}}
+    refs_exact::Dict{String, Vector{_RefPosting}}
+end
+
 mutable struct CodeGraph
     root::String
     files::Dict{String,FileEntry}
@@ -114,10 +126,15 @@ mutable struct CodeGraph
     git_head::String
     untracked::Set{String}
     fs_type::Symbol
+    index::Union{Nothing, _PharosInvertedIndex}
 end
 
 CodeGraph(root::String, files::Dict{String,FileEntry}, last::Dict{String,Any}) =
-    CodeGraph(root, files, last, Dict{String,Float64}(), "", Set{String}(), :unknown)
+    CodeGraph(root, files, last, Dict{String,Float64}(), "", Set{String}(), :unknown, nothing)
+
+CodeGraph(root::String, files::Dict{String,FileEntry}, last::Dict{String,Any},
+          dirs::Dict{String,Float64}, git_head::String, untracked::Set{String}, fs_type::Symbol) =
+    CodeGraph(root, files, last, dirs, git_head, untracked, fs_type, nothing)
 
 _language(path::AbstractString) =
     endswith(path, ".jl") ? :julia :
@@ -468,6 +485,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
                         return g
                     end
 
+                    g.index = nothing
                     # Apply removals
                     removed_count = 0
                     for rp in removed_paths
@@ -581,7 +599,9 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
         end
     end
     removed = count(k -> !haskey(new, k), keys(old))
+    graph_changed = files !== nothing || full || removed > 0 || !isempty(reparsed) || length(new) != length(old)
     g.files = new
+    graph_changed && (g.index = nothing)
     g.git_head = _git_head(g.root)
     g.dirs = _record_dirs(g.root, keys(new))
     untracked = _git_untracked_files(g.root)
@@ -596,6 +616,60 @@ end
 function _unqualified_tail(n::AbstractString)
     idx = findlast('.', n)
     return idx === nothing ? n : SubString(n, nextind(n, idx))
+end
+
+function _push_bucket!(dict::Dict{String, Vector{T}}, key::String, item::T) where {T}
+    v = get!(dict, key) do
+        T[]
+    end
+    push!(v, item)
+    return v
+end
+
+function _build_inverted_index(files::Dict{String, FileEntry})::_PharosInvertedIndex
+    defs_exact = Dict{String, Vector{Tuple{String, Definition}}}()
+    defs_lower = Dict{String, Vector{Tuple{String, Definition}}}()
+    calls_exact = Dict{String, Vector{Tuple{String, Call}}}()
+    refs_exact = Dict{String, Vector{_RefPosting}}()
+
+    for path in sort!(collect(keys(files)))
+        e = files[path]
+        for d in e.definitions
+            tail = String(_unqualified_tail(d.name))
+            _push_bucket!(defs_exact, tail, (path, d))
+            _push_bucket!(defs_lower, lowercase(tail), (path, d))
+        end
+        for c in e.calls
+            tail = String(_unqualified_tail(c.callee))
+            _push_bucket!(calls_exact, tail, (path, c))
+        end
+        for r in e.references
+            tail = String(_unqualified_tail(r.name))
+            _push_bucket!(refs_exact, tail, _RefPosting(path, r))
+        end
+    end
+
+    for d in (defs_exact, defs_lower)
+        for v in values(d)
+            sort!(v; by=t -> (t[1], t[2].line))
+        end
+    end
+    for v in values(calls_exact)
+        sort!(v; by=t -> (t[1], t[2].line))
+    end
+    for v in values(refs_exact)
+        sort!(v; by=p -> (p.path, p.ref.line, p.ref.kind, p.ref.name, p.ref.target))
+    end
+
+    return _PharosInvertedIndex(defs_exact, defs_lower, calls_exact, refs_exact)
+end
+
+function _ensure_index!(g::CodeGraph)::_PharosInvertedIndex
+    idx = g.index
+    idx !== nothing && return idx
+    built = _build_inverted_index(g.files)
+    g.index = built
+    return built
 end
 
 # Matches a symbol name according to `match`:
@@ -637,8 +711,20 @@ end
 "Definitions matching `name` (`match` in `:exact`, `:prefix`, `:substring`, `:regex`), as (path, definition) pairs."
 function definitions(g::CodeGraph, name::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact)
     out = Tuple{String,Definition}[]
-    matches = _matcher(String(name), match)
+    s = String(name)
+    matches = _matcher(s, match)
     prefix = _norm_relpath(path_prefix)
+    if match === :exact
+        idx = _ensure_index!(g)
+        bucket = get(idx.defs_exact, String(_unqualified_tail(s)), nothing)
+        if bucket !== nothing
+            for (path, d) in bucket
+                _prefix_match(path, prefix) || continue
+                matches(d.name) && push!(out, (path, d))
+            end
+        end
+        return out
+    end
     for (path, e) in g.files
         _prefix_match(path, prefix) || continue
         for d in e.definitions
@@ -651,8 +737,20 @@ end
 "Calls whose callee matches `name` (`match` in `:exact`, `:prefix`, `:substring`, `:regex`), as (path, call) pairs."
 function callers(g::CodeGraph, name::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact)
     out = Tuple{String,Call}[]
-    matches = _matcher(String(name), match)
+    s = String(name)
+    matches = _matcher(s, match)
     prefix = _norm_relpath(path_prefix)
+    if match === :exact
+        idx = _ensure_index!(g)
+        bucket = get(idx.calls_exact, String(_unqualified_tail(s)), nothing)
+        if bucket !== nothing
+            for (path, c) in bucket
+                _prefix_match(path, prefix) || continue
+                matches(c.callee) && push!(out, (path, c))
+            end
+        end
+        return out
+    end
     for (path, e) in g.files
         _prefix_match(path, prefix) || continue
         for c in e.calls
@@ -693,6 +791,33 @@ function _read_context_line(g::CodeGraph, path::String, line::Int, fallback::Str
     return fallback
 end
 
+@inline function _ext_allowed(norm_path::String, ext_set::Union{Nothing, Set{String}})
+    ext_set === nothing && return true
+    return lowercase(last(splitext(norm_path))) in ext_set
+end
+
+function _push_matched_ref!(out, seen, line_cache, g::CodeGraph, path::String, norm_path::String,
+                            r::Reference, eff_kind::Union{Nothing, Symbol}, matches::M) where {M}
+    eff_kind !== nothing && r.kind !== eff_kind && return false
+    matched = matches(r.name) || (!isempty(r.target) && matches(r.target * "." * r.name))
+    matched || return false
+    key = (norm_path, r.line, r.kind, r.name, r.target)
+    key in seen && return false
+    push!(seen, key)
+    fallback = isempty(r.target) ? r.name : r.target * "." * r.name
+    ctx = _read_context_line(g, path, r.line, fallback, line_cache)
+    push!(out, (
+        file=norm_path,
+        line=r.line,
+        kind=r.kind,
+        name=r.name,
+        enclosing=r.enclosing,
+        target=r.target,
+        context=ctx,
+    ))
+    return true
+end
+
 """
     references(g::CodeGraph, name; path_prefix="", match=:exact, kind=nothing, exts=nothing)
 
@@ -717,32 +842,26 @@ function references(g::CodeGraph, name::Union{AbstractString, Symbol};
     seen = Set{Tuple{String, Int, Symbol, String, String}}()
     line_cache = Dict{String, Vector{String}}()
 
+    if match === :exact
+        idx = _ensure_index!(g)
+        bucket = get(idx.refs_exact, String(_unqualified_tail(query)), nothing)
+        if bucket !== nothing
+            for p in bucket
+                _prefix_match(p.path, prefix) || continue
+                norm_path = _norm_relpath(p.path)
+                _ext_allowed(norm_path, ext_set) || continue
+                _push_matched_ref!(out, seen, line_cache, g, p.path, norm_path, p.ref, eff_kind, matches)
+            end
+        end
+        return sort!(out; by=t -> (t.file, t.line, t.kind, t.name, t.target))
+    end
+
     for (path, e) in g.files
         _prefix_match(path, prefix) || continue
         norm_path = _norm_relpath(path)
-        if ext_set !== nothing
-            ext = lowercase(last(splitext(norm_path)))
-            ext in ext_set || continue
-        end
+        _ext_allowed(norm_path, ext_set) || continue
         for r in e.references
-            eff_kind !== nothing && r.kind !== eff_kind && continue
-            matched = matches(r.name) ||
-                      (!isempty(r.target) && matches(r.target * "." * r.name))
-            matched || continue
-            key = (norm_path, r.line, r.kind, r.name, r.target)
-            key in seen && continue
-            push!(seen, key)
-            fallback = isempty(r.target) ? r.name : r.target * "." * r.name
-            ctx = _read_context_line(g, path, r.line, fallback, line_cache)
-            push!(out, (
-                file=norm_path,
-                line=r.line,
-                kind=r.kind,
-                name=r.name,
-                enclosing=r.enclosing,
-                target=r.target,
-                context=ctx,
-            ))
+            _push_matched_ref!(out, seen, line_cache, g, path, norm_path, r, eff_kind, matches)
         end
     end
     return sort!(out; by=t -> (t.file, t.line, t.kind, t.name, t.target))
@@ -1100,13 +1219,24 @@ function grep_defs(g::CodeGraph, pattern::Union{AbstractString, Regex};
     else
         throw(ArgumentError("unsupported match mode :$match (expected :substring, :exact, :prefix, or :regex)"))
     end
+    if pattern isa AbstractString && match === :exact
+        idx = _ensure_index!(g)
+        tail = String(_unqualified_tail(String(pattern)))
+        bucket = ignorecase ? get(idx.defs_lower, lowercase(tail), nothing) : get(idx.defs_exact, tail, nothing)
+        if bucket !== nothing
+            for (path, d) in bucket
+                _prefix_match(path, prefix) || continue
+                norm_path = _norm_relpath(path)
+                _ext_allowed(norm_path, ext_set) || continue
+                pred(d.name) && push!(out, (file=norm_path, line=d.line, kind=d.kind, name=d.name))
+            end
+        end
+        return sort!(out; by=t -> (t.file, t.line, t.name))
+    end
     for (path, e) in g.files
         _prefix_match(path, prefix) || continue
         norm_path = _norm_relpath(path)
-        if ext_set !== nothing
-            ext = lowercase(last(splitext(norm_path)))
-            ext in ext_set || continue
-        end
+        _ext_allowed(norm_path, ext_set) || continue
         for d in e.definitions
             pred(d.name) && push!(out, (file=norm_path, line=d.line, kind=d.kind, name=d.name))
         end

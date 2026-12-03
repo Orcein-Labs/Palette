@@ -691,6 +691,7 @@ Palette Session & Code Tools:
   Api.clear_scratch!(; include_jobs=false, dry_run=false) Clean workspace scratch safely (protects running jobs).
   Api.reinclude_module!(path)      Isolated reload without polluting Main/eval_module.
   Api.reset_bindings!(:x, ...)     Remove stale bindings cleanly.
+  Api.checkpoint!(:name) / restore_checkpoint!(:name) / diff_checkpoint(:a, :b) / drop_checkpoint!(:name)  Structural CoW workspace snapshots.
   Api.promote(:f) / Api.tools()    Promote session helper to `.palette/tools/`.
 """,
     :jobs => """

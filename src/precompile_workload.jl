@@ -105,8 +105,11 @@ end
                 mkpath(p_repo)
                 write(joinpath(p_repo, "a.jl"), "struct S; x::Int; end\nf_wl(s::S) = s.x + 1\n")
                 p_cache = joinpath(p_tmp, "pharos_wl.jls")
+                g_wl = Pharos.load_or_build(p_repo; cache_path=p_cache)
                 Pharos.load_or_build(p_repo; cache_path=p_cache)
-                Pharos.load_or_build(p_repo; cache_path=p_cache)
+                Pharos.definitions(g_wl, "f_wl")
+                Pharos.callers(g_wl, "missing_wl")
+                Pharos.references(g_wl, ".x")
                 inspect_ircode(+, (Int, Int))
                 inspect_effects(+, (Int, Int))
             finally
