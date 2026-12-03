@@ -110,11 +110,30 @@ end
             @test Base.invokelatest(getglobal, mod, :vec) == [1, 2, 3]
             @test Base.invokelatest(getglobal, mod, :box).val == 10
 
+            # Cleared tombstones: diff_checkpoint stays clean after restore, tracks explicit nothing & reassignments
+            mod_tomb = Module(:W5Tombstone)
+            Core.eval(mod_tomb, :(a = [1, 2, 3]; explicit_nil = nothing))
+            Api.checkpoint!(:pre; mod=mod_tomb)
+            Core.eval(mod_tomb, :(push!(a, 99); tmp_x = 123; tmp_nil = nothing))
+            res_t = Api.restore_checkpoint!(:pre; mod=mod_tomb)
+            @test res_t.cleared == [:tmp_nil, :tmp_x]
+            d_t = Api.diff_checkpoint(:pre; mod=mod_tomb)
+            @test isempty(d_t.added) && isempty(d_t.removed) && isempty(d_t.changed) && isempty(d_t.type_changed)
+            Core.eval(mod_tomb, :(tmp_x = 456))
+            @test Api.diff_checkpoint(:pre; mod=mod_tomb).added == [:tmp_x]
+            Core.eval(mod_tomb, :(explicit_nil = 9))
+            @test Api.diff_checkpoint(:pre; mod=mod_tomb).type_changed == [:explicit_nil]
+            Api.restore_checkpoint!(:pre; mod=mod_tomb)
+            d_t2 = Api.diff_checkpoint(:pre; mod=mod_tomb)
+            @test isempty(d_t2.added) && isempty(d_t2.removed) && isempty(d_t2.changed) && isempty(d_t2.type_changed)
+            @test Base.invokelatest(getglobal, mod_tomb, :explicit_nil) === nothing
+
             @test_throws ArgumentError Api.diff_checkpoint(:missing)
             @test_throws ArgumentError Api.restore_checkpoint!(:missing)
             @test Api.drop_checkpoint!(:base) === true
             @test Api.drop_checkpoint!(:base) === false
-            @test [c.name for c in Api.checkpoints()] == [:after]
+            @test [c.name for c in Api.checkpoints()] == [:after, :pre]
+            @test Api.drop_checkpoint!(:pre) === true
 
             # Coexistence: disk Time Machine continues working when workspace checkpoints unused
             Palette.reset_kernel_state!(; process=true)
