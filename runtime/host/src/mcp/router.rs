@@ -2851,8 +2851,10 @@ mod tests {
         w.stop_proc(&r);
 
         // 3. Busy worker that handles SIGINT cleanly -> fast SIGINT unwind
+        let ready_int = _tmp.0.join("sigint_ready");
         let sigint_child = Command::new("sh")
-            .args(["-c", "trap 'kill $! 2>/dev/null; exit 0' INT; sleep 30 & wait"])
+            .args(["-c", "trap 'kill $! 2>/dev/null; exit 0' INT; : > \"$PALETTE_READY_MARKER\"; sleep 30 & wait"])
+            .env("PALETTE_READY_MARKER", &ready_int)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2868,17 +2870,24 @@ mod tests {
             proc.child = Some(sigint_child);
         }
         // Hold w.call in a background thread until the child exits
+        let (tx_int, rx_int) = std::sync::mpsc::channel();
         let w_bg = Arc::clone(&w);
         let holder = std::thread::spawn(move || {
             let _call = lock(&w_bg.call);
-            for _ in 0..100 {
+            let _ = tx_int.send(());
+            for _ in 0..150 {
                 if !w_bg.alive() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        std::thread::sleep(Duration::from_millis(50));
+        rx_int.recv_timeout(Duration::from_secs(5)).unwrap();
+        let int_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_int.exists() {
+            assert!(Instant::now() < int_deadline, "sigint child did not arm trap in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let t0 = Instant::now();
         let res_int = w.interrupt_fast(Duration::from_millis(1500));
         let elapsed_int = t0.elapsed();
@@ -2890,8 +2899,10 @@ mod tests {
         w.stop_proc(&r);
 
         // 4. Wedged worker ignoring SIGINT -> escalates cleanly to SIGKILL within < 2s
+        let ready_wedged = _tmp.0.join("wedged_ready");
         let wedged_child = Command::new("sh")
-            .args(["-c", "trap '' INT; sleep 30"])
+            .args(["-c", "trap '' INT; : > \"$PALETTE_READY_MARKER\"; exec sleep 30"])
+            .env("PALETTE_READY_MARKER", &ready_wedged)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2906,9 +2917,11 @@ mod tests {
             let mut proc = lock(&w.proc);
             proc.child = Some(wedged_child);
         }
+        let (tx_wedged, rx_wedged) = std::sync::mpsc::channel();
         let w_bg2 = Arc::clone(&w);
         let holder2 = std::thread::spawn(move || {
             let _call = lock(&w_bg2.call);
+            let _ = tx_wedged.send(());
             for _ in 0..150 {
                 if !w_bg2.alive() {
                     break;
@@ -2916,7 +2929,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        std::thread::sleep(Duration::from_millis(50));
+        rx_wedged.recv_timeout(Duration::from_secs(5)).unwrap();
+        let wedged_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_wedged.exists() {
+            assert!(Instant::now() < wedged_deadline, "wedged child did not arm INT trap in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let t1 = Instant::now();
         let res_kill = w.interrupt_fast(Duration::from_millis(350));
         let elapsed_kill = t1.elapsed();

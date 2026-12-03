@@ -320,6 +320,7 @@ function reset_kernel_state()
     empty!(EPHEMERAL_BINDINGS)
     empty!(SANDBOX_MODULES)
     empty!(SANDBOX_MODULE_GENERATIONS)
+    _clear_workspace_checkpoints!()
     ACTIVE_CODEGRAPH_ROOT[] = nothing
     return nothing
 end
@@ -359,6 +360,7 @@ function reset_kernel_state!(; process::Bool=false, keep_state_dir::Bool=false)
     TASK_SEQUENCE[] = 0
     empty!(HOST_JOBS); empty!(HOST_JOB_RESULTS); empty!(HOST_JOB_RESULT_ORDER)
     empty!(TOOL_USES); empty!(TOOL_SOURCES); empty!(TOOL_STUBS); empty!(LOADED_TOOLS)
+    _clear_workspace_checkpoints!()
     process || return nothing
     lock(_JOB_LOCK) do
         empty!(ACTIVE_JOB_PROCS)
@@ -998,8 +1000,19 @@ telemetry_path(; create::Bool=false) = Palette.telemetry_path(; create)
 version(; workspace_root::AbstractString=Palette.WORKSPACE_ROOT[]) = Palette.version(; workspace_root)
 with_reference(f, args...; kw...) = Palette.with_reference(f, args...; kw...)
 checkpoint(name::AbstractString; note::AbstractString="") = Palette.checkpoint(name; note)
-checkpoints() = Palette.checkpoints()
+checkpoints() = (Palette.WORKSPACE_CHECKPOINTS_USED[] || isempty(Palette.STATE_DIR[])) ?
+    Palette.workspace_checkpoints() : Palette.checkpoints()
+function checkpoints(which::Symbol)
+    which === :workspace && return Palette.workspace_checkpoints()
+    which === :world && return Palette.checkpoints()
+    throw(ArgumentError("unknown checkpoints view :$which (expected :workspace or :world)"))
+end
 forget_checkpoint(name::AbstractString) = Palette.forget_checkpoint(name)
+checkpoint!(name::Symbol; mod::Union{Nothing, Module}=nothing) = Palette.checkpoint!(name; mod)
+diff_checkpoint(from::Symbol, to::Union{Nothing, Symbol}=nothing; mod::Union{Nothing, Module}=nothing) =
+    Palette.diff_checkpoint(from, to; mod)
+restore_checkpoint!(name::Symbol; mod::Union{Nothing, Module}=nothing) = Palette.restore_checkpoint!(name; mod)
+drop_checkpoint!(name::Symbol) = Palette.drop_checkpoint!(name)
 jobs() = Palette.task_observations()
 taskinfo(t::Task) = Palette.task_observation(t)
 environment(name::AbstractString) = Palette.package_environment(name)
@@ -4467,6 +4480,7 @@ include("pharos.jl")
 Core.eval(Api, :(const Pharos = $(Pharos)))
 include("tools.jl")
 include("jobs.jl")
+include("workspace_checkpoints.jl")
 include("precompile_workload.jl")
 
 export KernelState, ExecutionRecord
@@ -4496,6 +4510,7 @@ export private_lab_root, is_private_mode, check_private_isolation, configure_pri
 export @ephemeral, ephemeral!, unephemeral!, ephemerals, safe_summarysize
 export isolate_module, reset_sandbox_module!, sandbox_modules, warntype_summary
 export reinclude_module!, reset_bindings!, @alloc_barrier, warntype_summary_call
+export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!, drop_checkpoint!
 
 """
     ephemeral_main(code)
