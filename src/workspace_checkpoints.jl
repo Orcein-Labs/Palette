@@ -23,6 +23,7 @@ end
 const WORKSPACE_CHECKPOINTS = Dict{Symbol, _WorkspaceCheckpoint}()
 const WORKSPACE_CHECKPOINT_ORDER = Symbol[]
 const WORKSPACE_CHECKPOINTS_USED = Ref(false)
+const _CLEARED_WORKSPACE_BINDINGS = IdDict{Module, Set{Symbol}}()
 
 const _CP_SKIP_VALUES = Union{Module, Function, Type, Task, IO, Base.Process, Base.ProcessChain}
 const _STRUCT_HASH_SEED = UInt64(0x9e3779b97f4a7c15)
@@ -207,11 +208,16 @@ end
 function _snapshot_workspace_entries(mod::Module; clone::Bool=true, measure_bytes::Bool=true)
     entries = Dict{Symbol, _CheckpointEntry}()
     total_bytes = 0
+    tomb = get(_CLEARED_WORKSPACE_BINDINGS, mod, nothing)
     for sym in sort!(Base.invokelatest(names, mod; all=true, imported=false))
         session_binding(mod, sym) || continue
         latest_isdefined(mod, sym) || continue
         v = latest_global(mod, sym)
         v isa _CP_SKIP_VALUES && continue
+        if tomb !== nothing && sym in tomb
+            v === nothing && continue
+            delete!(tomb, sym)
+        end
         snap_val = clone ? _clone_cow(v) : v
         dig = _structural_hash(snap_val)
         nbytes = measure_bytes ? _approx_binding_bytes(snap_val) : 0
@@ -225,6 +231,7 @@ end
 function _clear_workspace_checkpoints!()
     empty!(WORKSPACE_CHECKPOINTS)
     empty!(WORKSPACE_CHECKPOINT_ORDER)
+    empty!(_CLEARED_WORKSPACE_BINDINGS)
     WORKSPACE_CHECKPOINTS_USED[] = false
     return nothing
 end
@@ -382,16 +389,28 @@ function restore_checkpoint!(name::Symbol; mod::Union{Nothing, Module}=nothing)
     to_clear = Symbol[]
     for sym in sort!(collect(keys(live_entries)))
         haskey(cp.entries, sym) && continue
-        live_val = live_entries[sym].value
         if Base.invokelatest(isconst, target_mod, sym)
             push!(skipped_const, sym)
-        elseif live_val !== nothing
+        else
             push!(to_clear, sym)
         end
     end
 
     clear_res = isempty(to_clear) ? (reset=Symbol[], skipped=Symbol[]) : _reset_bindings!(to_clear, target_mod)
     append!(skipped_const, clear_res.skipped)
+
+    tomb = get(_CLEARED_WORKSPACE_BINDINGS, target_mod, nothing)
+    if tomb !== nothing
+        for sym in restored
+            delete!(tomb, sym)
+        end
+    end
+    if !isempty(clear_res.reset)
+        t = tomb !== nothing ? tomb : get!(_CLEARED_WORKSPACE_BINDINGS, target_mod) do
+            Set{Symbol}()
+        end
+        union!(t, clear_res.reset)
+    end
 
     return (
         name=name,
