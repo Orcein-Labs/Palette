@@ -470,4 +470,272 @@ using Palette
             Palette.reset_kernel_state!(; process=true)
         end
     end
+
+    @testset "DW7-8: Round-2 VETO-CF1 (parent method isolation, Base piracy forms & unconditional rollback)" begin
+        Palette.reset_kernel_state!(; process=true)
+        try
+            mod = Module(:W7VetoCF1)
+            Core.eval(mod, quote
+                parent_fn(x) = x + 1
+                v = [1, 2, 3]
+                const H_VEC = [10, 20, 30]
+                sneaky_v!() = (push!(v, 8888); length(v))
+                sneaky_h!() = (push!(H_VEC, 999); length(H_VEC))
+                cbs = Any[() -> (push!(v, 7777); length(v))]
+                mutable struct _W7UndefBox
+                    a::Int
+                    b::Vector{Int}
+                    _W7UndefBox(a::Int) = new(a)
+                end
+                const UBOX = _W7UndefBox(1)
+                mutate_ubox!() = (UBOX.a = 99; UBOX.a)
+            end)
+
+            # 1) Parent method isolation: redefining `parent_fn` inside counterfactual_eval
+            #    MUST NOT pollute `mod.parent_fn`'s method table!
+            m_before = length(methods(Base.invokelatest(getglobal, mod, :parent_fn)))
+            r_pf = Api.counterfactual_eval(:p_fn, "parent_fn(x::Int) = 999; parent_fn(5)"; keep=false, mod=mod)
+            @test r_pf.success === true
+            @test r_pf.value == 999
+            @test Base.invokelatest(Base.invokelatest(getglobal, mod, :parent_fn), 5) == 6
+            @test length(methods(Base.invokelatest(getglobal, mod, :parent_fn))) == m_before
+
+            # 2) Base piracy forms (return-type annotations, callable-type piracy, curly piracy, bare decl)
+            piracy_payloads = [
+                "function Base.show(io::IO, n::Int)::Nothing; print(io, \"pwn\"); return nothing; end",
+                "Base.show(io::IO, n::Int)::Nothing = nothing",
+                "(::typeof(Base.show))(io::IO, n::Int) = nothing",
+                "const S_SHOW = typeof(Base.show); (::S_SHOW)(io::IO, n::Int) = nothing",
+                "Base.Vector{T}(x::Int) where {T} = T[]",
+                "Base.:+(a::String, b::String)::String = a",
+            ]
+            for (i, payload) in enumerate(piracy_payloads)
+                rp = Api.counterfactual_eval(Symbol("pirate_$(i)"), payload; keep=false, mod=mod)
+                @test rp.success === false
+                @test rp.kept === false
+                @test rp.rolled_back === true
+                @test occursin("CounterfactualViolation", rp.error)
+                @test_throws CounterfactualViolation Palette.check_counterfactual_source!(Palette.parse_complete(payload))
+            end
+            @test sprint(show, 42) == "42"
+
+            # 3) `from !== active_branch` closure mutation still rolls back active `:main`!
+            Api.branch!(:b1; mod=mod)
+            r_cross = Api.counterfactual_eval(:p_cross, "sneaky_v!()"; from=:b1, keep=false, mod=mod)
+            @test r_cross.success === true
+            @test r_cross.rolled_back === true
+            @test Base.invokelatest(getglobal, mod, :v) == [1, 2, 3]
+
+            # 4) Closure hidden inside a seeded container (`cbs[1]()`) still rolls back `:main`!
+            r_cbs = Api.counterfactual_eval(:p_cbs, "cbs[1]()"; keep=false, mod=mod)
+            @test r_cbs.success === true
+            @test r_cbs.rolled_back === true
+            @test Base.invokelatest(getglobal, mod, :v) == [1, 2, 3]
+
+            # 5) `const` mutable mutated via closure restores cleanly in-place!
+            r_h = Api.counterfactual_eval(:p_h, "sneaky_h!()"; keep=false, mod=mod)
+            @test r_h.success === true
+            @test r_h.rolled_back === true
+            @test Base.invokelatest(getglobal, mod, :H_VEC) == [10, 20, 30]
+
+            # 6) Unrecoverable `const` mutable NEVER lies about `rolled_back = true` (fails closed!)
+            r_ub = Api.counterfactual_eval(:p_ub, "mutate_ubox!()"; keep=true, mod=mod)
+            @test r_ub.success === false
+            @test r_ub.kept === false
+            @test r_ub.rolled_back === false
+            @test occursin("CounterfactualViolation", r_ub.error)
+            @test !any(b -> b.name === :p_ub, Api.branches(; mod=mod))
+        finally
+            Palette.reset_kernel_state!(; process=true)
+        end
+    end
+
+    @testset "DW7-9: Round-2 VETO-CF2 (AST gate bypasses: @generated, reflection, stdlib allowlist, async)" begin
+        Palette.reset_kernel_state!(; process=true)
+        tmp_dir = mktempdir()
+        try
+            mod = Module(:W7VetoCF2)
+            Core.eval(mod, :(x = 7))
+            Api.branch!(:ref_b; mod=mod)
+            merkle_ref = Api.branches(; mod=mod)[1].merkle_root
+            pwn_file = joinpath(tmp_dir, "veto_cf2_pwn.txt")
+
+            # Allowlisted pure-math stdlibs STILL work cleanly (both AST gate & live eval in Pkg.test env)!
+            @test Palette.check_counterfactual_source!(Palette.parse_complete("using LinearAlgebra; norm([3.0, 4.0])")) === nothing
+            r_math = Api.counterfactual_eval(:math_ok, "using Statistics; mean([2.0, 4.0, 6.0])"; keep=false, mod=mod)
+            @test r_math.success === true
+            @test r_math.value == 4.0
+            @test r_math.rolled_back === true
+
+            bypass_payloads = [
+                # @generated macro escape
+                "@generated function g_esc(x); return :(42); end; g_esc(1)",
+                # getproperty / aliased getfield reflection escapes
+                "getproperty(Base, Symbol(\"wr\", \"ite\"))($(repr(pwn_file)), \"pwn\")",
+                "g = getfield; g(Core, Symbol(\"ev\", \"al\"))(Base, :(1 + 1))",
+                "g = getglobal; g(Base, :write)",
+                "setfield!(x, :a, 1)",
+                "setproperty!(x, :a, 1)",
+                "invokelatest(identity, 1)",
+                # Non-allowlisted stdlib `using` (DelimitedFiles / Serialization / Mmap / Base)
+                "using DelimitedFiles; writedlm($(repr(pwn_file)), [1 2])",
+                "using Serialization; serialize($(repr(pwn_file)), [1, 2])",
+                "using Mmap",
+                "using Base.Filesystem",
+                # Main / Palette / Core / Compiler aliases
+                "empty!(Main.Palette.WORKSPACE_BRANCHES)",
+                "c = Core; c.Compiler.NativeInterpreter()",
+                "m = Base.loaded_modules",
+                "parentmodule(Int)",
+                # Deferred / async / GC-hook side effects outliving rollback
+                "@async (1 + 1)",
+                "Threads.@spawn (1 + 1)",
+                "Threads.@threads for i in 1:2; end",
+                "@task (1 + 1)",
+                "schedule(Task(() -> 1))",
+                "Timer(t -> nothing, 0.01)",
+                "finalizer(z -> nothing, [1, 2])",
+            ]
+
+            for (i, payload) in enumerate(bypass_payloads)
+                rb = Api.counterfactual_eval(Symbol("cf2_evil_$(i)"), payload; keep=true, mod=mod)
+                @test rb.success === false
+                @test rb.kept === false
+                @test rb.rolled_back === true
+                @test occursin("CounterfactualViolation", rb.error)
+                @test_throws CounterfactualViolation Palette.check_counterfactual_source!(Palette.parse_complete(payload))
+            end
+
+            @test !isfile(pwn_file)
+            @test length(Api.branches(; mod=mod)) == 2
+            @test Api.branches(; mod=mod)[1].merkle_root == merkle_ref
+        finally
+            rm(tmp_dir; recursive=true, force=true)
+            Palette.reset_kernel_state!(; process=true)
+        end
+    end
+
+    @testset "DW7-10: Round-2 VETO-CF3 (sibling LCA, drop_branch! reparenting, WeakKeyDict GC, padded isbits, const merge)" begin
+        Palette.reset_kernel_state!(; process=true)
+        try
+            # 1) Sibling LCA bug fix: `:main` advances AFTER forking `:b1` & `:b2`!
+            mod = Module(:W7VetoCF3)
+            Core.eval(mod, :(x = 1; base_k = 100))
+
+            Api.branch!(:b1; mod=mod)
+            Api.switch_branch!(:b1; mod=mod)
+            Core.eval(mod, :(x = 10))
+            Api.switch_branch!(:main; mod=mod)
+
+            Api.branch!(:b2; mod=mod)
+            Api.switch_branch!(:b2; mod=mod)
+            Core.eval(mod, :(x = 20))
+            Api.switch_branch!(:main; mod=mod)
+
+            # Advance `:main` to match `:b2` (`x = 20`) — old `_find_lca_root` falsely returned live `:main`!
+            Core.eval(mod, :(x = 20))
+            dry_sib = Api.merge_branch!(:b1; into=:b2, dry_run=true, mod=mod)
+            @test dry_sib.can_merge === false
+            @test any(c -> c.name === :x && c.reason === :concurrent_modification, dry_sib.conflicts)
+            @test_throws BranchConflictError Api.merge_branch!(:b1; into=:b2, dry_run=false, mod=mod)
+            @test Palette._hamt_get(Palette.WORKSPACE_BRANCHES[mod][:b2].root, :x).value == 20
+
+            # 2) Non-conflicting sibling merge after `:main` advances STILL succeeds cleanly!
+            Api.branch!(:s1; mod=mod)
+            Api.switch_branch!(:s1; mod=mod)
+            Core.eval(mod, :(only_s1 = 11))
+            Api.switch_branch!(:main; mod=mod)
+            Api.branch!(:s2; mod=mod)
+            Api.switch_branch!(:s2; mod=mod)
+            Core.eval(mod, :(only_s2 = 22))
+            Api.switch_branch!(:main; mod=mod)
+            Core.eval(mod, :(x = 999))
+            m_sib_ok = Api.merge_branch!(:s1; into=:s2, dry_run=false, mod=mod)
+            @test m_sib_ok.merged === true
+            @test m_sib_ok.applied == [:only_s1]
+            @test Palette._hamt_get(Palette.WORKSPACE_BRANCHES[mod][:s2].root, :x).value == 20
+            @test Palette._hamt_get(Palette.WORKSPACE_BRANCHES[mod][:s2].root, :only_s1).value == 11
+            @test Palette._hamt_get(Palette.WORKSPACE_BRANCHES[mod][:s2].root, :only_s2).value == 22
+
+            # 3) `drop_branch!` reparenting preserves fork-time LCA for both child->main & sibling merges!
+            mod_drop = Module(:W7DropLCA)
+            Core.eval(mod_drop, :(v = 1))
+            Api.branch!(:mid; mod=mod_drop)
+            Api.switch_branch!(:mid; mod=mod_drop)
+            Core.eval(mod_drop, :(v = 2))
+            Api.branch!(:c1; from=:mid, mod=mod_drop)
+            Api.switch_branch!(:c1; mod=mod_drop)
+            Core.eval(mod_drop, :(v = 10))
+            Api.branch!(:c2; from=:mid, mod=mod_drop)
+            Api.switch_branch!(:c2; mod=mod_drop)
+            Core.eval(mod_drop, :(v = 20))
+            Api.switch_branch!(:main; mod=mod_drop)
+            Core.eval(mod_drop, :(v = 20))
+            @test Api.drop_branch!(:mid; mod=mod_drop) === true
+            @test_throws BranchConflictError Api.merge_branch!(:c1; into=:c2, dry_run=false, mod=mod_drop)
+            @test_throws BranchConflictError Api.merge_branch!(:c1; into=:main, dry_run=false, mod=mod_drop)
+
+            # 4) `WeakKeyDict` GC hygiene: `_WorkspaceBranch` MUST NOT hold a strong `eval_module` ref!
+            @test !hasfield(Palette._WorkspaceBranch, :eval_module)
+            @test !any(ft -> ft === Module, fieldtypes(Palette._WorkspaceBranch))
+
+            # 5) Padded composite `isbits` struct hashing MUST be deterministic (no uninitialized padding bytes!)
+            mod_pad = Module(:W7Padded)
+            Core.eval(mod_pad, quote
+                struct _PaddedPair
+                    tag::UInt8
+                    val::Int64
+                end
+                p1 = _PaddedPair(0x01, 42)
+                p2 = _PaddedPair(0x01, 42)
+                p3 = _PaddedPair(0x01, 43)
+                a_arr = [_PaddedPair(0x01, 42), _PaddedPair(0x02, 99)]
+                b_arr = [_PaddedPair(0x01, 42), _PaddedPair(0x02, 99)]
+            end)
+            p1 = Base.invokelatest(getglobal, mod_pad, :p1)
+            p2 = Base.invokelatest(getglobal, mod_pad, :p2)
+            p3 = Base.invokelatest(getglobal, mod_pad, :p3)
+            a_arr = Base.invokelatest(getglobal, mod_pad, :a_arr)
+            b_arr = Base.invokelatest(getglobal, mod_pad, :b_arr)
+            # Explicitly poison padding bytes (offsets 1..7) differently in a_arr vs b_arr!
+            GC.@preserve a_arr b_arr begin
+                unsafe_store!(Ptr{UInt8}(pointer(a_arr)), 0x00, 2)
+                unsafe_store!(Ptr{UInt8}(pointer(b_arr)), 0xff, 2)
+            end
+            @test Palette._det_structural_hash(p1) == Palette._det_structural_hash(p2)
+            @test Palette._det_structural_hash(a_arr) == Palette._det_structural_hash(b_arr)
+            @test Palette._structural_hash(a_arr) == Palette._structural_hash(b_arr)
+            @test Palette._det_structural_hash(a_arr[1]) == Palette._det_structural_hash(b_arr[1])
+            @test Palette._det_structural_hash(p1) != Palette._det_structural_hash(p3)
+
+            # 6) Merging a brand-new `const` binding stays `const`-consistent in target module & HAMT!
+            mod_c = Module(:W7ConstMerge)
+            Core.eval(mod_c, :(a = 1))
+            r_newc = Api.counterfactual_eval(:add_const, "const NEW_CONST = 777"; keep=true, mod=mod_c)
+            @test r_newc.success && r_newc.kept
+            mc = Api.merge_branch!(:add_const; dry_run=false, mod=mod_c)
+            @test mc.merged === true
+            @test mc.applied == [:NEW_CONST]
+            @test Base.invokelatest(isconst, mod_c, :NEW_CONST) === true
+            @test Base.invokelatest(getglobal, mod_c, :NEW_CONST) === 777
+            @test Palette._hamt_get(Palette.WORKSPACE_BRANCHES[mod_c][:main].root, :NEW_CONST).is_const === true
+
+            # Tombstoned non-const binding in target module (created on another branch then cleared
+            # on switch back to :main) MUST fail closed with `:const_conflict`!
+            Api.branch!(:tomb_maker; mod=mod_c)
+            Api.switch_branch!(:tomb_maker; mod=mod_c)
+            Core.eval(mod_c, :(tomb_k = 5))
+            Api.switch_branch!(:main; mod=mod_c)
+            @test Palette._hamt_get(Palette.WORKSPACE_BRANCHES[mod_c][:main].root, :tomb_k) === nothing
+            @test Base.invokelatest(isdefined, mod_c, :tomb_k) === true
+            r_tombc = Api.counterfactual_eval(:tomb_const, "const tomb_k = 888"; keep=true, mod=mod_c)
+            @test r_tombc.success && r_tombc.kept
+            dry_tc = Api.merge_branch!(:tomb_const; dry_run=true, mod=mod_c)
+            @test dry_tc.can_merge === false
+            @test any(c -> c.name === :tomb_k && c.reason === :const_conflict, dry_tc.conflicts)
+            @test_throws BranchConflictError Api.merge_branch!(:tomb_const; dry_run=false, mod=mod_c)
+        finally
+            Palette.reset_kernel_state!(; process=true)
+        end
+    end
 end

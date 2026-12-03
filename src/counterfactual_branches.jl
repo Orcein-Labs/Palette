@@ -96,6 +96,15 @@ end
 @inline _det_isbits_hash(::Nothing)::UInt64 = UInt64(0x4e4f_5448_494e_4700)
 
 function _det_isbits_hash(@nospecialize(x))::UInt64
+    nf = nfields(x)
+    if nf > 0
+        # Hash composite isbits structs/tuples field-by-field to avoid uninitialized padding bytes!
+        h = _det_mix64(xor(_det_type_hash64(typeof(x)), UInt64(nf)))
+        for i in 1:nf
+            h = _det_mix64(xor(h, _det_structural_hash(getfield(x, i))))
+        end
+        return h
+    end
     nb = sizeof(x)
     nb == 0 && return UInt64(0x5a45_524f_4249_5453)
     r = Ref(x)
@@ -119,7 +128,7 @@ function _det_structural_hash(@nospecialize(x), seen::Union{Nothing, IdDict{Any,
         return _det_mix64(xor(h, _det_sym_hash64(x)))
     elseif x isa _CP_SKIP_VALUES
         return _det_mix64(xor(h, _det_str_hash64(string(x))))
-    elseif x isa Array && isbitstype(eltype(x))
+    elseif x isa Array && isprimitivetype(eltype(x))
         for d in size(x)
             h = _det_mix64(xor(h, UInt64(d)))
         end
@@ -623,14 +632,17 @@ end
 # 3. Persistent Branch Tree State & Per-Branch WeakKeyDict Tombstones
 # ==============================================================================
 
+const _BranchAncestryEntry = Tuple{Int, Symbol, Int, _BranchHAMTRoot}
+
 mutable struct _WorkspaceBranch
+    id::Int
     name::Symbol
     parent::Union{Nothing, Symbol}
     root::_BranchHAMTRoot
     fork_root::_BranchHAMTRoot
     timestamp::Float64
     world_age::UInt
-    eval_module::Module
+    ancestry::Vector{_BranchAncestryEntry}
 end
 
 const WORKSPACE_BRANCHES = WeakKeyDict{Module, Dict{Symbol, _WorkspaceBranch}}()
@@ -638,6 +650,7 @@ const WORKSPACE_BRANCH_ORDER = WeakKeyDict{Module, Vector{Symbol}}()
 const ACTIVE_BRANCH = WeakKeyDict{Module, Symbol}()
 const _BRANCH_TOMBSTONES = WeakKeyDict{Module, Dict{Symbol, Set{Symbol}}}()
 const _COUNTERFACTUAL_SEQ = Threads.Atomic{Int}(0)
+const _BRANCH_FORK_SEQ = Threads.Atomic{Int}(0)
 
 function _clear_workspace_branches!()
     empty!(WORKSPACE_BRANCHES)
@@ -669,8 +682,7 @@ end
 
 # Sync live bindings in `mod` into `br.root` with O(1) structural sharing on untouched bindings:
 # ONLY bindings whose type/digest/constness changed are cloned & hamt_assoc'd!
-function _sync_live_to_branch!(br::_WorkspaceBranch)::Bool
-    mod = br.eval_module
+function _sync_live_to_branch!(mod::Module, br::_WorkspaceBranch)::Bool
     tomb_global = get(_CLEARED_WORKSPACE_BINDINGS, mod, nothing)
     tomb_br = _branch_tombstone_set(mod, br.name)
     root = br.root
@@ -747,7 +759,7 @@ function _ensure_main_branch!(mod::Module)::_WorkspaceBranch
             entry = _build_entry_from_live(mod, sym, v; clone=true)
             root = _hamt_assoc(root, sym, entry)
         end
-        br = _WorkspaceBranch(:main, nothing, root, root, time(), Base.get_world_counter(), mod)
+        br = _WorkspaceBranch(0, :main, nothing, root, root, time(), Base.get_world_counter(), _BranchAncestryEntry[])
         bmap[:main] = br
         push!(order, :main)
         ACTIVE_BRANCH[mod] = :main
@@ -761,6 +773,67 @@ function _require_branch(mod::Module, name::Symbol)::_WorkspaceBranch
     br = bmap === nothing ? nothing : get(bmap, name, nothing)
     br === nothing && throw(ArgumentError("unknown workspace branch :$name"))
     return br
+end
+
+function _restore_const_mutable_inplace!(live_v, orig_v)::Bool
+    typeof(live_v) === typeof(orig_v) || return false
+    (live_v === orig_v || _structural_equal(live_v, orig_v)) && return true
+    try
+        if live_v isa Vector
+            resize!(live_v, length(orig_v))
+            for i in eachindex(orig_v)
+                live_v[i] = _clone_cow(orig_v[i])
+            end
+            return _structural_equal(live_v, orig_v)
+        elseif live_v isa Array
+            size(live_v) == size(orig_v) || return false
+            for i in eachindex(orig_v)
+                live_v[i] = _clone_cow(orig_v[i])
+            end
+            return _structural_equal(live_v, orig_v)
+        elseif live_v isa AbstractDict
+            empty!(live_v)
+            for (k, v) in orig_v
+                live_v[_clone_cow(k)] = _clone_cow(v)
+            end
+            return _structural_equal(live_v, orig_v)
+        elseif live_v isa AbstractSet
+            empty!(live_v)
+            for item in orig_v
+                push!(live_v, _clone_cow(item))
+            end
+            return _structural_equal(live_v, orig_v)
+        elseif live_v isa Base.RefValue
+            live_v[] = _clone_cow(orig_v[])
+            return _structural_equal(live_v, orig_v)
+        elseif ismutable(live_v)
+            T = typeof(live_v)
+            nf = nfields(orig_v)
+            for i in 1:nf
+                if !isdefined(orig_v, i)
+                    return false
+                end
+                ov_i = getfield(orig_v, i)
+                if isdefined(live_v, i)
+                    lv_i = getfield(live_v, i)
+                    if lv_i === ov_i && isbits(ov_i)
+                        continue
+                    end
+                    if isconst(T, i)
+                        _restore_const_mutable_inplace!(lv_i, ov_i) || return false
+                        continue
+                    end
+                elseif isconst(T, i)
+                    return false
+                end
+                setfield!(live_v, i, _clone_cow(ov_i))
+            end
+            return _structural_equal(live_v, orig_v)
+        end
+    catch
+        return false
+    end
+    return false
 end
 
 function _materialize_branch_delta!(mod::Module, from_root::_BranchHAMTRoot,
@@ -788,7 +861,11 @@ function _materialize_branch_delta!(mod::Module, from_root::_BranchHAMTRoot,
             continue
         end
         val = _clone_cow(entry.value)
-        Core.eval(mod, Expr(:global, Expr(:(=), sym, QuoteNode(val))))
+        if !latest_isdefined(mod, sym) && entry.is_const
+            Core.eval(mod, Expr(:const, Expr(:(=), sym, QuoteNode(val))))
+        else
+            Core.eval(mod, Expr(:global, Expr(:(=), sym, QuoteNode(val))))
+        end
         push!(restored, sym)
         delete!(tomb_global, sym)
         delete!(tomb_target, sym)
@@ -823,6 +900,27 @@ function _materialize_branch_delta!(mod::Module, from_root::_BranchHAMTRoot,
     )
 end
 
+function _verify_and_rollback_live!(target_mod::Module, active_br::_WorkspaceBranch)
+    live_probe = _WorkspaceBranch(-1, :_probe, nothing, active_br.root, active_br.root, 0.0, UInt(0), _BranchAncestryEntry[])
+    drifted = _sync_live_to_branch!(target_mod, live_probe)
+    drifted || return (drifted=false, unrecoverable=Symbol[])
+
+    mat = _materialize_branch_delta!(target_mod, live_probe.root, active_br)
+    unrecoverable = Symbol[]
+    for sym in mat.skipped_const
+        entry = _hamt_get(active_br.root, sym)
+        if entry !== nothing && latest_isdefined(target_mod, sym)
+            live_v = latest_global(target_mod, sym)
+            if !_restore_const_mutable_inplace!(live_v, entry.value)
+                push!(unrecoverable, sym)
+            end
+        else
+            push!(unrecoverable, sym)
+        end
+    end
+    return (drifted=true, unrecoverable=sort!(unique!(unrecoverable)))
+end
+
 # ==============================================================================
 # 4. Treg Laws 1 & 4 Counterfactual Safety Guard (Fail-Closed AST Gate)
 # ==============================================================================
@@ -833,9 +931,14 @@ end
 Thrown (or captured as `success=false` by `counterfactual_eval`) when speculative
 counterfactual code attempts an action forbidden by Treg Laws 1 & 4: host file
 mutation, process/shell/network/broker execution, protected ruler tampering
-(`OrceinCore`/`OrceinGate`/`NooDB`/`Nhidra`), foreign method piracy, `import`,
-`include`, reflective `eval`, `ccall`/unsafe memory writes, or `ENV`/branch
-state tampering.
+(`OrceinCore`/`OrceinGate`/`NooDB`/`Nhidra`), foreign/callable-type method piracy,
+`import`, non-allowlisted `using`, `include`, reflective `eval`/`getfield`/`getproperty`,
+`@generated`, async/deferred tasks/timers/finalizers, `ccall`/unsafe memory writes,
+or `ENV`/branch/kernel state tampering.
+
+Note: `check_counterfactual_source!` is a fail-closed in-process Treg Laws 1 & 4
+guard for speculative session code; for OS-level confinement of untrusted external
+code, use `Api.sandbox_eval` or `spawn_child_worker`.
 """
 struct CounterfactualViolation <: Exception
     msg::String
@@ -860,59 +963,65 @@ function Base.showerror(io::IO, e::BranchConflictError)
 end
 
 const _CF_BLOCKED_RULER_MODS = Set{Symbol}([
-    :OrceinCore, :OrceinGate, :NooDB, :Nhidra, :Filesystem, :Libc, :ENV,
+    # Protected verification rulers (Treg Law 1)
+    :OrceinCore, :OrceinGate, :NooDB, :Nhidra,
+    # Runtime / kernel / compiler / host-interface namespaces (Treg Law 4)
+    :Main, :Core, :Compiler, :Palette, :Api, :Pharos,
+    :Filesystem, :Libc, :ENV, :Sys, :Threads, :Distributed,
+    :Pkg, :Sockets, :Downloads, :Libdl, :Mmap,
+    :Serialization, :DelimitedFiles, :FileWatching,
+    :Logging, :CoreLogging, :InteractiveUtils, :REPL, :Test,
+    :BaseDirs, :Process,
+    # Palette internal branch/checkpoint registries
+    :WORKSPACE_BRANCHES, :WORKSPACE_BRANCH_ORDER, :ACTIVE_BRANCH,
+    :_BRANCH_TOMBSTONES, :WORKSPACE_CHECKPOINTS, :GLOBAL_STATE,
 ])
 
-const _CF_BLOCKED_BARE_ALIASES = Set{Symbol}([
-    :eval, :include, :include_string, :evalfile, :ccall, :llvmcall, :cglobal,
-    :unsafe_store!, :unsafe_copyto!, :unsafe_wrap, :unsafe_pointer_to_objref, :pointer_from_objref,
-    :setglobal!, :delete_method,
-    :write, :open, :rm, :mv, :cp, :mkdir, :mkpath, :touch, :chmod, :chown,
-    :symlink, :hardlink, :truncate, :download, :patch_file, :clear_scratch!,
-    :redirect_stdout, :redirect_stderr, :redirect_stdin,
-    :run, :pipeline, :bash, :sh_timeout, :spawn_job, :kill_job, :host_command,
-    :host_request, :request_capability, :fs_digest, :ShellEscape, :pkg_test, :sandbox_eval,
-    :reset_kernel_state, :reset_kernel_state!, :branch!, :switch_branch!,
-    :merge_branch!, :drop_branch!, :counterfactual_eval,
-    :checkpoint!, :restore_checkpoint!, :drop_checkpoint!, :reset_bindings!,
-    :reinclude_module!, :reload_methods!, :bind_mmap, :enable_shared_depot!,
-    :configure_private_lab!, :exit, :atexit,
-])
-
-const _CF_BLOCKED_USING_MODS = Set{Symbol}([
-    :OrceinCore, :OrceinGate, :NooDB, :Nhidra, :Palette, :Sockets, :Downloads, :Libdl, :Pkg, :Distributed,
-])
-
-const _CF_BLOCKED_CALLEES = Set{Symbol}([
-    # Reflective eval / code loading / compiler internals
-    :eval, :include, :include_string, :evalfile, :ccall, :llvmcall, :cglobal,
-    :unsafe_store!, :unsafe_copyto!, :unsafe_wrap, :unsafe_pointer_to_objref, :pointer_from_objref,
-    :setglobal!, :delete_method, :invokelatest,
-    # Host filesystem mutation & raw IO
+# Unified fail-closed set of forbidden effect/reflection/escape symbols.
+# Checked uniformly across bare symbols, GlobalRefs, dot-property accesses, and call heads.
+const _CF_BLOCKED_EFFECT_SYMS = Set{Symbol}([
+    # Reflective eval / code loading / compiler internals / field reflection
+    :eval, :include, :include_string, :evalfile, :EvalInto, :IncludeInto, :_expr,
+    :ccall, :llvmcall, :cglobal,
+    :unsafe_store!, :unsafe_copyto!, :unsafe_wrap, :unsafe_pointer_to_objref,
+    :pointer_from_objref, :unsafe_load,
+    :getfield, :getglobal, :getproperty,
+    :setfield!, :setproperty!, :setglobal!,
+    :modifyfield!, :replacefield!, :swapfield!,
+    :delete_method, :invokelatest, :invokeworld,
+    :loaded_modules, :root_module, :parentmodule,
+    # Host filesystem mutation, raw IO, serialization & mmap
     :write, :open, :rm, :mv, :cp, :mkdir, :mkpath, :touch, :chmod, :chown,
     :symlink, :hardlink, :truncate, :download, :patch_file, :clear_scratch!,
     :redirect_stdout, :redirect_stderr, :redirect_stdin, :cd,
+    :writedlm, :readdlm, :serialize, :deserialize, :mmap,
     # Shell / process / network / broker
     :run, :pipeline, :bash, :sh_timeout, :spawn_job, :kill_job, :host_command,
     :host_request, :request_capability, :fs_digest, :ShellEscape, :pkg_test, :sandbox_eval,
-    :connect, :listen, :bind, :serve_unix_socket,
+    :Cmd, :connect, :listen, :bind, :serve_unix_socket,
+    # Deferred / async / GC-hook side effects that outlive rollback
+    :Task, :Timer, :schedule, :yieldto, :finalizer, :exit, :atexit,
     # Kernel / branch / checkpoint state tampering
     :reset_kernel_state, :reset_kernel_state!, :branch!, :switch_branch!,
     :merge_branch!, :drop_branch!, :counterfactual_eval,
     :checkpoint!, :restore_checkpoint!, :drop_checkpoint!, :reset_bindings!,
     :reinclude_module!, :reload_methods!, :bind_mmap, :enable_shared_depot!,
-    :configure_private_lab!, :exit, :atexit,
+    :configure_private_lab!,
+])
+
+# Explicit pure-math stdlib allowlist for `using` inside counterfactual_eval
+const _CF_ALLOWED_USING_MODS = Set{Symbol}([
+    :LinearAlgebra, :Statistics, :Random, :Dates, :Printf,
+    :Unicode, :Base64, :SHA, :SparseArrays,
 ])
 
 const _CF_BLOCKED_MACROS = Set{Symbol}([
-    Symbol("@eval"), Symbol("@ccall"), Symbol("@sh_str"), Symbol("@cmd"),
+    Symbol("@eval"), Symbol("@ccall"), Symbol("@threadcall"),
+    Symbol("@sh_str"), Symbol("@cmd"),
     Symbol("@cfunction"), Symbol("@gc_preserve"),
-])
-
-const _CF_BLOCKED_REFLECT_SYMS = Set{Symbol}([
-    :eval, :include, :include_string, :ccall, :setglobal!, :Compiler,
-    :delete_method, :write, :open, :rm, :run, :Filesystem, :Libc,
-    :OrceinCore, :OrceinGate, :NooDB, :Nhidra, :reset_kernel_state,
+    Symbol("@generated"),
+    Symbol("@async"), Symbol("@spawn"), Symbol("@threads"), Symbol("@task"),
+    Symbol("@fetch"), Symbol("@fetchfrom"), Symbol("@everywhere"), Symbol("@distributed"),
 ])
 
 @inline function _cf_callee_sym(fn)::Union{Nothing, Symbol}
@@ -925,16 +1034,51 @@ const _CF_BLOCKED_REFLECT_SYMS = Set{Symbol}([
     return nothing
 end
 
-function _cf_check_node!(node)
+function _cf_check_def_head!(node::Expr, in_struct::Bool)
+    isempty(node.args) && return nothing
+    sig = node.args[1]
+    while sig isa Expr && sig.head in (:where, :(::)) && !isempty(sig.args)
+        sig = sig.args[1]
+    end
+    if sig isa Expr && sig.head === :call && !isempty(sig.args)
+        fn_head = sig.args[1]
+        if fn_head isa Symbol
+            if fn_head in _CF_BLOCKED_RULER_MODS || fn_head in _CF_BLOCKED_EFFECT_SYMS
+                throw(CounterfactualViolation("defining method on protected symbol `$(fn_head)` is forbidden in counterfactual_eval (Treg Law 4)"))
+            end
+            return nothing
+        elseif in_struct && fn_head isa Expr && fn_head.head === :curly &&
+               !isempty(fn_head.args) && fn_head.args[1] isa Symbol
+            return nothing
+        else
+            throw(CounterfactualViolation("foreign, qualified, or callable-type method definition `$(sig)` is forbidden in counterfactual_eval (Treg Law 4)"))
+        end
+    elseif node.head === :function
+        if sig isa Symbol
+            if sig in _CF_BLOCKED_RULER_MODS || sig in _CF_BLOCKED_EFFECT_SYMS
+                throw(CounterfactualViolation("declaring protected function `$(sig)` is forbidden in counterfactual_eval (Treg Law 4)"))
+            end
+            return nothing
+        elseif sig isa Expr && sig.head === :tuple
+            return nothing
+        else
+            throw(CounterfactualViolation("foreign or qualified function declaration `$(sig)` is forbidden in counterfactual_eval (Treg Law 4)"))
+        end
+    end
+    return nothing
+end
+
+function _cf_check_node!(node, in_struct::Bool=false)
     if node isa Symbol
         if node in _CF_BLOCKED_RULER_MODS
             throw(CounterfactualViolation("access to protected module/env `$(node)` is forbidden in counterfactual_eval (Treg Laws 1 & 4)"))
-        elseif node in _CF_BLOCKED_BARE_ALIASES
+        elseif node in _CF_BLOCKED_EFFECT_SYMS
             throw(CounterfactualViolation("reference to forbidden effect/reflection symbol `$(node)` is forbidden in counterfactual_eval (Treg Laws 1 & 4)"))
         end
         return nothing
     elseif node isa GlobalRef
-        if node.name in _CF_BLOCKED_RULER_MODS || nameof(node.mod) in _CF_BLOCKED_RULER_MODS || node.name in _CF_BLOCKED_CALLEES
+        if node.name in _CF_BLOCKED_RULER_MODS || nameof(node.mod) in _CF_BLOCKED_RULER_MODS ||
+           node.name in _CF_BLOCKED_EFFECT_SYMS
             throw(CounterfactualViolation("access to protected reference `$(node)` is forbidden in counterfactual_eval (Treg Laws 1 & 4)"))
         end
         return nothing
@@ -946,27 +1090,25 @@ function _cf_check_node!(node)
         throw(CounterfactualViolation("`import` is forbidden in counterfactual_eval (prevents foreign method piracy; Treg Law 4)"))
     elseif hd === :using
         for arg in node.args
-            if arg isa Expr && arg.head === :. && !isempty(arg.args)
-                top = arg.args[1]
-                if top isa Symbol && top in _CF_BLOCKED_USING_MODS
-                    throw(CounterfactualViolation("`using $(top)` is forbidden in counterfactual_eval (Treg Laws 1 & 4)"))
-                end
-            elseif arg isa Expr && arg.head === :(:) && !isempty(arg.args)
-                mod_ex = arg.args[1]
-                if mod_ex isa Expr && mod_ex.head === :. && !isempty(mod_ex.args)
-                    top = mod_ex.args[1]
-                    if top isa Symbol && top in _CF_BLOCKED_USING_MODS
-                        throw(CounterfactualViolation("`using $(top)` is forbidden in counterfactual_eval (Treg Laws 1 & 4)"))
-                    end
-                end
+            mod_ex = arg
+            if mod_ex isa Expr && mod_ex.head === :(:) && !isempty(mod_ex.args)
+                mod_ex = mod_ex.args[1]
+            end
+            if mod_ex isa Expr && mod_ex.head === :as && !isempty(mod_ex.args)
+                mod_ex = mod_ex.args[1]
+            end
+            if !(mod_ex isa Expr && mod_ex.head === :. && length(mod_ex.args) == 1 &&
+                 mod_ex.args[1] isa Symbol && (mod_ex.args[1] in _CF_ALLOWED_USING_MODS))
+                throw(CounterfactualViolation("`using $(arg)` is not in the pure-math counterfactual allowlist (Treg Laws 1 & 4)"))
             end
         end
+        return nothing
     elseif hd === :. && length(node.args) == 2
-        lhs, rhs = node.args[1], node.args[2]
+        rhs = node.args[2]
         rsym = rhs isa QuoteNode && rhs.value isa Symbol ? rhs.value : nothing
-        if rsym === :Compiler && (lhs === :Core || (lhs isa GlobalRef && lhs.name === :Core))
-            throw(CounterfactualViolation("`Core.Compiler` access is forbidden in counterfactual_eval (Treg Law 4)"))
-        elseif rsym !== nothing && (rsym in _CF_BLOCKED_RULER_MODS || rsym in _CF_BLOCKED_CALLEES)
+        if rsym === :Compiler
+            throw(CounterfactualViolation("`Compiler` access is forbidden in counterfactual_eval (Treg Law 4)"))
+        elseif rsym !== nothing && (rsym in _CF_BLOCKED_RULER_MODS || rsym in _CF_BLOCKED_EFFECT_SYMS)
             throw(CounterfactualViolation("qualified access to protected symbol `$(rsym)` is forbidden in counterfactual_eval (Treg Laws 1 & 4)"))
         end
     elseif hd === :macrocall && !isempty(node.args)
@@ -975,11 +1117,11 @@ function _cf_check_node!(node)
             throw(CounterfactualViolation("macro `$(msym)` is forbidden in counterfactual_eval (Treg Law 4)"))
         end
     elseif hd in (:function, :(=))
+        _cf_check_def_head!(node, in_struct)
         head = _call_head(node)
         if head !== nothing && _qualified_def_target(head)
             throw(CounterfactualViolation("qualified foreign method definition `$(head)` is forbidden in counterfactual_eval (Treg Law 4)"))
         end
-        # Block `ENV[...] = ...` mutation
         if hd === :(=) && !isempty(node.args) && node.args[1] isa Expr && node.args[1].head === :ref &&
            !isempty(node.args[1].args) && node.args[1].args[1] === :ENV
             throw(CounterfactualViolation("mutating `ENV` is forbidden in counterfactual_eval (Treg Law 4)"))
@@ -987,30 +1129,26 @@ function _cf_check_node!(node)
     elseif hd === :call && !isempty(node.args)
         csym = _cf_callee_sym(node.args[1])
         if csym !== nothing
-            if csym in _CF_BLOCKED_CALLEES
+            if csym in _CF_BLOCKED_EFFECT_SYMS || csym in _CF_BLOCKED_RULER_MODS
                 throw(CounterfactualViolation("call to `$(csym)` is forbidden in counterfactual_eval (Treg Laws 1 & 4)"))
             end
-            # Block `delete!(ENV, ...)`, `pop!(ENV, ...)`, `empty!(ENV)`, `setindex!(ENV, ...)`
             if csym in (:delete!, :pop!, :empty!, :setindex!, :merge!) &&
                length(node.args) >= 2 && node.args[2] === :ENV
                 throw(CounterfactualViolation("mutating `ENV` via `$(csym)` is forbidden in counterfactual_eval (Treg Law 4)"))
             end
-            # Block dynamic reflection bypasses via `getfield(Core, :eval)` / `getfield(parentmodule(Int), Symbol("write"))`
-            if csym in (:getfield, :getglobal) && length(node.args) >= 3
-                a3 = node.args[3]
-                if !(a3 isa QuoteNode && a3.value isa Symbol)
-                    throw(CounterfactualViolation("dynamic `$(csym)` with non-literal field name is forbidden in counterfactual_eval (Treg Law 4)"))
-                elseif a3.value in _CF_BLOCKED_REFLECT_SYMS || a3.value in _CF_BLOCKED_CALLEES || a3.value in _CF_BLOCKED_RULER_MODS
-                    throw(CounterfactualViolation("reflective `$(csym)(..., :$(a3.value))` is forbidden in counterfactual_eval (Treg Law 4)"))
-                end
-            end
         end
-    elseif hd === :foreigncall
-        throw(CounterfactualViolation("`foreigncall` is forbidden in counterfactual_eval (Treg Law 4)"))
+    elseif hd in (:foreigncall, :cfunction, :llvmcall, :generated)
+        throw(CounterfactualViolation("`$(hd)` is forbidden in counterfactual_eval (Treg Law 4)"))
     end
 
-    for child in node.args
-        _cf_check_node!(child)
+    if hd === :struct && length(node.args) == 3
+        _cf_check_node!(node.args[1], false)
+        _cf_check_node!(node.args[2], false)
+        _cf_check_node!(node.args[3], true)
+    else
+        for child in node.args
+            _cf_check_node!(child, false)
+        end
     end
     return nothing
 end
@@ -1021,12 +1159,18 @@ end
 Walks the entire parsed AST of speculative counterfactual code and throws
 `CounterfactualViolation` before any evaluation if Treg Laws 1 & 4 would be
 violated (host file I/O, subprocess/shell/network/broker calls, protected
-ruler modules, foreign method piracy, `import`, `include`, reflective `eval`,
-`ccall`, `Core.Compiler`, or `ENV`/branch state tampering).
+ruler modules, foreign/callable-type method piracy, `import`, non-allowlisted
+`using`, `include`, reflective `eval`/`getfield`/`getproperty`, `@generated`,
+async/deferred tasks/timers/finalizers, `ccall`, `Compiler`, or `ENV`/branch
+state tampering).
+
+Note: This is a fail-closed in-process Treg Laws 1 & 4 guard for speculative
+session code; for OS-level confinement of untrusted external code, use
+`Api.sandbox_eval` or `spawn_child_worker`.
 """
 function check_counterfactual_source!(parsed::Expr)
     parsed.head === :toplevel || throw(CounterfactualViolation("expected a top-level expression block"))
-    _cf_check_node!(parsed)
+    _cf_check_node!(parsed, false)
     return nothing
 end
 
@@ -1039,6 +1183,93 @@ function _collect_ast_symbols!(out::Set{Symbol}, node)
         end
     end
     return out
+end
+
+function _collect_defined_fn_syms!(out::Set{Symbol}, node)
+    node isa Expr || return out
+    hd = node.head
+    if hd in (:function, :(=)) && !isempty(node.args)
+        sig = node.args[1]
+        while sig isa Expr && sig.head in (:where, :(::)) && !isempty(sig.args)
+            sig = sig.args[1]
+        end
+        if sig isa Expr && sig.head === :call && !isempty(sig.args) && sig.args[1] isa Symbol
+            push!(out, sig.args[1])
+        elseif hd === :function && sig isa Symbol
+            push!(out, sig)
+        end
+    elseif hd === :struct && length(node.args) >= 2
+        tname = node.args[2]
+        while tname isa Expr && tname.head in (:<:, :curly) && !isempty(tname.args)
+            tname = tname.args[1]
+        end
+        tname isa Symbol && push!(out, tname)
+    elseif hd in (:abstract, :primitive) && !isempty(node.args)
+        tname = node.args[1]
+        while tname isa Expr && tname.head in (:<:, :curly) && !isempty(tname.args)
+            tname = tname.args[1]
+        end
+        tname isa Symbol && push!(out, tname)
+    end
+    for child in node.args
+        _collect_defined_fn_syms!(out, child)
+    end
+    return out
+end
+
+function _clone_cow_strict(@nospecialize(x))
+    isbits(x) && return x
+    (x isa Symbol || x isa String || x isa SubString || x isa DataType || x isa UnionAll || x isa Module || x isa Function) && return x
+    try
+        return deepcopy(x)
+    catch e
+        throw(CounterfactualViolation("cannot isolate non-deepcopyable binding of type $(typeof(x)): $(sprint(showerror, e))"))
+    end
+end
+
+const _CF_AUDIT_BASE_FNS = (
+    Base.show, Base.string, Base.print, Base.println,
+    Base.:+, Base.:-, Base.:*, Base.:/, Base.:(==), Base.hash,
+    Base.getindex, Base.setindex!, Base.length, Base.iterate,
+    Base.convert, Base.promote_rule,
+)
+
+function _purge_foreign_shadow_methods!(target_mod::Module, shadow_mod::Module)::Vector{String}
+    polluted = String[]
+    checked = IdSet{Any}()
+    # 1. Check all Function/Type bindings in target_mod
+    for sym in Base.invokelatest(names, target_mod; all=true, imported=false)
+        session_binding(target_mod, sym) || continue
+        latest_isdefined(target_mod, sym) || continue
+        v = latest_global(target_mod, sym)
+        (v isa Function || v isa Type) || continue
+        v in checked && continue
+        push!(checked, v)
+        try
+            for m in collect(methods(v))
+                if m.module === shadow_mod
+                    Base.delete_method(m)
+                    push!(polluted, string(sym))
+                end
+            end
+        catch
+        end
+    end
+    # 2. Check key Base piracy targets as belt-and-suspenders
+    for fn in _CF_AUDIT_BASE_FNS
+        fn in checked && continue
+        push!(checked, fn)
+        try
+            for m in collect(methods(fn))
+                if m.module === shadow_mod
+                    Base.delete_method(m)
+                    push!(polluted, string(fn))
+                end
+            end
+        catch
+        end
+    end
+    return sort!(unique!(polluted))
 end
 
 # ==============================================================================
@@ -1079,7 +1310,7 @@ function branch!(name::Symbol; from::Union{Nothing, Symbol}=nothing,
     haskey(bmap, name) && throw(ArgumentError("workspace branch :$name already exists"))
 
     cur_active = ACTIVE_BRANCH[target_mod]
-    _sync_live_to_branch!(bmap[cur_active])
+    _sync_live_to_branch!(target_mod, bmap[cur_active])
 
     parent_name = from === nothing ? cur_active : from
     parent_br = _require_branch(target_mod, parent_name)
@@ -1087,7 +1318,9 @@ function branch!(name::Symbol; from::Union{Nothing, Symbol}=nothing,
     # O(1) structural fork: share exact persistent HAMT root handle!
     ts = time()
     wa = Base.get_world_counter()
-    new_br = _WorkspaceBranch(name, parent_name, parent_br.root, parent_br.root, ts, wa, target_mod)
+    fseq = Threads.atomic_add!(_BRANCH_FORK_SEQ, 1) + 1
+    new_anc = _BranchAncestryEntry[parent_br.ancestry...; (parent_br.id, parent_name, fseq, parent_br.root)]
+    new_br = _WorkspaceBranch(fseq, name, parent_name, parent_br.root, parent_br.root, ts, wa, new_anc)
     bmap[name] = new_br
     push!(WORKSPACE_BRANCH_ORDER[target_mod], name)
     _BRANCH_TOMBSTONES[target_mod][name] = copy(_branch_tombstone_set(target_mod, parent_name))
@@ -1118,7 +1351,7 @@ function branches(; mod::Union{Nothing, Module}=nothing)::Vector{_BranchSummary}
     bmap === nothing && return _BranchSummary[]
     cur_active = get(ACTIVE_BRANCH, target_mod, nothing)
     if cur_active !== nothing && haskey(bmap, cur_active)
-        _sync_live_to_branch!(bmap[cur_active])
+        _sync_live_to_branch!(target_mod, bmap[cur_active])
     end
     out = _BranchSummary[]
     for name in WORKSPACE_BRANCH_ORDER[target_mod]
@@ -1152,7 +1385,7 @@ function switch_branch!(name::Symbol; mod::Union{Nothing, Module}=nothing)
     target_br = _require_branch(target_mod, name)
     prev_name = ACTIVE_BRANCH[target_mod]
     prev_br = bmap[prev_name]
-    _sync_live_to_branch!(prev_br)
+    _sync_live_to_branch!(target_mod, prev_br)
 
     if name === prev_name
         return (
@@ -1193,7 +1426,7 @@ function diff_branch(branch_name::Symbol, base_name::Symbol=:main;
     bmap === nothing && throw(ArgumentError("no workspace branches initialized"))
     cur_active = get(ACTIVE_BRANCH, target_mod, nothing)
     if cur_active !== nothing && haskey(bmap, cur_active)
-        _sync_live_to_branch!(bmap[cur_active])
+        _sync_live_to_branch!(target_mod, bmap[cur_active])
     end
     br_head = _require_branch(target_mod, branch_name)
     br_base = _require_branch(target_mod, base_name)
@@ -1204,7 +1437,8 @@ end
     drop_branch!(name::Symbol; mod::Union{Nothing, Module}=nothing) -> Bool
 
 Delete a non-active, non-`:main` workspace branch. Reparents any child branches
-to `name`'s parent so ancestor walks remain intact. Returns `true` if removed.
+to `name`'s parent and updates their `fork_root` while preserving full fork-time
+ancestry snapshots for 3-way sibling/cousin merges. Returns `true` if removed.
 """
 function drop_branch!(name::Symbol; mod::Union{Nothing, Module}=nothing)::Bool
     name === :main && throw(ArgumentError("cannot drop reserved :main branch"))
@@ -1214,9 +1448,20 @@ function drop_branch!(name::Symbol; mod::Union{Nothing, Module}=nothing)::Bool
     get(ACTIVE_BRANCH, target_mod, nothing) === name &&
         throw(ArgumentError("cannot drop active branch :$name; switch away first"))
     dropped = bmap[name]
+    new_parent = dropped.parent
+    new_parent_br = new_parent === nothing ? nothing : get(bmap, new_parent, nothing)
     for br in values(bmap)
         if br.parent === name
-            br.parent = dropped.parent
+            br.parent = new_parent
+            if new_parent_br !== nothing
+                for i in length(br.ancestry):-1:1
+                    anc_id, _, _, anc_root = br.ancestry[i]
+                    if anc_id == new_parent_br.id
+                        br.fork_root = anc_root
+                        break
+                    end
+                end
+            end
         end
     end
     delete!(bmap, name)
@@ -1261,14 +1506,20 @@ end
 
 Execute speculative Julia `code` in an isolated shadow module seeded from `from`
 (defaulting to the active branch), enforced by Treg Laws 1 & 4 AST checks before
-evaluation. Captures `(value, stdout, stderr, alloc_bytes, duration_ms, diff,
+evaluation plus post-eval foreign-method and unconditional live-state rollback
+verification. Captures `(value, stdout, stderr, alloc_bytes, duration_ms, diff,
 merkle_parent, merkle_after)`.
 
 - When `keep=false` (default) OR on any exception/safety violation: rolls back
   completely with `0` leaked bindings in `mod` and `0` leaked branches.
-- When `keep=true` and execution succeeds: persists the resulting HAMT root as
-  branch `branch_name` (structurally sharing all untouched parent bindings)
-  while leaving `ACTIVE_BRANCH` untouched on the parent.
+- When `keep=true` and execution succeeds cleanly: persists the resulting HAMT
+  root as branch `branch_name` (structurally sharing all untouched parent
+  bindings) while leaving `ACTIVE_BRANCH` untouched on the parent.
+
+Note: `counterfactual_eval` provides fail-closed in-process Treg Laws 1 & 4
+isolation for speculative session code; for OS-level process/filesystem
+confinement of untrusted external code, use `Api.sandbox_eval` or
+`spawn_child_worker`.
 """
 function counterfactual_eval(
     branch_name::Symbol,
@@ -1282,7 +1533,8 @@ function counterfactual_eval(
     _ensure_main_branch!(target_mod)
     bmap = WORKSPACE_BRANCHES[target_mod]
     cur_active = ACTIVE_BRANCH[target_mod]
-    _sync_live_to_branch!(bmap[cur_active])
+    active_br = bmap[cur_active]
+    _sync_live_to_branch!(target_mod, active_br)
 
     parent_name = from === nothing ? cur_active : from
     parent_br = _require_branch(target_mod, parent_name)
@@ -1322,34 +1574,63 @@ function counterfactual_eval(
     seq = Threads.atomic_add!(_COUNTERFACTUAL_SEQ, 1) + 1
     shadow_mod = Module(Symbol("CounterfactualScope_$(seq)_$(branch_name)"))
     refs = _collect_ast_symbols!(Set{Symbol}(), parsed)
+    def_fn_syms = _collect_defined_fn_syms!(Set{Symbol}(), parsed)
 
     # Seed ONLY referenced bindings from parent HAMT (O(1) sharing for all unreferenced large arrays!)
     seeded_data = Dict{Symbol, _CheckpointEntry}()
     forwarded_nondata = Set{Symbol}()
-    for sym in refs
-        entry = _hamt_get(parent_root, sym)
-        if entry !== nothing
-            val_clone = _clone_cow(entry.value)
-            Core.eval(shadow_mod, Expr(:global, Expr(:(=), sym, QuoteNode(val_clone))))
-            seeded_data[sym] = entry
-        elseif latest_isdefined(target_mod, sym) && session_binding(target_mod, sym)
-            v = latest_global(target_mod, sym)
-            # Forward user-defined functions/types only (never IO, Process, Task, or blocked Modules)
-            if (v isa Function || v isa Type) && !(sym in _CF_BLOCKED_CALLEES)
-                try
-                    Core.eval(shadow_mod, Expr(:const, Expr(:(=), sym, QuoteNode(v))))
-                    push!(forwarded_nondata, sym)
-                catch
+    try
+        for sym in refs
+            entry = _hamt_get(parent_root, sym)
+            if entry !== nothing
+                val_clone = _clone_cow_strict(entry.value)
+                Core.eval(shadow_mod, Expr(:global, Expr(:(=), sym, QuoteNode(val_clone))))
+                seeded_data[sym] = entry
+            elseif !(sym in def_fn_syms) && latest_isdefined(target_mod, sym) && session_binding(target_mod, sym)
+                v = latest_global(target_mod, sym)
+                # Forward user-defined functions via shadow-owned anonymous wrappers (prevents extending parent_fn!)
+                if v isa Function && !(sym in _CF_BLOCKED_EFFECT_SYMS) && !(sym in _CF_BLOCKED_RULER_MODS)
+                    try
+                        Core.eval(shadow_mod, Expr(:const, Expr(:(=), sym,
+                            Expr(:let, Expr(:(=), :_cf_wrapped_fn, QuoteNode(v)),
+                                 :((args...; kwargs...) -> _cf_wrapped_fn(args...; kwargs...))))))
+                        push!(forwarded_nondata, sym)
+                    catch
+                    end
+                elseif v isa Type && !(sym in _CF_BLOCKED_EFFECT_SYMS) && !(sym in _CF_BLOCKED_RULER_MODS)
+                    try
+                        Core.eval(shadow_mod, Expr(:const, Expr(:(=), sym, QuoteNode(v))))
+                        push!(forwarded_nondata, sym)
+                    catch
+                    end
                 end
             end
         end
+    catch e
+        return (
+            branch = branch_name,
+            parent = parent_name,
+            kept = false,
+            success = false,
+            value = nothing,
+            error = sprint(showerror, e),
+            stdout = "",
+            stderr = "",
+            alloc_bytes = 0,
+            duration_ms = 0.0,
+            diff = empty_diff,
+            merkle_parent = parent_merkle,
+            merkle_after = parent_merkle,
+            rolled_back = true,
+        )
     end
 
-    # 3. Execute speculative code with stream capture, timing, alloc tracking & automatic rollback
+    # 3. Execute speculative code with stream capture, timing, alloc tracking & world-age guard
     ok = false
     val = nothing
     err_msg = nothing
     alloc_bytes = 0
+    world_before = Base.get_world_counter()
     t0 = time_ns()
     _, cap_out, cap_err = _capture_counterfactual_streams() do
         b0 = Base.gc_bytes()
@@ -1366,13 +1647,23 @@ function counterfactual_eval(
     end
     duration_ms = (time_ns() - t0) / 1.0e6
 
-    # 4. Lexical-closure guard: if a forwarded user helper mutated a live binding in `target_mod`
-    # behind the shadow module's back, restore `target_mod` immediately from the pristine HAMT!
-    if cur_active === parent_name && !isempty(forwarded_nondata)
-        live_probe = _WorkspaceBranch(:_probe, nothing, parent_root, parent_root, 0.0, UInt(0), target_mod)
-        if _sync_live_to_branch!(live_probe)
-            _materialize_branch_delta!(target_mod, live_probe.root, parent_br)
+    # 4a. Foreign method-table pollution audit & purge (belt-and-suspenders against piracy)
+    if Base.get_world_counter() != world_before
+        polluted = _purge_foreign_shadow_methods!(target_mod, shadow_mod)
+        if !isempty(polluted)
+            ok = false
+            err_msg = "CounterfactualViolation: speculative code polluted foreign method table(s): $(join(polluted, ", "))"
         end
+    end
+
+    # 4b. UNCONDITIONAL live-state verification & rollback (covers `from !== active_branch`,
+    #     closures inside seeded containers, and `const` mutables — never claims `rolled_back=true`
+    #     if a live mutation cannot be restored!)
+    rb = _verify_and_rollback_live!(target_mod, active_br)
+    rollback_clean = isempty(rb.unrecoverable)
+    if !rollback_clean
+        ok = false
+        err_msg = "CounterfactualViolation: unrecoverable live mutation on const binding(s) $(rb.unrecoverable) in target module"
     end
 
     # 5. Build post-eval HAMT sharing all untouched parent subtrees in O(1)
@@ -1403,11 +1694,13 @@ function counterfactual_eval(
 
     diff = _diff_hamt_roots(parent_root, after_root, parent_name, branch_name)
     after_merkle = _merkle_hex(after_root)
-    did_keep = keep && ok
+    did_keep = keep && ok && rollback_clean
     if did_keep
         ts = time()
         wa = Base.get_world_counter()
-        bmap[branch_name] = _WorkspaceBranch(branch_name, parent_name, after_root, parent_root, ts, wa, target_mod)
+        fseq = Threads.atomic_add!(_BRANCH_FORK_SEQ, 1) + 1
+        new_anc = _BranchAncestryEntry[parent_br.ancestry...; (parent_br.id, parent_name, fseq, parent_root)]
+        bmap[branch_name] = _WorkspaceBranch(fseq, branch_name, parent_name, after_root, parent_root, ts, wa, new_anc)
         push!(WORKSPACE_BRANCH_ORDER[target_mod], branch_name)
         _BRANCH_TOMBSTONES[target_mod][branch_name] = copy(_branch_tombstone_set(target_mod, parent_name))
     end
@@ -1426,32 +1719,35 @@ function counterfactual_eval(
         diff = diff,
         merkle_parent = parent_merkle,
         merkle_after = after_merkle,
-        rolled_back = !did_keep,
+        rolled_back = !did_keep && rollback_clean,
     )
 end
 
 function _find_lca_root(bmap::Dict{Symbol, _WorkspaceBranch},
                         src::_WorkspaceBranch, tgt::_WorkspaceBranch)::_BranchHAMTRoot
-    # Fast path: target is direct parent of source -> exact fork_root!
-    src.parent === tgt.name && return src.fork_root
-    tgt.parent === src.name && return tgt.fork_root
-    anc = Set{Symbol}()
-    cur::Union{Nothing, Symbol} = tgt.name
-    while cur !== nothing && !(cur in anc)
-        push!(anc, cur)
-        br = get(bmap, cur, nothing)
-        cur = br === nothing ? nothing : br.parent
+    # 1. `tgt` is an ancestor of `src` -> exact fork-time snapshot of `tgt`
+    for i in length(src.ancestry):-1:1
+        anc_id, _, _, anc_root = src.ancestry[i]
+        anc_id == tgt.id && return anc_root
     end
-    cur_s::Union{Nothing, Symbol} = src.name
-    last_fork = src.fork_root
-    seen_s = Set{Symbol}()
-    while cur_s !== nothing && !(cur_s in seen_s)
-        push!(seen_s, cur_s)
-        cur_s in anc && return cur_s === tgt.name ? last_fork : bmap[cur_s].root
-        br = get(bmap, cur_s, nothing)
-        br === nothing && break
-        last_fork = br.fork_root
-        cur_s = br.parent
+    # 2. `src` is an ancestor of `tgt` -> exact fork-time snapshot of `src`
+    for i in length(tgt.ancestry):-1:1
+        anc_id, _, _, anc_root = tgt.ancestry[i]
+        anc_id == src.id && return anc_root
+    end
+    # 3. Siblings / cousins: deepest common ancestor by immutable branch id,
+    #    returning the earlier fork-time snapshot (NEVER live `bmap[anc].root`!)
+    tgt_map = Dict{Int, Tuple{Int, _BranchHAMTRoot}}()
+    for (anc_id, _, anc_seq, anc_root) in tgt.ancestry
+        tgt_map[anc_id] = (anc_seq, anc_root)
+    end
+    for i in length(src.ancestry):-1:1
+        anc_id, _, seq_s, root_s = src.ancestry[i]
+        t_hit = get(tgt_map, anc_id, nothing)
+        if t_hit !== nothing
+            seq_t, root_t = t_hit
+            return seq_s <= seq_t ? root_s : root_t
+        end
     end
     return src.fork_root
 end
@@ -1464,7 +1760,7 @@ const _MergeConflict = NamedTuple{(:name, :reason, :detail), Tuple{Symbol, Symbo
 
 Explicit opt-in branch merge (`dry_run=true` by default — NEVER auto-merges!).
 Performs 3-way conflict detection against the Lowest Common Ancestor for:
-1. `:const_conflict` (target binding is `const` in `mod` or `into`),
+1. `:const_conflict` (target binding is `const` in `mod` or `into`, or `source` declares a `const` over an existing/tombstoned binding),
 2. `:type_conflict` (source binding changes the concrete type of an existing binding in `into`),
 3. `:concurrent_modification` (both `source` and `into` modified/removed the same binding divergently).
 
@@ -1484,7 +1780,7 @@ function merge_branch!(
     bmap = get(WORKSPACE_BRANCHES, target_mod, nothing)
     bmap === nothing && throw(ArgumentError("no workspace branches initialized"))
     cur_active = ACTIVE_BRANCH[target_mod]
-    _sync_live_to_branch!(bmap[cur_active])
+    _sync_live_to_branch!(target_mod, bmap[cur_active])
 
     target_name = into === nothing ? cur_active : into
     source === target_name && throw(ArgumentError("cannot merge branch :$source into itself"))
@@ -1505,7 +1801,8 @@ function merge_branch!(
         src_e = _hamt_get(src_br.root, sym)
         src_e === nothing && continue
         tgt_e = _hamt_get(tgt_br.root, sym)
-        live_const = latest_isdefined(target_mod, sym) && Base.invokelatest(isconst, target_mod, sym)
+        live_def = latest_isdefined(target_mod, sym)
+        live_const = live_def && Base.invokelatest(isconst, target_mod, sym)
 
         if tgt_e !== nothing && _entry_same(src_e, tgt_e)
             continue
@@ -1515,7 +1812,7 @@ function merge_branch!(
                               detail="binding :$(sym) is declared const in :$(target_name)"))
             continue
         end
-        if src_e.is_const && tgt_e !== nothing
+        if src_e.is_const && (tgt_e !== nothing || live_def)
             push!(conflicts, (name=sym, reason=:const_conflict,
                               detail="source :$(source) declares :$(sym) const over existing binding in :$(target_name)"))
             continue
