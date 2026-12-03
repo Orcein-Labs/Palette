@@ -14,6 +14,11 @@ _dw4_glob_read(v::Vector{Float64}) = @inbounds v[1] + _DW4_GLOB_REF[]
 _dw4_sloppy_any(d::Dict{String, Any}) = d["k"] + 1
 _dw4_alloc_vec(n::Int) = zeros(Float64, n)
 _dw4_alloc_box(n::Int) = _DW4EscBox(n)
+_dw4_type_arg(::Type{T}, x::T) where {T} = x + one(T)
+@noinline _dw4_cold_bad(n::Int) = zeros(Float64, n)
+_dw4_cold_branch(flag::Bool, n::Int) = flag ? length(_dw4_cold_bad(n)) : 0
+@noinline _dw4_clean_leaf(x::Float64) = x + 1.0
+_dw4_clean_caller(x::Float64) = _dw4_clean_leaf(x)
 
 @testset "Darwin Wave 4: Compiler DX, Certifier, pkg_test & Pharos Ergonomics" begin
 
@@ -40,9 +45,11 @@ _dw4_alloc_box(n::Int) = _DW4EscBox(n)
         @test !isempty(r_bad.any_ssa_indices)
         @test !isempty(r_bad.dynamic_call_sites)
 
-        # Heap allocations caught across memorynew & escaping :new
+        # Heap allocations caught across memorynew, escaping :new, and non-inlined :invoke callees
         @test !isempty(Api.inspect_ircode(_dw4_alloc_vec, (Int,)).alloc_sites)
         @test !isempty(Api.inspect_ircode(_dw4_alloc_box, (Int,)).alloc_sites)
+        @test any(occursin("_dw4_cold_bad", s) for s in Api.inspect_ircode(_dw4_cold_branch, (Bool, Int)).alloc_sites)
+        @test isempty(Api.inspect_ircode(_dw4_clean_caller, (Float64,)).alloc_sites)
     end
 
     @testset "DW4-2: Api.inspect_effects purity, mutation & global Ref read" begin
@@ -110,6 +117,19 @@ _dw4_alloc_box(n::Int) = _DW4EscBox(n)
         d_any = Dict{String, Any}("k" => 5)
         @test Api.certify_kernel(_dw4_sloppy_any, (Dict{String, Any},), d_any; allow_mut=true).ok === false
         @test Api.certify_kernel(_dw4_sloppy_any, (Dict{String, Any},), d_any; allow_any=true, allow_mut=true).ok === true
+
+        # Type{T} argument dispatch avoids DataType false-positive allocations
+        ab_type = Api.alloc_breakdown(_dw4_type_arg, Float64, 2.0; warmup=1)
+        @test ab_type.allocated_bytes === Int64(0)
+        @test ab_type.is_zero_alloc === true
+        @test ab_type.value === 3.0
+        @test Api.certify_kernel(_dw4_type_arg, (Type{Float64}, Float64), Float64, 2.0).ok === true
+
+        # Non-inlined cold-branch allocation fails static certifier while clean @noinline callee passes
+        c_cold = Api.certify_kernel(_dw4_cold_branch, (Bool, Int), false, 10; allow_mut=true)
+        @test c_cold.ok === false
+        @test any(occursin("_dw4_cold_bad", s) for s in c_cold.violations)
+        @test Api.certify_kernel(_dw4_clean_caller, (Float64,), 3.0).ok === true
 
         @test_throws ArgumentError Api.certify_kernel(_dw4_pure_vec, (Vector{Float64},))
     end

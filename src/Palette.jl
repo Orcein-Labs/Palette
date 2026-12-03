@@ -1967,10 +1967,17 @@ function reload_methods!(path::AbstractString; mod::Module=get_kernel_state().ev
     )
 end
 
-@noinline function _bench_sample(f::F, args::Args) where {F, Args<:Tuple}
+struct _BenchTypeArg{T} end
+@inline _wrap_bench_arg(x) = x
+@inline _wrap_bench_arg(x::Type) = _BenchTypeArg{x}()
+@inline _wrap_bench_args(args::Tuple) = map(_wrap_bench_arg, args)
+@inline _unwrap_bench_arg(x) = x
+@inline _unwrap_bench_arg(::_BenchTypeArg{T}) where {T} = T
+
+@noinline function _bench_sample(wf::WF, wargs::WA) where {WF, WA<:Tuple}
     gc0 = Base.gc_num()
     t0 = time_ns()
-    val = f(args...)
+    val = _unwrap_bench_arg(wf)(map(_unwrap_bench_arg, wargs)...)
     dt_ns = time_ns() - t0
     gc1 = Base.gc_num()
     diff = Base.GC_Diff(gc1, gc0)
@@ -1990,14 +1997,16 @@ in milliseconds, minimum allocated bytes (`allocated_bytes` and Wave-2 alias
 function bench(f::F, args::Vararg{Any, N}; warmup::Int=2, samples::Int=11) where {F, N}
     warmup >= 0 || throw(ArgumentError("warmup must be non-negative, got $warmup"))
     samples >= 1 || throw(ArgumentError("samples must be at least 1, got $samples"))
+    wf = _wrap_bench_arg(f)
+    wargs = _wrap_bench_args(args)
     local val
     for _ in 1:warmup
-        val, _, _ = _bench_sample(f, args)
+        val, _, _ = _bench_sample(wf, wargs)
     end
     times_ms = Vector{Float64}(undef, samples)
     min_alloc = typemax(Int)
     for i in 1:samples
-        val, dt_ns, alloc = _bench_sample(f, args)
+        val, dt_ns, alloc = _bench_sample(wf, wargs)
         times_ms[i] = dt_ns / 1e6
         alloc < min_alloc && (min_alloc = alloc)
     end
@@ -2821,6 +2830,88 @@ function _analyze_llvm_ir(f, tt::Type{<:Tuple})
     )
 end
 
+@inline function _is_ignorable_ir_stmt(st)::Bool
+    return st === nothing || st isa Core.GotoNode || st isa Core.GotoIfNot || st isa Core.ReturnNode ||
+           (isdefined(Core, :EnterNode) && st isa Core.EnterNode) ||
+           (isdefined(Core, :NewvarNode) && st isa Core.NewvarNode) ||
+           (st isa Expr && st.head in (:enter, :leave, :pop_exception, :loopinfo, :boundscheck, :inbounds,
+                                       :gc_preserve_begin, :gc_preserve_end, :meta, :code_coverage_effect))
+end
+
+@inline _is_error_invoke_name(nm::AbstractString)::Bool =
+    startswith(nm, "throw") || nm == "error" || nm == "throw" || nm == "rethrow"
+
+function _collect_stmt_alloc!(allocs::Vector{String}, i::Int, st, ty, ea, nargs::Int, EA, prefix::String="")
+    if st isa Expr && st.head === :call && !isempty(st.args)
+        c = st.args[1]
+        val = c isa GlobalRef ? (isdefined(c.mod, c.name) ? getfield(c.mod, c.name) : nothing) : c
+        val === Core.memorynew && push!(allocs, "$(prefix)%$(i) memorynew($(ty))")
+    elseif st isa Expr && st.head === :foreigncall && !isempty(st.args)
+        cname = st.args[1]
+        cname_str = cname isa QuoteNode ? string(cname.value) : string(cname)
+        if occursin(r"^(?:i?jl_alloc_|i?jl_gc_alloc|i?jl_box_|i?jl_new_struct|i?jl_string_to_variable)", cname_str)
+            push!(allocs, "$(prefix)%$(i) foreigncall($(cname_str))::$(ty)")
+        end
+    elseif st isa Expr && st.head === :new
+        esc_info = (ea === nothing || (nargs + i) > length(ea.escapes)) ? nothing : ea.escapes[nargs + i]
+        if ty === Core.Box || (ty isa DataType && !Base.isbitstype(ty) && Base.ismutabletype(ty) &&
+           (esc_info === nothing || !EA.has_no_escape(esc_info)))
+            esc_tag = esc_info === nothing ? "unknown" :
+                      (EA.has_return_escape(esc_info) ? "ret" : EA.has_arg_escape(esc_info) ? "arg" :
+                       EA.has_thrown_escape(esc_info) ? "throw" : "all")
+            push!(allocs, "$(prefix)%$(i) %new($(ty)) [esc=$(esc_tag)]")
+        end
+    end
+    return nothing
+end
+
+function _scan_invoke_allocs!(
+    allocs::Vector{String},
+    mi::Core.MethodInstance,
+    depth::Int,
+    visited::Set{Core.MethodInstance},
+    interp,
+    CC,
+    EA,
+    call_prefix::String,
+)
+    (depth > 3 || mi in visited) && return nothing
+    push!(visited, mi)
+    sub_irs = try
+        Base.invokelatest(Base.code_ircode_by_type, mi.specTypes)
+    catch
+        ()
+    end
+    length(sub_irs) == 1 || return nothing
+    sub_ir, _ = sub_irs[1]
+    sub_nargs = length(sub_ir.argtypes)
+    sub_ea = try
+        EA.analyze_escapes(sub_ir, sub_nargs, CC.optimizer_lattice(interp), CC.get_escape_cache(interp))
+    catch
+        nothing
+    end
+    stmt_prefix = call_prefix * ": "
+    for j in 1:length(sub_ir.stmts)
+        sub_st = sub_ir.stmts[j][:stmt]
+        _is_ignorable_ir_stmt(sub_st) && continue
+        sub_ty = CC.widenconst(sub_ir.stmts[j][:type])
+        sub_ty === Union{} && continue
+        _collect_stmt_alloc!(allocs, j, sub_st, sub_ty, sub_ea, sub_nargs, EA, stmt_prefix)
+        if depth < 3 && sub_st isa Expr && sub_st.head === :invoke && !isempty(sub_st.args) && sub_st.args[1] isa Core.CodeInstance
+            sub_ci = sub_st.args[1]::Core.CodeInstance
+            sub_mi = sub_ci.def
+            if sub_mi isa Core.MethodInstance && sub_mi.def isa Method
+                sub_nm = string(sub_mi.def.name)
+                sub_rt = CC.widenconst(sub_ci.rettype)
+                if !_is_error_invoke_name(sub_nm) && sub_rt !== Union{}
+                    _scan_invoke_allocs!(allocs, sub_mi, depth + 1, visited, interp, CC, EA, call_prefix * " -> " * sub_nm)
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 function _analyze_ir_core(f, tt::Type{<:Tuple})
     CC = Core.Compiler
     EA = CC.EscapeAnalysis
@@ -2830,7 +2921,7 @@ function _analyze_ir_core(f, tt::Type{<:Tuple})
     rt = CC.widenconst(raw_rt)
     eff = Base.invokelatest(Base.infer_effects, f, tt)
     nargs = length(ir.argtypes)
-    interp = CC.NativeInterpreter()
+    interp = Base.invokelatest(CC.NativeInterpreter)
     ea = try
         EA.analyze_escapes(ir, nargs, CC.optimizer_lattice(interp), CC.get_escape_cache(interp))
     catch
@@ -2869,54 +2960,35 @@ function _analyze_ir_core(f, tt::Type{<:Tuple})
     dyn_calls = String[]
     allocs = String[]
     invokes = String[]
+    visited_mis = Set{Core.MethodInstance}()
 
     for i in 1:nstmts
         st = ir.stmts[i][:stmt]
-        (st === nothing || st isa Core.GotoNode || st isa Core.GotoIfNot || st isa Core.ReturnNode ||
-         (isdefined(Core, :EnterNode) && st isa Core.EnterNode) ||
-         (isdefined(Core, :NewvarNode) && st isa Core.NewvarNode) ||
-         (st isa Expr && st.head in (:enter, :leave, :pop_exception, :loopinfo, :boundscheck, :inbounds,
-                                     :gc_preserve_begin, :gc_preserve_end, :meta, :code_coverage_effect))) && continue
+        _is_ignorable_ir_stmt(st) && continue
         ty = CC.widenconst(ir.stmts[i][:type])
         ty === Union{} && continue
 
-        # Skip dead void :invoke nodes whose IR slot falls back to Any while the callee returns Nothing.
-        eff_ty = (st isa Expr && st.head === :invoke && !used[i] && !isempty(st.args) && st.args[1] isa Core.CodeInstance) ?
-                 CC.widenconst(st.args[1].rettype) : ty
-        if used[i] && eff_ty === Any
+        if used[i] && ty === Any
             push!(any_ssa_indices, i)
             length(any_ssas) < 6 && push!(any_ssas, "%$(i)::Any = $(first(string(st), 60))")
         end
 
-        esc_info = (ea === nothing || (nargs + i) > length(ea.escapes)) ? nothing : ea.escapes[nargs + i]
+        _collect_stmt_alloc!(allocs, i, st, ty, ea, nargs, EA)
         if st isa Expr && st.head === :call && !isempty(st.args)
             c = st.args[1]
             val = c isa GlobalRef ? (isdefined(c.mod, c.name) ? getfield(c.mod, c.name) : nothing) : c
-            if val === Core.memorynew
-                push!(allocs, "%$(i) memorynew($(ty))")
-            elseif !(val isa Core.IntrinsicFunction || val in _INSPECT_STATIC_CORE_BUILTINS)
+            if !(val isa Core.IntrinsicFunction || val in _INSPECT_STATIC_CORE_BUILTINS)
                 push!(dyn_calls, "%$(i) call $(c)")
             end
-        elseif st isa Expr && st.head === :foreigncall && !isempty(st.args)
-            cname = st.args[1]
-            cname_str = cname isa QuoteNode ? string(cname.value) : string(cname)
-            if occursin(r"^(?:i?jl_alloc_|i?jl_gc_alloc|i?jl_box_|i?jl_new_struct|i?jl_string_to_variable)", cname_str)
-                push!(allocs, "%$(i) foreigncall($(cname_str))::$(ty)")
-            end
-        elseif st isa Expr && st.head === :new
-            if ty === Core.Box || (ty isa DataType && !Base.isbitstype(ty) && Base.ismutabletype(ty) &&
-               (esc_info === nothing || !EA.has_no_escape(esc_info)))
-                esc_tag = esc_info === nothing ? "unknown" :
-                          (EA.has_return_escape(esc_info) ? "ret" : EA.has_arg_escape(esc_info) ? "arg" :
-                           EA.has_thrown_escape(esc_info) ? "throw" : "all")
-                push!(allocs, "%$(i) %new($(ty)) [esc=$(esc_tag)]")
-            end
         elseif st isa Expr && st.head === :invoke && !isempty(st.args) && st.args[1] isa Core.CodeInstance
-            mi = st.args[1].def
+            ci = st.args[1]::Core.CodeInstance
+            mi = ci.def
             if mi isa Core.MethodInstance && mi.def isa Method
                 nm = string(mi.def.name)
-                if !startswith(nm, "throw") && length(invokes) < 6
-                    push!(invokes, "%$(i) $(nm)::$(CC.widenconst(st.args[1].rettype))")
+                callee_rt = CC.widenconst(ci.rettype)
+                if !_is_error_invoke_name(nm) && callee_rt !== Union{}
+                    length(invokes) < 6 && push!(invokes, "%$(i) $(nm)::$(callee_rt)")
+                    _scan_invoke_allocs!(allocs, mi, 1, visited_mis, interp, CC, EA, "%$(i) invoke $(nm)")
                 end
             end
         end
@@ -3065,10 +3137,12 @@ Run `warmup` unmeasured barrier calls and one measured call, returning post-warm
 function alloc_breakdown(f::F, args::Vararg{Any, N}; warmup::Int=1) where {F, N}
     warmup >= 0 || throw(ArgumentError("alloc_breakdown: warmup must be >= 0, got $warmup"))
     return _timed_op("palette.alloc_breakdown", () -> begin
+        wf = _wrap_bench_arg(f)
+        wargs = _wrap_bench_args(args)
         for _ in 1:warmup
-            _bench_sample(f, args)
+            _bench_sample(wf, wargs)
         end
-        val, dt_ns, alloc = _bench_sample(f, args)
+        val, dt_ns, alloc = _bench_sample(wf, wargs)
         return (
             allocated_bytes = Int64(alloc),
             is_zero_alloc = alloc == 0,

@@ -596,33 +596,9 @@ impl Router {
             || scope == "thread" && patch::truthy(context) && key(entry, "owner_context")? == context)
     }
 
-    fn attached_thread_visible(&self, reg: &Value, identifier: &str, entry: &Map<String, Value>, context: &Value) -> bool {
-        if patch::truthy(context) || entry.get("scope").and_then(Value::as_str) != Some("thread") {
-            return false;
-        }
-        let is_explicit = reg
-            .get("explicit_attach")
-            .and_then(|m| m.get(identifier))
-            .is_some_and(patch::truthy);
-        if !is_explicit {
-            return false;
-        }
-        let Some(owner) = entry.get("owner_context").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        reg.get("active")
-            .and_then(|a| a.get(self.context_key(owner)))
-            .and_then(Value::as_str)
-            == Some(identifier)
-    }
-
     /// The registry entry `args` select, checked against the configured
     /// layout and visible to its context.
     fn resolve(&self, args: &Map<String, Value>) -> Result<Map<String, Value>, Fault> {
-        self.resolve_with_options(args, true)
-    }
-
-    fn resolve_with_options(&self, args: &Map<String, Value>, allow_attached_thread: bool) -> Result<Map<String, Value>, Fault> {
         let context = args.get("context_id").cloned().unwrap_or(Value::Null);
         self.with_registry(|reg| {
             let explicit = args.get("workspace_id").filter(|v| patch::truthy(v));
@@ -664,11 +640,12 @@ impl Router {
             if entry.get("workspace_dir") != Some(&root_text) || *get(&Value::Object(entry.clone()), "project_dir") != expected_project {
                 return Err(layout());
             }
-            let allowed = self.visible(&entry, &context)?
-                || (allow_attached_thread
-                    && explicit.is_some()
-                    && self.attached_thread_visible(reg, identifier, &entry, &context));
-            if !allowed {
+            if !self.visible(&entry, &context)? {
+                if entry.get("scope").and_then(Value::as_str) == Some("thread") && !patch::truthy(&context) {
+                    return Err(Fault::permission(format!(
+                        "Workspace is outside this context's scope: thread workspace '{identifier}' requires its owner context_id (use scope='open' for workspace_id routing without context_id)"
+                    )));
+                }
                 return Err(Fault::permission("Workspace is outside this context's scope"));
             }
             Ok(entry)
@@ -916,28 +893,23 @@ impl Router {
                     lineage::ensure_project_lineage(reg, &self.root, &project_root_id)?;
                     entry = reg["workspaces"][&identifier].clone();
                 }
-                if has_context && attach {
+                let auto_attach_open = !has_context && attach_explicit && scope == "open";
+                if auto_attach_open {
+                    reg["active"][""] = json!(identifier);
+                    reg["active"][self.context_key("open")] = json!(identifier);
+                    entry["context_id"] = json!("open");
+                    entry["auto_context"] = json!(true);
+                } else if has_context && attach {
                     reg["active"][self.context_key(context.as_str().unwrap_or_default())] = json!(identifier);
-                    if scope == "thread" && attach_explicit {
-                        if let Some(obj) = reg.as_object_mut() {
-                            obj.entry("explicit_attach").or_insert_with(|| json!({}))[&identifier] = json!(true);
-                        }
-                    }
                 }
                 entry["active_for_context"] = json!(has_context && attach);
-                if attach_explicit && !has_context {
+                if attach_explicit && !has_context && !auto_attach_open {
                     entry["warning"] = json!(format!(
                         "attach=true requires context_id on create to bind a default route; workspace '{identifier}' was created without attaching."
                     ));
-                    entry["hint"] = json!(if scope == "open" {
-                        format!(
-                            "Pass context_id on create, call palette_workspace(action=\"attach\", workspace_id=\"{identifier}\") to bind the open route, or pass workspace_id=\"{identifier}\" explicitly on palette calls."
-                        )
-                    } else {
-                        format!(
-                            "Pass context_id on create/attach to bind a default route, or pass workspace_id=\"{identifier}\" explicitly on palette calls."
-                        )
-                    });
+                    entry["hint"] = json!(format!(
+                        "Pass context_id on create/attach to bind a default route, or pass workspace_id=\"{identifier}\" explicitly on palette calls."
+                    ));
                 }
                 Ok(entry)
             });
@@ -1010,7 +982,7 @@ impl Router {
             }
             return Ok(listing);
         }
-        let entry = self.resolve_with_options(args, action != "attach")?;
+        let entry = self.resolve(args)?;
         if action == "attach" {
             if !args.get("workspace_id").is_some_and(patch::truthy) {
                 return Err(Fault::value("Attach requires workspace_id"));
@@ -1035,13 +1007,6 @@ impl Router {
             }
             self.with_registry(|reg| {
                 reg["active"][self.context_key(context.as_str().unwrap_or_default())] = entry["workspace_id"].clone();
-                if scope == "thread" {
-                    if let Some(ws_id) = entry["workspace_id"].as_str() {
-                        if let Some(obj) = reg.as_object_mut() {
-                            obj.entry("explicit_attach").or_insert_with(|| json!({}))[ws_id] = json!(true);
-                        }
-                    }
-                }
                 Ok(())
             })?;
             let mut attached = entry.clone();
@@ -1501,7 +1466,7 @@ fn tools(limits: (f64, f64)) -> Value {
     control["properties"]["generation_id"] = json!({"type": "string", "maxLength": 64});
     let workspace = json!({"type": "object", "properties": {
         "action": {"enum": ["create", "attach", "list", "status", "close"]}, "scope": {"enum": ["thread", "project", "open"]},
-        "attach": {"type": "boolean", "description": "On create (default true), bind context_id as the default route for this workspace; requires context_id on create (explicit attach=true without context_id emits a warning and leaves the default route unchanged)."}, "project_root_id": {"type": "string", "maxLength": 64},
+        "attach": {"type": "boolean", "description": "On create (default true), bind context_id as the default route for this workspace; explicit attach=true without context_id auto-binds the open route for scope='open', or emits a warning for non-open scopes and leaves the default route unchanged."}, "project_root_id": {"type": "string", "maxLength": 64},
         "depot_mode": {"enum": ["isolated", "shared_readonly"], "description": "isolated (default) uses only the workspace depot; shared_readonly appends the user's standard ~/.julia depot read-only behind the workspace depot to reuse precompiled caches."},
         "blas_threads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional OpenBLAS/BLAS thread count applied automatically on kernel boot and revival (e.g. 1 for deterministic CPU benchmarks)."},
         "nthreads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional Julia worker thread count (--threads / JULIA_NUM_THREADS) applied automatically on kernel boot and revival (e.g. 1 for strict single-thread isolation during heavy background jobs)."},
@@ -2572,12 +2537,12 @@ mod tests {
     #[test]
     fn workspace_create_attach_true_without_context_id_emits_warning_and_hint() {
         let (_tmp, r) = router(4);
-        // Explicit attach=true without context_id warns cleanly and does not hijack default route
-        let Value::Object(args) = json!({"action": "create", "workspace_id": "open-warn", "scope": "open", "attach": true}) else { unreachable!() };
+        // Explicit attach=true without context_id on non-open scope warns cleanly and does not hijack default route
+        let Value::Object(args) = json!({"action": "create", "workspace_id": "proj-warn", "scope": "project", "attach": true}) else { unreachable!() };
         let res = r.workspace_control(&args).unwrap();
         assert_eq!(res["active_for_context"], json!(false));
         assert!(res["warning"].as_str().unwrap_or("").contains("context_id"));
-        assert!(res["hint"].as_str().unwrap_or("").contains("open-warn"));
+        assert!(res["hint"].as_str().unwrap_or("").contains("proj-warn"));
         // Default resolution without workspace_id/context_id remains legacy "default"
         let resolved = r.resolve(&Map::new()).unwrap();
         assert_eq!(resolved["workspace_id"], json!("default"));
@@ -3039,39 +3004,41 @@ mod tests {
     }
 
     #[test]
-    fn dw4_attach_true_resolves_by_workspace_id_without_weakening_unattached_isolation() {
+    fn dw4_open_attach_true_and_strict_thread_isolation() {
         let (_tmp, r) = router(4);
         let obj = |v: Value| match v { Value::Object(m) => m, _ => unreachable!() };
 
-        // 1. Positive: thread workspace created with explicit attach=true resolves cleanly by workspace_id alone
+        // 1. Positive: create(scope="open", attach=true) without context_id auto-binds default and "open" route without warning
+        let res_open = r.workspace_control(&obj(json!({
+            "action": "create", "workspace_id": "dw4-open-att", "scope": "open", "attach": true
+        }))).unwrap();
+        assert_eq!(res_open["active_for_context"], json!(false));
+        assert_eq!(res_open["auto_context"], json!(true));
+        assert_eq!(res_open["context_id"], json!("open"));
+        assert!(res_open.get("warning").is_none());
+        assert_eq!(r.resolve(&Map::new()).unwrap()["workspace_id"], json!("dw4-open-att"));
+        assert_eq!(r.resolve(&obj(json!({"context_id": "open"}))).unwrap()["workspace_id"], json!("dw4-open-att"));
+        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-open-att"}))).unwrap()["workspace_id"], json!("dw4-open-att"));
+
+        // 2. Positive: thread workspace with attach=true routes owner context cleanly
         let res_a = r.workspace_control(&obj(json!({
-            "action": "create", "workspace_id": "dw4-attached", "scope": "thread", "context_id": "ctx-a", "attach": true
+            "action": "create", "workspace_id": "dw4-thread-a", "scope": "thread", "context_id": "ctx-a", "attach": true
         }))).unwrap();
         assert_eq!(res_a["active_for_context"], json!(true));
-        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-attached"}))).unwrap()["workspace_id"], json!("dw4-attached"));
-        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-attached", "context_id": "ctx-a"}))).unwrap()["workspace_id"], json!("dw4-attached"));
-        assert_eq!(r.resolve(&Map::new()).unwrap()["workspace_id"], json!("default"));
+        assert_eq!(r.resolve(&obj(json!({"context_id": "ctx-a"}))).unwrap()["workspace_id"], json!("dw4-thread-a"));
+        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-thread-a", "context_id": "ctx-a"}))).unwrap()["workspace_id"], json!("dw4-thread-a"));
 
-        // 2. Negative: explicit wrong context_id is STILL rejected with PermissionError
-        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-attached", "context_id": "ctx-b"}))).unwrap_err().kind, "PermissionError");
-
-        // 3. Negative: unattached (attach=false) and default-unflagged foreign thread workspaces fail closed without context_id
-        r.workspace_control(&obj(json!({"action": "create", "workspace_id": "dw4-unattached", "scope": "thread", "context_id": "ctx-b", "attach": false}))).unwrap();
-        r.workspace_control(&obj(json!({"action": "create", "workspace_id": "dw4-default-thread", "scope": "thread", "context_id": "ctx-b"}))).unwrap();
-        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-unattached"}))).unwrap_err().kind, "PermissionError");
-        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-default-thread"}))).unwrap_err().kind, "PermissionError");
-        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-unattached", "context_id": "ctx-b"}))).unwrap()["workspace_id"], json!("dw4-unattached"));
-
-        // 4. Negative: list without context_id continues hiding thread workspaces; attach without context_id still fails
-        let listed = r.workspace_control(&obj(json!({"action": "list"}))).unwrap();
-        assert!(!listed["workspaces"].as_array().unwrap().iter().any(|w| w["workspace_id"] == "dw4-attached"));
-        assert_eq!(listed["other_thread_workspaces"], json!(3));
-        assert_eq!(r.workspace_control(&obj(json!({"action": "attach", "workspace_id": "dw4-attached"}))).unwrap_err().kind, "PermissionError");
-
-        // 5. Negative: once ctx-a attaches a newer workspace, the superseded workspace loses context-free resolution
-        r.workspace_control(&obj(json!({"action": "create", "workspace_id": "dw4-attached-2", "scope": "thread", "context_id": "ctx-a", "attach": true}))).unwrap();
-        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-attached"}))).unwrap_err().kind, "PermissionError");
-        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-attached", "context_id": "ctx-a"}))).unwrap()["workspace_id"], json!("dw4-attached"));
-        assert_eq!(r.resolve(&obj(json!({"workspace_id": "dw4-attached-2"}))).unwrap()["workspace_id"], json!("dw4-attached-2"));
+        // 3. Negative (P0 invariant): ANY thread workspace (with or without attach=true) rejects omitted OR wrong context_id across resolve, close, and attach
+        r.workspace_control(&obj(json!({"action": "create", "workspace_id": "dw4-thread-b", "scope": "thread", "context_id": "ctx-b", "attach": false}))).unwrap();
+        for wid in ["dw4-thread-a", "dw4-thread-b"] {
+            let err_omit = r.resolve(&obj(json!({"workspace_id": wid}))).unwrap_err();
+            assert_eq!(err_omit.kind, "PermissionError");
+            assert!(err_omit.message.contains("owner context_id") && err_omit.message.contains("scope='open'"));
+            assert_eq!(r.workspace_control(&obj(json!({"action": "close", "workspace_id": wid}))).unwrap_err().kind, "PermissionError");
+            assert_eq!(r.workspace_control(&obj(json!({"action": "attach", "workspace_id": wid}))).unwrap_err().kind, "PermissionError");
+            assert_eq!(r.resolve(&obj(json!({"workspace_id": wid, "context_id": "ctx-other"}))).unwrap_err().kind, "PermissionError");
+            assert_eq!(r.workspace_control(&obj(json!({"action": "close", "workspace_id": wid, "context_id": "ctx-other"}))).unwrap_err().kind, "PermissionError");
+            assert_eq!(r.workspace_control(&obj(json!({"action": "attach", "workspace_id": wid, "context_id": "ctx-other"}))).unwrap_err().kind, "PermissionError");
+        }
     }
 }
