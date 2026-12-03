@@ -1059,6 +1059,8 @@ fields(struct_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, 
     Palette.fields(struct_name; graph, root, path_prefix, match)
 callgraph(fn_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
     Palette.callgraph(fn_name; graph, root, depth, direction, path_prefix, max_nodes, include_operators)
+pharos_impact(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, max_depth::Int=3, path_prefix::AbstractString="") =
+    Palette.pharos_impact(sym; graph, root, max_depth, path_prefix)
 check_files(paths; graph=nothing, root=nothing) =
     Palette.check_files(paths; graph, root)
 help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing) = Palette.help(topic)
@@ -1109,6 +1111,10 @@ summary(target::Union{Nothing, AbstractString}=nothing; max_files::Int=50) =
     Palette.summary(target; max_files)
 bench(f::F, args::Vararg{Any, N}; warmup::Int=2, samples::Int=11) where {F, N} =
     Palette.bench(f, args...; warmup, samples)
+bench_compare(f_before::F1, f_after::F2, args::Vararg{Any, N};
+              samples::Int=21, warmup::Int=2, check_parity::Bool=true,
+              atol::Real=0.0, rtol::Real=0.0, mutate_reset=nothing) where {F1, F2, N} =
+    Palette.bench_compare(f_before, f_after, args...; samples, warmup, check_parity, atol, rtol, mutate_reset)
 macro bench(ex, opts...)
     return Palette._bench_macro_expand(ex, opts)
 end
@@ -2036,6 +2042,182 @@ function bench(f::F, args::Vararg{Any, N}; warmup::Int=2, samples::Int=11) where
         mean_ms=Float64(stdlib_mean(sorted)),
         allocated_bytes=min_alloc,
         alloc_bytes=min_alloc,
+        samples=samples,
+    )
+end
+
+_safe_parity_copy(@nospecialize(x)) =
+    (isbits(x) || x isa Union{String, Symbol, Module, Type, Function, Task, IO}) ? x :
+    try
+        deepcopy(x)
+    catch
+        x
+    end
+
+@inline _merge_abs_diff(d1::Float64, d2::Float64) = (isnan(d1) || isnan(d2)) ? NaN : max(d1, d2)
+
+@noinline _bench_call(wf::WF, wargs::WA) where {WF, WA<:Tuple} =
+    _unwrap_bench_arg(wf)(map(_unwrap_bench_arg, wargs)...)
+
+function _parity_compare(@nospecialize(a), @nospecialize(b), atol::Float64, rtol::Float64)::Tuple{Bool, Float64}
+    tol_mode = atol > 0.0 || rtol > 0.0
+    if a isa Bool && b isa Bool
+        return a === b, (a === b ? 0.0 : 1.0)
+    elseif a isa Real && b isa Real
+        if isnan(a) || isnan(b)
+            both_nan = isnan(a) && isnan(b)
+            return (!tol_mode && both_nan), (both_nan ? 0.0 : NaN)
+        end
+        d = isequal(a, b) ? 0.0 : Float64(abs(float(a) - float(b)))
+        ok = tol_mode ? isapprox(a, b; atol=atol, rtol=rtol) : isequal(a, b)
+        return ok, d
+    elseif a isa Number && b isa Number
+        if (isnan(real(a)) && isnan(real(b))) && (isnan(imag(a)) && isnan(imag(b)))
+            return !tol_mode, 0.0
+        end
+        d = isequal(a, b) ? 0.0 : Float64(abs(complex(float(a)) - complex(float(b))))
+        ok = tol_mode ? isapprox(a, b; atol=atol, rtol=rtol) : isequal(a, b)
+        return ok, d
+    elseif a isa AbstractArray && b isa AbstractArray
+        axes(a) == axes(b) || return false, Inf
+        maxd = 0.0
+        all_ok = true
+        for i in eachindex(a)
+            ok_i, d_i = _parity_compare(a[i], b[i], atol, rtol)
+            all_ok &= ok_i
+            maxd = _merge_abs_diff(maxd, d_i)
+        end
+        if tol_mode && eltype(a) <: Number && eltype(b) <: Number
+            all_ok = isapprox(a, b; atol=atol, rtol=rtol)
+        end
+        return all_ok, maxd
+    elseif a isa Tuple && b isa Tuple
+        length(a) == length(b) || return false, Inf
+        maxd = 0.0
+        all_ok = true
+        for i in eachindex(a)
+            ok_i, d_i = _parity_compare(a[i], b[i], atol, rtol)
+            all_ok &= ok_i
+            maxd = _merge_abs_diff(maxd, d_i)
+        end
+        return all_ok, maxd
+    elseif a isa NamedTuple && b isa NamedTuple
+        keys(a) === keys(b) || return false, Inf
+        return _parity_compare(Tuple(a), Tuple(b), atol, rtol)
+    else
+        (a === b || isequal(a, b)) && return true, 0.0
+        return false, NaN
+    end
+end
+
+@inline function _safe_speedup(before_med_ns::Float64, after_med_ns::Float64)::Float64
+    if before_med_ns == 0.0 && after_med_ns == 0.0
+        return 1.0
+    elseif after_med_ns <= 0.0
+        return before_med_ns
+    else
+        return before_med_ns / after_med_ns
+    end
+end
+
+"""
+    bench_compare(f_before, f_after, args...; samples=21, warmup=2,
+                  check_parity=true, atol=0.0, rtol=0.0, mutate_reset=nothing)
+        -> NamedTuple
+
+Run an interleaved A/B performance, allocation, and semantic-parity comparison
+between `f_before(args...)` and `f_after(args...)` using typed `_BenchTypeArg`
+barriers. When `mutate_reset !== nothing`, it is invoked before every parity and
+timed execution so in-place mutating kernels can be compared cleanly.
+"""
+function bench_compare(f_before::F1, f_after::F2, args::Vararg{Any, N};
+                       samples::Int=21, warmup::Int=2,
+                       check_parity::Bool=true, atol::Real=0.0, rtol::Real=0.0,
+                       mutate_reset=nothing) where {F1, F2, N}
+    samples >= 1 || throw(ArgumentError("samples must be at least 1, got $samples"))
+    warmup >= 0 || throw(ArgumentError("warmup must be non-negative, got $warmup"))
+    atol >= 0 || throw(ArgumentError("atol must be non-negative, got $atol"))
+    rtol >= 0 || throw(ArgumentError("rtol must be non-negative, got $rtol"))
+
+    w_before = _wrap_bench_arg(f_before)
+    w_after = _wrap_bench_arg(f_after)
+    wargs = _wrap_bench_args(args)
+
+    for _ in 1:warmup
+        mutate_reset === nothing || mutate_reset()
+        _bench_sample(w_before, wargs)
+        mutate_reset === nothing || mutate_reset()
+        _bench_sample(w_after, wargs)
+    end
+
+    parity_ok = true
+    max_abs_diff = 0.0
+    if check_parity
+        f_atol = Float64(atol)
+        f_rtol = Float64(rtol)
+        mutate_reset === nothing || mutate_reset()
+        ret_b = _bench_call(w_before, wargs)
+        snap_ret_b = mutate_reset === nothing ? ret_b : _safe_parity_copy(ret_b)
+        snap_args_b = mutate_reset === nothing ? () : map(_safe_parity_copy, args)
+        mutate_reset === nothing || mutate_reset()
+        ret_a = _bench_call(w_after, wargs)
+        ok_r, d_r = _parity_compare(snap_ret_b, ret_a, f_atol, f_rtol)
+        parity_ok &= ok_r
+        max_abs_diff = d_r
+        if mutate_reset !== nothing
+            for i in eachindex(args)
+                args[i] isa Type && continue
+                ok_i, d_i = _parity_compare(snap_args_b[i], args[i], f_atol, f_rtol)
+                parity_ok &= ok_i
+                max_abs_diff = _merge_abs_diff(max_abs_diff, d_i)
+            end
+        end
+    end
+
+    times_before_ns = Vector{Float64}(undef, samples)
+    times_after_ns = Vector{Float64}(undef, samples)
+    before_alloc = typemax(Int)
+    after_alloc = typemax(Int)
+
+    for i in 1:samples
+        if isodd(i)
+            mutate_reset === nothing || mutate_reset()
+            _, dt_b, alloc_b = _bench_sample(w_before, wargs)
+            times_before_ns[i] = Float64(dt_b)
+            alloc_b < before_alloc && (before_alloc = alloc_b)
+
+            mutate_reset === nothing || mutate_reset()
+            _, dt_a, alloc_a = _bench_sample(w_after, wargs)
+            times_after_ns[i] = Float64(dt_a)
+            alloc_a < after_alloc && (after_alloc = alloc_a)
+        else
+            mutate_reset === nothing || mutate_reset()
+            _, dt_a, alloc_a = _bench_sample(w_after, wargs)
+            times_after_ns[i] = Float64(dt_a)
+            alloc_a < after_alloc && (after_alloc = alloc_a)
+
+            mutate_reset === nothing || mutate_reset()
+            _, dt_b, alloc_b = _bench_sample(w_before, wargs)
+            times_before_ns[i] = Float64(dt_b)
+            alloc_b < before_alloc && (before_alloc = alloc_b)
+        end
+    end
+
+    b_med = Float64(stdlib_median(times_before_ns))
+    a_med = Float64(stdlib_median(times_after_ns))
+    b_min = minimum(times_before_ns)
+    a_min = minimum(times_after_ns)
+    return (
+        parity_ok=parity_ok,
+        max_abs_diff=max_abs_diff,
+        before_median_ns=b_med,
+        after_median_ns=a_med,
+        before_min_ns=b_min,
+        after_min_ns=a_min,
+        speedup=_safe_speedup(b_med, a_med),
+        before_alloc_bytes=before_alloc,
+        after_alloc_bytes=after_alloc,
+        alloc_delta_bytes=after_alloc - before_alloc,
         samples=samples,
     )
 end
@@ -4511,6 +4693,7 @@ export @ephemeral, ephemeral!, unephemeral!, ephemerals, safe_summarysize
 export isolate_module, reset_sandbox_module!, sandbox_modules, warntype_summary
 export reinclude_module!, reset_bindings!, @alloc_barrier, warntype_summary_call
 export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!, drop_checkpoint!
+export bench_compare, pharos_impact
 
 """
     ephemeral_main(code)

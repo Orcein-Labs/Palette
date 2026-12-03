@@ -530,6 +530,13 @@ callgraph(fn_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, d
 callgraph(fn_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
     _timed_op("pharos.callgraph", () -> Pharos.callgraph(g, fn_name; depth, direction, path_prefix, max_nodes, include_operators))
 
+pharos_impact(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, max_depth::Int=3, path_prefix::AbstractString="") =
+    _timed_op("pharos.impact", () -> Pharos.impact(_resolve_query_graph(graph, root), sym; max_depth, path_prefix))
+pharos_impact(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; max_depth::Int=3, path_prefix::AbstractString="") =
+    _timed_op("pharos.impact", () -> Pharos.impact(g, sym; max_depth, path_prefix))
+pharos_impact(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; max_depth::Int=3, path_prefix::AbstractString="") =
+    _timed_op("pharos.impact", () -> Pharos.impact(g, sym; max_depth, path_prefix))
+
 grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root=nothing, exts=nothing, kwargs...) =
     _timed_op("pharos.grep_defs", () -> Pharos.grep_defs(_resolve_query_graph(graph, root), pattern; path_prefix, exts, kwargs...))
 grep_defs(pattern::Union{AbstractString, Regex}, g::Pharos.CodeGraph; path_prefix::AbstractString="", exts=nothing, kwargs...) =
@@ -646,6 +653,10 @@ Api.callgraph(g::Pharos.CodeGraph, fn_name::Union{AbstractString, Symbol}; depth
     callgraph(fn_name, g; depth, direction, path_prefix, max_nodes, include_operators)
 Api.callgraph(fn_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
     callgraph(fn_name, g; depth, direction, path_prefix, max_nodes, include_operators)
+Api.pharos_impact(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; max_depth::Int=3, path_prefix::AbstractString="") =
+    pharos_impact(g, sym; max_depth, path_prefix)
+Api.pharos_impact(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; max_depth::Int=3, path_prefix::AbstractString="") =
+    pharos_impact(g, sym; max_depth, path_prefix)
 Api.grep_defs(g::Pharos.CodeGraph, pattern::Union{AbstractString, Regex}; path_prefix::AbstractString="", exts=nothing, kwargs...) =
     grep_defs(g, pattern; path_prefix, exts, kwargs...)
 Api.grep_defs(pattern::Union{AbstractString, Regex}, g::Pharos.CodeGraph; path_prefix::AbstractString="", exts=nothing, kwargs...) =
@@ -678,6 +689,8 @@ Palette Session & Code Tools:
   Api.pin(fn, :name; lazy=false)   Zero-byte snapshot pin (rebuilt lazily on revival).
   Api.map_budgeted(f, xs; budget_s=20.0, chunk=16)  Yielding chunked map with soft budget cutoff.
   Api.bench(f, args...) / @bench   Warmup + median/min/alloc benchmark.
+  Api.bench_compare(f_before, f_after, args...; samples=21, warmup=2, check_parity=true, atol=0.0, rtol=0.0, mutate_reset=nothing)
+                                   Interleaved A/B timing, alloc & semantic parity gate.
   Api.alloc_breakdown(f, args...; warmup=1) Post-warmup @allocated, wall_ns, return_type & value.
   Api.inspect_ir(f, tt; llvm=false) Compact IRCode + Effects + EscapeAnalysis (+ optional LLVM SIMD/GC certifier).
   Api.inspect_ircode(f, tt)        Structured IR audit (any_ssa_indices, dynamic_call_sites, alloc_sites).
@@ -685,13 +698,15 @@ Palette Session & Code Tools:
   Api.certify_kernel(f, tt, args...; allow_any=false, allow_alloc=false, allow_mut=false, warmup=1)
   Api.warntype_summary(f, args...) Compact Type/Union/Any inference check.
   Api.use_codegraph!(g_or_root)    Bind an external CodeGraph as active for parameterless Api.definitions/callers.
+  Api.pharos_impact(sym; root=nothing, max_depth=3) Cycle-safe transitive caller blast radius.
   Api.patch_file(path, target, replacement; dry_run=false, check_syntax=true) Atomic exact-match edit + Pharos refresh.
+  Api.sandbox_eval(code; ...) / Api.pkg_test(pkg_dir; ...)  Clean subprocess verification & package tests (see :jobs).
   Api.revival_summary_mode!(:compact|:full)  Configure 1-line compact or full revival summary.
   Api.prune_completed_processes!() Drop exited Base.Process / ProcessChain handles in workspace.
   Api.clear_scratch!(; include_jobs=false, dry_run=false) Clean workspace scratch safely (protects running jobs).
   Api.reinclude_module!(path)      Isolated reload without polluting Main/eval_module.
   Api.reset_bindings!(:x, ...)     Remove stale bindings cleanly.
-  Api.checkpoint!(:name) / restore_checkpoint!(:name) / diff_checkpoint(:a, :b) / drop_checkpoint!(:name)  Structural CoW workspace snapshots.
+  Api.checkpoint!(:name) / Api.checkpoints(:workspace|:world) / Api.diff_checkpoint(:a, :b) / Api.restore_checkpoint!(:name) / Api.drop_checkpoint!(:name)  Structural CoW workspace snapshots.
   Api.promote(:f) / Api.tools()    Promote session helper to `.palette/tools/`.
 """,
     :jobs => """

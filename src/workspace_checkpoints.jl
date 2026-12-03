@@ -23,7 +23,7 @@ end
 const WORKSPACE_CHECKPOINTS = Dict{Symbol, _WorkspaceCheckpoint}()
 const WORKSPACE_CHECKPOINT_ORDER = Symbol[]
 const WORKSPACE_CHECKPOINTS_USED = Ref(false)
-const _CLEARED_WORKSPACE_BINDINGS = IdDict{Module, Set{Symbol}}()
+const _CLEARED_WORKSPACE_BINDINGS = WeakKeyDict{Module, Set{Symbol}}()
 
 const _CP_SKIP_VALUES = Union{Module, Function, Type, Task, IO, Base.Process, Base.ProcessChain}
 const _STRUCT_HASH_SEED = UInt64(0x9e3779b97f4a7c15)
