@@ -110,6 +110,8 @@ end
                 Pharos.definitions(g_wl, "f_wl")
                 Pharos.callers(g_wl, "missing_wl")
                 Pharos.references(g_wl, ".x")
+                Pharos.impact(g_wl, "f_wl"; max_depth=2)
+                bench_compare(x -> x + 1, x -> x + 1, 1; warmup=0, samples=2)
                 inspect_ircode(+, (Int, Int))
                 inspect_effects(+, (Int, Int))
             finally

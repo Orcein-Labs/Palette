@@ -4,7 +4,7 @@ using SHA
 
 export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
-       fields, callgraph,
+       fields, callgraph, impact,
        Reference, StructFieldInfo
 
 const INDEX_CACHE_FORMAT = 3
@@ -1045,6 +1045,90 @@ function callgraph(g::CodeGraph, fn_name::Union{AbstractString, Symbol};
     )
 end
 
+const _ImpactDef = NamedTuple{(:file, :line, :kind, :name), Tuple{String, Int, Symbol, String}}
+const _ImpactDirectCaller = NamedTuple{(:caller, :file, :line, :callee), Tuple{String, String, Int, String}}
+const _ImpactTransitiveCaller = NamedTuple{(:caller, :depth, :via), Tuple{String, Int, String}}
+
+"""
+    impact(g::CodeGraph, sym; max_depth=3, path_prefix="")
+        -> NamedTuple{(:symbol, :definitions, :direct_callers, :transitive_callers, :affected_files, :truncated)}
+
+Perform a bounded, cycle-safe breadth-first caller impact analysis around `sym`
+using Pharos's O(1) inverted caller index up to `max_depth` hops (`max_depth >= 1`).
+"""
+function impact(g::CodeGraph, sym::Union{AbstractString, Symbol};
+                max_depth::Int=3, path_prefix::AbstractString="")
+    max_depth >= 1 || throw(ArgumentError("impact max_depth must be at least 1, got $(max_depth)"))
+    target = String(sym)
+    prefix = _norm_relpath(path_prefix)
+
+    defs = _ImpactDef[]
+    affected_files_set = Set{String}()
+    for (path, d) in definitions(g, target; path_prefix=prefix, match=:exact)
+        norm_p = _norm_relpath(path)
+        push!(defs, (file=norm_p, line=d.line, kind=d.kind, name=d.name))
+        push!(affected_files_set, norm_p)
+    end
+    sort!(defs; by=d -> (d.file, d.line, d.name))
+
+    direct_callers = _ImpactDirectCaller[]
+    seen_direct = Set{Tuple{String, String, Int, String}}()
+    transitive_callers = _ImpactTransitiveCaller[]
+
+    visited = Set{String}([target])
+    frontier = Tuple{String, Int}[(target, 0)]
+    truncated = false
+
+    while !isempty(frontier)
+        cur, depth = popfirst!(frontier)
+        if depth >= max_depth
+            truncated && continue
+            hits = callers(g, cur; path_prefix=prefix, match=:exact)
+            for (_, c) in hits
+                if !isempty(c.caller) && !(c.caller in visited)
+                    truncated = true
+                    break
+                end
+            end
+            continue
+        end
+        hits = callers(g, cur; path_prefix=prefix, match=:exact)
+        next_depth = depth + 1
+        for (path, c) in hits
+            norm_p = _norm_relpath(path)
+            push!(affected_files_set, norm_p)
+            isempty(c.caller) && continue
+            if depth == 0
+                dk = (c.caller, norm_p, c.line, c.callee)
+                if !(dk in seen_direct)
+                    push!(seen_direct, dk)
+                    push!(direct_callers, (caller=c.caller, file=norm_p, line=c.line, callee=c.callee))
+                end
+            end
+            if !(c.caller in visited)
+                push!(visited, c.caller)
+                if next_depth >= 2
+                    push!(transitive_callers, (caller=c.caller, depth=next_depth, via=cur))
+                end
+                push!(frontier, (c.caller, next_depth))
+            end
+        end
+    end
+
+    sort!(direct_callers; by=t -> (t.file, t.line, t.caller, t.callee))
+    sort!(transitive_callers; by=t -> (t.depth, t.caller, t.via))
+    affected_files = sort!(collect(affected_files_set))
+
+    return (
+        symbol=target,
+        definitions=defs,
+        direct_callers=direct_callers,
+        transitive_callers=transitive_callers,
+        affected_files=affected_files,
+        truncated=truncated,
+    )
+end
+
 const _DUP_DEFAULT_KINDS = (:function, :struct, :fn)
 
 function _dup_kind_category(k::Symbol)
@@ -1125,6 +1209,8 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
       Return all indexed fields, types, and hygiene issues for matching Julia struct(s).
   Api.callgraph(fn_name; graph=nothing, root=nothing, depth=2, direction=:both, path_prefix="", max_nodes=64)
       Bounded BFS caller/callee graph around `fn_name` up to `depth` hops.
+  Api.pharos_impact(sym; graph=nothing, root=nothing, max_depth=3, path_prefix="")   # also Pharos.impact(g, sym)
+      Fast O(1)-indexed cycle-safe transitive caller blast radius (`definitions`, `direct_callers`, `transitive_callers`, `affected_files`, `truncated`).
   Api.check_files(paths; graph=nothing, root=nothing)
       Fast `Meta.parseall` syntax check + targeted `Pharos.refresh!` over edited files.
 
