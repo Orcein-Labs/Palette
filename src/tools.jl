@@ -707,6 +707,7 @@ Palette Session & Code Tools:
   Api.reinclude_module!(path)      Isolated reload without polluting Main/eval_module.
   Api.reset_bindings!(:x, ...)     Remove stale bindings cleanly.
   Api.checkpoint!(:name) / Api.checkpoints(:workspace|:world) / Api.diff_checkpoint(:a, :b) / Api.restore_checkpoint!(:name) / Api.drop_checkpoint!(:name)  Structural CoW workspace snapshots.
+  Api.branch!(:hyp; from=active) / Api.branches() / Api.switch_branch!(:hyp) / Api.diff_branch(:hyp, :main) / Api.counterfactual_eval(:hyp, code; keep=false) / Api.merge_branch!(:hyp; dry_run=true) / Api.drop_branch!(:hyp)  Persistent O(1)-fork Merkle HAMT counterfactual branches (Treg Laws 1 & 4 isolated, explicit opt-in merge).
   Api.promote(:f) / Api.tools()    Promote session helper to `.palette/tools/`.
 """,
     :jobs => """
