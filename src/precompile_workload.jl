@@ -29,7 +29,6 @@ end
                      "d = Dict(\"a\" => 1); (d, :b, 1.5, \"s\", nothing)",
                      "error(\"workload\")", "undefined_name + 1", "g(x::Int) = x\ng(\"s\")", "s = \"\$(1",
                      "\"ok\"", "readdir(tempdir())[1:0]", "ls(tempdir())[1:0]",
-                     "joovy_compile_tiered(\"joovy_workload(x)=x\"; tier=1, name=:joovy_workload)",
                      "Dict(:a => 1)", "rand(3)", "1.5")
             for (i, code) in enumerate(codes)
                 request = Dict{String,Any}("request_id" => string(i), "kind" => "EXECUTE", "code" => code)
