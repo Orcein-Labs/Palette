@@ -67,6 +67,22 @@ function interpolated_undefined_name(err::AbstractString, code::AbstractString)
 end
 collect_symbols(x) = x isa Symbol ? Symbol[x] : x isa Expr ? reduce(vcat, map(collect_symbols, x.args); init=Symbol[]) : Symbol[]
 
+const _SEEN_LAB_TIPS = Set{Symbol}()
+
+function _emit_tip_once!(topic::Symbol, msg::String)::String
+    topic in _SEEN_LAB_TIPS && return ""
+    push!(_SEEN_LAB_TIPS, topic)
+    return msg
+end
+
+function _door_card_enabled()::Bool
+    raw = lowercase(strip(get(ENV, "PALETTE_DOOR_CARD", "1")))
+    return !(raw in ("0", "false", "no", "off"))
+end
+
+door_card()::String =
+    "Palette ready (Julia $(VERSION), $(Threads.nthreads())t) — Api.lab() card | Api.lab(\"query\") search | Api.lab(:sym) recipe"
+
 # In trials a model met these errors and retried the same thing several
 # times, a model request each; the hint names what works instead.
 function with_hint(err, code)
@@ -104,6 +120,12 @@ function with_hint(err, code)
             occursin(r"(?i)read-only file system|permission denied", err)))
         # First, not last: the Pkg error that follows runs to many lines.
         return "This kernel has no network, so Pkg.add cannot install packages. Loadable: $(LOADABLE[]).\n" * err
+    elseif (m = match(r"UndefVarError:\s*`([^`]+)`\s*not defined in\s*`(?:Palette\.)?(?:Api|Palette)`", err)) !== nothing
+        closest = _lab_closest_api_symbol(m[1]; max_dist=2)
+        if closest !== nothing
+            tip = _emit_tip_once!(:api_typo, "\nTip: did you mean Api.$(closest)? Run Api.lab($(repr(String(m[1])))) to search live tools.")
+            isempty(tip) || return err * tip
+        end
     end
     return err
 end
@@ -136,6 +158,7 @@ function serve_requests(@nospecialize(respond), requests::IO, @nospecialize(requ
         resp, snapshot_call = handle_request(respond, line, epoch)
         if revival_pending && resp["kind"] == "RESULT"
             resp["revival"] = revival_summary()
+            _door_card_enabled() && (resp["door_card"] = door_card())
             revival_pending = false
         end
         respond(resp)

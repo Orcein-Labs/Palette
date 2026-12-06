@@ -322,6 +322,8 @@ function reset_kernel_state()
     empty!(SANDBOX_MODULE_GENERATIONS)
     _clear_workspace_checkpoints!()
     _clear_workspace_branches!()
+    empty!(_SEEN_LAB_TIPS)
+    _clear_lab_cache!()
     ACTIVE_CODEGRAPH_ROOT[] = nothing
     return nothing
 end
@@ -363,6 +365,8 @@ function reset_kernel_state!(; process::Bool=false, keep_state_dir::Bool=false)
     empty!(TOOL_USES); empty!(TOOL_SOURCES); empty!(TOOL_STUBS); empty!(LOADED_TOOLS)
     _clear_workspace_checkpoints!()
     _clear_workspace_branches!()
+    empty!(_SEEN_LAB_TIPS)
+    _clear_lab_cache!()
     process || return nothing
     lock(_JOB_LOCK) do
         empty!(ACTIVE_JOB_PROCS)
@@ -1084,6 +1088,7 @@ find_callers_across(sym::Union{AbstractString, Symbol}; graph=nothing, root=noth
 check_files(paths; graph=nothing, root=nothing) =
     Palette.check_files(paths; graph, root)
 help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing) = Palette.help(topic)
+lab(query::Union{Nothing, Symbol, AbstractString, Function, Module}=nothing; limit::Int=8) = Palette.lab(query; limit)
 bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, dims::Tuple{Vararg{Integer}}; offset::Integer=0) where {T} =
     Palette.bind_mmap(name, path, T, dims; offset)
 bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, len::Integer; offset::Integer=0) where {T} =
@@ -4716,7 +4721,7 @@ export reinclude_module!, reset_bindings!, @alloc_barrier, warntype_summary_call
 export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!, drop_checkpoint!
 export branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!
 export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
-export bench_compare, pharos_impact, format_impact, find_callers_across, dupes
+export bench_compare, pharos_impact, format_impact, find_callers_across, dupes, lab
 
 """
     ephemeral_main(code)

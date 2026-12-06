@@ -338,12 +338,24 @@ fn parse_max_live_workspaces(raw: Option<&str>) -> Result<usize, Fault> {
     if trimmed.is_empty() {
         return Ok(DEFAULT_MAX_LIVE_WORKSPACES);
     }
-    let parsed: i64 = trimmed.replace('_', "").parse().map_err(|_| Fault::value(format!(
-        "invalid literal for int() with base 10: {}", util::py_repr(&Value::String(raw.to_string())))))?;
-    if parsed < 1 {
-        return Err(Fault::value("Workspace limits must be positive"));
+    let invalid = || Fault::value(format!(
+        "invalid literal for int() with base 10: {}",
+        util::py_repr(&Value::String(raw.to_string())),
+    ));
+    let cleaned = trimmed.replace('_', "");
+    match cleaned.parse::<i128>() {
+        Ok(parsed) => {
+            if parsed < 1 {
+                return Err(Fault::value("Workspace limits must be positive"));
+            }
+            Ok(parsed.min(MAX_LIVE_WORKSPACES_CAP as i128) as usize)
+        }
+        Err(e) if matches!(e.kind(), std::num::IntErrorKind::PosOverflow) => Ok(MAX_LIVE_WORKSPACES_CAP),
+        Err(e) if matches!(e.kind(), std::num::IntErrorKind::NegOverflow) => {
+            Err(Fault::value("Workspace limits must be positive"))
+        }
+        Err(_) => Err(invalid()),
     }
-    Ok((parsed as u64).min(MAX_LIVE_WORKSPACES_CAP as u64) as usize)
 }
 
 impl Router {
@@ -661,7 +673,7 @@ impl Router {
             if !self.visible(&entry, &context)? {
                 if entry.get("scope").and_then(Value::as_str) == Some("thread") && !patch::truthy(&context) {
                     return Err(Fault::permission(format!(
-                        "Workspace is outside this context's scope: thread workspace '{identifier}' requires its owner context_id (use scope='open' for workspace_id routing without context_id)"
+                        "Workspace is outside this context's scope: thread-scoped workspace '{identifier}' requires its owner context_id — pass \"context_id\": \"<your-key>\" alongside \"workspace_id\" (e.g. on close/attach/status/palette), or use scope='open' for workspace_id routing without context_id"
                     )));
                 }
                 return Err(Fault::permission("Workspace is outside this context's scope"));
@@ -841,8 +853,14 @@ impl Router {
         if action != "create" && args.contains_key("nthreads") {
             return Err(Fault::value("nthreads is only valid when creating a workspace"));
         }
+        if action != "list" && args.contains_key("live_only") {
+            return Err(Fault::value("live_only is only valid when listing workspaces"));
+        }
         if action != "close" && args.contains_key("purge_snapshot") {
             return Err(Fault::value("purge_snapshot is only valid when closing a workspace"));
+        }
+        if action != "close" && args.contains_key("retain_state") {
+            return Err(Fault::value("retain_state is only valid when closing a workspace"));
         }
         let attach_explicit = args.get("attach").is_some_and(patch::truthy);
         let attach = args.get("attach").map_or(true, patch::truthy);
@@ -940,6 +958,7 @@ impl Router {
             });
         }
         if action == "list" {
+            let live_only = args.get("live_only").is_some_and(patch::truthy);
             let reg = self.read_registry_snapshot()?;
             let (live_by_state, live_count, idle_count, busy_count) = {
                 let children = lock(&self.children);
@@ -970,26 +989,34 @@ impl Router {
                 }
                 (by_state, count, count.saturating_sub(busy_total), busy_total)
             };
-            let attach_live = |entry: &mut Map<String, Value>| {
+            let attach_live = |entry: &mut Map<String, Value>| -> bool {
                 let state_key = util::resolve(Path::new(text(entry, "state_dir")));
                 if let Some(&(age_secs, is_busy)) = live_by_state.get(&state_key) {
                     entry.insert("live".into(), json!(true));
                     entry.insert("busy".into(), json!(is_busy));
                     entry.insert("last_active_age_s".into(), json!(age_secs));
                     entry.insert("idle_seconds".into(), json!(age_secs));
+                    true
                 } else {
                     entry.insert("live".into(), json!(false));
                     entry.insert("busy".into(), json!(false));
                     entry.insert("last_active_age_s".into(), Value::Null);
                     entry.insert("idle_seconds".into(), Value::Null);
+                    false
                 }
             };
             let mut default_ws = self.default_entry();
-            attach_live(&mut default_ws);
-            let mut workspaces = vec![Value::Object(default_ws)];
+            let default_is_live = attach_live(&mut default_ws);
+            let mut total_workspaces = 1usize;
+            let mut workspaces = Vec::new();
+            if !live_only || default_is_live {
+                workspaces.push(Value::Object(default_ws));
+            }
             let mut others = 0usize;
             if let Some(ws_map) = reg["workspaces"].as_object() {
-                workspaces.reserve(ws_map.len());
+                if !live_only {
+                    workspaces.reserve(ws_map.len());
+                }
                 for e in ws_map.values() {
                     let Value::Object(e) = e else {
                         return Err(Fault::new("TypeError", "Workspace registry entry is not an object"));
@@ -1000,10 +1027,13 @@ impl Router {
                         others += 1;
                     }
                     if self.visible(e, &context)? {
+                        total_workspaces += 1;
                         let mut owned = e.clone();
                         owned.entry("project_root_id").or_insert_with(|| "default".into());
-                        attach_live(&mut owned);
-                        workspaces.push(Value::Object(owned));
+                        let is_live = attach_live(&mut owned);
+                        if !live_only || is_live {
+                            workspaces.push(Value::Object(owned));
+                        }
                     }
                 }
             }
@@ -1011,10 +1041,12 @@ impl Router {
                 .map(|(id, path)| json!({"project_root_id": id, "workspace_dir": path.to_string_lossy()})).collect();
             let mut listing = json!({
                 "workspaces": workspaces,
+                "live_only": live_only,
                 "live_count": live_count,
                 "idle_count": idle_count,
                 "busy_count": busy_count,
                 "live_limit": self.max_live,
+                "total_workspaces": total_workspaces,
                 "available_project_roots": roots,
                 "identity": "caller-supplied context routing; not authentication",
             });
@@ -1034,7 +1066,7 @@ impl Router {
             if !has_context {
                 if scope != "open" {
                     return Err(Fault::value(
-                        "Attach requires context_id and workspace_id for non-open scopes (pass \"context_id\": \"<key>\" to bind this route, or use scope=\"open\" for context-free workspaces)"
+                        "Attach requires context_id and workspace_id for non-open scopes (pass \"context_id\": \"<your-key>\" alongside \"workspace_id\" to bind this route, or use scope=\"open\" for context-free workspaces)"
                     ));
                 }
                 self.with_registry(|reg| {
@@ -1066,13 +1098,18 @@ impl Router {
         let current = |w: &Arc<Worker>| lock(&self.children).map.get(&w.key).is_some_and(|c| Arc::ptr_eq(c, w));
         if action == "close" {
             let purge_snapshot = args.get("purge_snapshot").is_some_and(patch::truthy);
+            let explicit_retain = args.get("retain_state").map(patch::truthy);
+            if purge_snapshot && explicit_retain == Some(true) {
+                return Err(Fault::value("retain_state=true cannot be combined with purge_snapshot=true"));
+            }
+            let retain_state = explicit_retain.unwrap_or(!purge_snapshot);
             // close is linearized against starts and waits for any in-flight call
             // to finish before stopping the worker. A later call may start it again.
             for w in workers {
                 let _call = lock(&w.call);
                 let has_proc = lock(&w.proc).child.is_some();
                 if current(&w) && has_proc {
-                    w.stop_proc(self);
+                    w.stop_proc_with_retain(self, retain_state);
                 }
             }
             if purge_snapshot {
@@ -1095,7 +1132,7 @@ impl Router {
                     "purged_dirs": purged_dirs
                 }));
             }
-            return Ok(json!({"workspace_id": entry["workspace_id"], "closed": true, "state_retained": true}));
+            return Ok(json!({"workspace_id": entry["workspace_id"], "closed": true, "state_retained": retain_state}));
         }
         let mut sessions = Vec::new();
         let mut pids = Vec::new();
@@ -1469,6 +1506,13 @@ impl Worker {
     /// Closes the adapter's stdin, waits for it to save and exit (40 s, then
     /// SIGTERM, then SIGKILL), then releases the lease.
     fn stop_proc(&self, r: &Router) {
+        self.stop_proc_with_retain(r, true);
+    }
+
+    /// Stops the adapter process, releasing its live slot and lease. When
+    /// `retain_state` is `false`, requests an immediate fast shutdown without
+    /// waiting up to 40 s for an in-memory snapshot flush.
+    fn stop_proc_with_retain(&self, r: &Router, retain_state: bool) {
         let (child, stdin, lease) = {
             let mut children = lock(&r.children);
             let mut proc = lock(&self.proc);
@@ -1478,10 +1522,21 @@ impl Worker {
             }
             (child, proc.stdin.take(), proc.lease.take())
         };
-        drop(stdin);
+        if !retain_state {
+            if let Some(mut s) = stdin {
+                let _ = s.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"palette/fast_stop\"}\n");
+                let _ = s.flush();
+            }
+        } else {
+            drop(stdin);
+        }
         let stopped = child.is_some();
         if let Some(mut child) = child {
-            child::retire(&mut child, Duration::from_secs(40));
+            if retain_state {
+                child::retire(&mut child, Duration::from_secs(40));
+            } else {
+                child::retire_with_timeouts(&mut child, Duration::from_millis(500), Duration::from_millis(250));
+            }
         }
         drop(lease);
         lock(&self.proc).config_snapshot = None;
@@ -1517,12 +1572,14 @@ fn tools(limits: (f64, f64)) -> Value {
         "depot_mode": {"enum": ["isolated", "shared_readonly"], "description": "isolated (default) uses only the workspace depot; shared_readonly appends the user's standard ~/.julia depot read-only behind the workspace depot to reuse precompiled caches."},
         "blas_threads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional OpenBLAS/BLAS thread count applied automatically on kernel boot and revival (e.g. 1 for deterministic CPU benchmarks)."},
         "nthreads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional Julia worker thread count (--threads / JULIA_NUM_THREADS) applied automatically on kernel boot and revival (e.g. 1 for strict single-thread isolation during heavy background jobs)."},
+        "live_only": {"type": "boolean", "description": "Only valid on list (default false). When true, returns only currently live workspaces alongside live_count, live_limit, idle_count, busy_count, and total_workspaces."},
+        "retain_state": {"type": "boolean", "description": "Only valid on close (default true). When false, fast-stops the worker immediately without waiting up to 40s for an in-memory snapshot flush while releasing its live slot and lease (existing files on disk are kept unless purge_snapshot=true)."},
         "purge_snapshot": {"type": "boolean", "description": "Only valid on close. When true, deletes saved snapshot and sidecar files for this workspace instead of retaining them."}},
         "required": ["action"], "additionalProperties": false});
     let tools = [
         ("palette", format!("Persistent Julia world. mode selects operator or sandbox for this workspace; omitted mode uses the active config default. source is transport-safe opaque Julia text; legacy code remains accepted. Explicit workspace_id wins over context_id's active workspace. Without either, uses the shared legacy world. context_id is a caller-chosen routing key, not verified identity. Files may remain shared. Quiet/full projection, payload and scratch retain their existing semantics. {}", transport::PALETTE_GUIDE), palette),
         ("palette_control", format!("Status, offline preparation, config reload or restart of exactly the selected workspace. Status distinguishes the running session snapshot from pending config. Reload keeps live sessions on their captured config; new sessions use the published revision. Missing routing fields select the shared legacy world. restore=false retires that world's snapshot and keeps its checkpoints. {}", transport::CONTROL_GUIDE), control),
-        ("palette_workspace", "Create/attach/list/status/close thread (default), project or open worlds. Thread scope (the default when scope is omitted) requires context_id (a caller-chosen routing key, not authenticated identity); use scope='open' for explicit workspace_id routing without context_id. On create, project_root_id selects a host-configured project directory; omit it for the legacy workspace. Paths are never accepted from tool arguments. Project-scoped aliases selecting the same root share one durable Julia lineage; thread/open worlds remain independent. Close retains snapshots. Live slots default to 4 (PALETTE_MAX_LIVE_WORKSPACES); when full, the least-recently-used idle workspace is checkpointed and evicted automatically (active turns are never evicted), and action='list' reports live, busy, and last_active_age_s telemetry.".into(), workspace),
+        ("palette_workspace", "Create/attach/list/status/close thread (default), project or open worlds. Thread scope (the default when scope is omitted) requires context_id (a caller-chosen routing key, not authenticated identity); use scope='open' for explicit workspace_id routing without context_id. On create, project_root_id selects a host-configured project directory; omit it for the legacy workspace. Paths are never accepted from tool arguments. Project-scoped aliases selecting the same root share one durable Julia lineage; thread/open worlds remain independent. Close retains snapshots by default (pass retain_state=false to fast-close ephemeral worlds without waiting for a snapshot flush). Live slots default to 4 (PALETTE_MAX_LIVE_WORKSPACES); when full, the least-recently-used idle workspace is checkpointed and evicted automatically (active turns are never evicted), and action='list' supports live_only=true and reports live, busy, last_active_age_s, and total_workspaces telemetry.".into(), workspace),
         ("palette_patch", "Read bounded target files, prepare, inspect or apply exact file replacements in a host-configured target. Application requires explicit user approval through supported client elicitation or the local administrator CLI. No argument grants authority. Before hashes and expiry are rechecked. Multi-file application is not atomic; use a quiescent target.".into(), patch_schema()),
     ];
     Value::Array(tools.into_iter().map(|(name, description, mut schema)| {
@@ -3274,5 +3331,138 @@ mod tests {
         let scope_desc = ws_tool["inputSchema"]["properties"]["scope"]["description"].as_str().unwrap();
         assert!(scope_desc.contains("context_id"));
         assert!(scope_desc.contains("defaults to 'thread'"));
+        assert!(ws_tool["inputSchema"]["properties"].get("live_only").is_some());
+        assert!(ws_tool["inputSchema"]["properties"].get("retain_state").is_some());
+    }
+
+    #[test]
+    fn w9b_max_live_workspaces_clamps_usize_max_and_huge_ints() {
+        assert_eq!(parse_max_live_workspaces(Some(&usize::MAX.to_string())).unwrap(), MAX_LIVE_WORKSPACES_CAP);
+        assert_eq!(parse_max_live_workspaces(Some(&i128::MAX.to_string())).unwrap(), MAX_LIVE_WORKSPACES_CAP);
+        assert_eq!(
+            parse_max_live_workspaces(Some("9999999999999999999999999999999999999999999")).unwrap(),
+            MAX_LIVE_WORKSPACES_CAP,
+        );
+        assert_eq!(
+            parse_max_live_workspaces(Some("-9999999999999999999999999999999999999999999")).unwrap_err().message,
+            "Workspace limits must be positive",
+        );
+    }
+
+    #[test]
+    fn w9b_workspace_list_live_only_filters_cold_and_preserves_counts() {
+        let (_tmp, r) = router(4);
+        let obj = |v: Value| match v { Value::Object(m) => m, _ => unreachable!() };
+        let w_live1 = open_worker(&r, "w9b-live-1");
+        let w_live2 = open_worker(&r, "w9b-live-2");
+        let _w_cold = open_worker(&r, "w9b-cold");
+        r.workspace_control(&obj(json!({
+            "action": "create", "workspace_id": "w9b-hidden", "scope": "thread", "context_id": "ctx-other"
+        }))).unwrap();
+
+        make_live(&w_live1);
+        make_live(&w_live2);
+        let _busy2 = lock(&w_live2.call);
+
+        let all = r.workspace_control(&obj(json!({"action": "list"}))).unwrap();
+        assert_eq!(all["live_only"], json!(false));
+        assert_eq!(all["total_workspaces"], json!(4)); // default + 3 open
+        assert_eq!(all["workspaces"].as_array().unwrap().len(), 4);
+        assert_eq!(all["other_thread_workspaces"], json!(1));
+
+        let live = r.workspace_control(&obj(json!({"action": "list", "live_only": true}))).unwrap();
+        assert_eq!(live["live_only"], json!(true));
+        assert_eq!(live["live_count"], json!(2));
+        assert_eq!(live["idle_count"], json!(1));
+        assert_eq!(live["busy_count"], json!(1));
+        assert_eq!(live["live_limit"], json!(4));
+        assert_eq!(live["total_workspaces"], json!(4));
+        assert_eq!(live["other_thread_workspaces"], json!(1));
+        let mut live_ids: Vec<&str> = live["workspaces"].as_array().unwrap()
+            .iter().map(|w| w["workspace_id"].as_str().unwrap()).collect();
+        live_ids.sort();
+        assert_eq!(live_ids, vec!["w9b-live-1", "w9b-live-2"]);
+
+        let err_bad_action = r.workspace_control(&obj(json!({
+            "action": "status", "workspace_id": "w9b-cold", "live_only": true
+        }))).unwrap_err();
+        assert!(err_bad_action.message.contains("only valid when listing"));
+
+        drop(_busy2);
+        w_live1.stop_proc(&r);
+        w_live2.stop_proc(&r);
+    }
+
+    #[test]
+    fn w9b_fast_close_retain_state_false_stops_immediately_and_frees_slot() {
+        let (_tmp, r) = router(1);
+        let obj = |v: Value| match v { Value::Object(m) => m, _ => unreachable!() };
+        let w1 = open_worker(&r, "w9b-ephemeral");
+        let w2 = open_worker(&r, "w9b-next");
+        fs::create_dir_all(&w1.state_dir).unwrap();
+        fs::write(w1.state_dir.join("existing.txt"), "keep-unless-purged").unwrap();
+
+        // Spawn a child that ignores stdin EOF and sleeps, proving retain_state=false does not stall 40s.
+        assert!(w1.reserve_or_evict(&r).unwrap());
+        let mut child = Command::new("sh").args(["-c", "sleep 30"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let stdin = child.stdin.take();
+        let lease_path = w1.state_dir.join(".lease");
+        let lease_file = OpenOptions::new().read(true).append(true).create(true).mode(0o600).open(&lease_path).unwrap();
+        assert_eq!(unsafe { libc::flock(lease_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        {
+            let mut proc = lock(&w1.proc);
+            proc.child = Some(child);
+            proc.stdin = stdin;
+            proc.lease = Some(lease_file);
+            proc.config_snapshot = Some(r.config_snapshot());
+        }
+        lock(&r.children).starting.remove(&w1.key);
+        assert!(w1.alive());
+
+        let started = Instant::now();
+        let res = r.workspace_control(&obj(json!({
+            "action": "close", "workspace_id": "w9b-ephemeral", "retain_state": false
+        }))).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "fast close took {elapsed:?}");
+        assert_eq!(res["closed"], json!(true));
+        assert_eq!(res["state_retained"], json!(false));
+        assert!(!w1.alive());
+        assert!(lock(&w1.proc).lease.is_none());
+        assert!(lock(&w1.proc).config_snapshot.is_none());
+        assert!(w1.state_dir.join("existing.txt").exists());
+
+        // Slot is cleanly released so w2 reserves without needing eviction.
+        assert!(w2.reserve_or_evict(&r).unwrap());
+        lock(&r.children).starting.remove(&w2.key);
+
+        // Validation guards
+        let err_conflict = r.workspace_control(&obj(json!({
+            "action": "close", "workspace_id": "w9b-ephemeral", "retain_state": true, "purge_snapshot": true
+        }))).unwrap_err();
+        assert!(err_conflict.message.contains("cannot be combined"));
+        let err_non_close = r.workspace_control(&obj(json!({
+            "action": "status", "workspace_id": "w9b-ephemeral", "retain_state": false
+        }))).unwrap_err();
+        assert!(err_non_close.message.contains("only valid when closing"));
+    }
+
+    #[test]
+    fn w9b_thread_scope_permission_error_names_context_id_and_workspace_id() {
+        let (_tmp, r) = router(4);
+        let obj = |v: Value| match v { Value::Object(m) => m, _ => unreachable!() };
+        r.workspace_control(&obj(json!({
+            "action": "create", "workspace_id": "w9b-thread", "scope": "thread", "context_id": "ctx-owner"
+        }))).unwrap();
+
+        for action in ["close", "attach"] {
+            let err = r.workspace_control(&obj(json!({"action": action, "workspace_id": "w9b-thread"}))).unwrap_err();
+            assert_eq!(err.kind, "PermissionError");
+            assert!(err.message.contains("\"context_id\": \"<your-key>\""), "{}", err.message);
+            assert!(err.message.contains("\"workspace_id\""), "{}", err.message);
+            assert!(err.message.contains("owner context_id"), "{}", err.message);
+            assert!(err.message.contains("scope='open'"), "{}", err.message);
+        }
     }
 }

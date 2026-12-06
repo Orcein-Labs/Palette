@@ -204,6 +204,7 @@ function promote_tool(name::Symbol; doc::Union{Nothing, AbstractString}=nothing)
         "promoted" => Dict("epoch" => TASK_EPOCH[], "call" => next_call()))
     write(joinpath(dir, n * ".jl"), code)
     write(joinpath(dir, n * ".json"), JSON.json(meta, 2))
+    _clear_lab_cache!()
     return Dict{String, Any}("name" => n, "stage" => "project", "file" => relpath(joinpath(dir, n * ".jl"), WORKSPACE_ROOT[]),
                              "source_sha256" => sha, "evidence_count" => length(uses),
                              "next" => "Palette.trust(:$n) gives the palette_patch request a human approves to make it trusted")
@@ -772,11 +773,714 @@ function help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing)
         return """
         Palette.help(topic) — available topics: :Pharos, :contexts, :tools, :jobs
         Example: Palette.help(:Pharos)
+        Tip: use Api.lab() (pocket card), Api.lab("query") (live search), or Api.lab(:sym) (signature + recipe).
         """
     end
     key = topic isa Module ? Symbol(lowercase(string(nameof(topic)))) :
           Symbol(lowercase(strip(string(topic))))
     haskey(_PALETTE_HELP_TOPICS, key) && return _PALETTE_HELP_TOPICS[key]
     avail = join(sort!(collect(keys(_PALETTE_HELP_TOPICS))), ", ")
-    throw(ArgumentError("unknown help topic $(repr(topic)) (available: $avail)"))
+    throw(ArgumentError("unknown help topic $(repr(topic)) (available: $avail; or search live tools with Api.lab($(repr(string(topic)))))"))
+end
+
+#==============================================================================
+Wave 9C: Zero-Bloat, Zero-Drift Self-Discovery (`Api.lab`)
+==============================================================================#
+
+struct LabEntry
+    name::Symbol
+    bucket::Symbol
+    kind::Symbol
+    signatures::Vector{String}
+    summary::String
+    doc::String
+    recipe::String
+    gotcha::String
+    tags::Vector{String}
+end
+
+const _LAB_BUCKETS = (:code, :perf, :branch, :oracle, :lab)
+
+const _LAB_BUCKET_TITLES = Dict{Symbol, String}(
+    :code   => "Pharos code graph, AST/callers/impact, dupes & atomic edits",
+    :perf   => "Benchmarks, allocations, IR/effects/LLVM certifier & X-Ray",
+    :branch => "Counterfactual HAMT branches & structural CoW checkpoints",
+    :oracle => "Execution contexts, reference oracles, sandboxes & reloads",
+    :lab    => "Pins, mmap, background jobs, promoted tools & session utilities",
+)
+
+const _LAB_FLAGSHIPS = Dict{Symbol, Vector{Symbol}}(
+    :code   => [:definitions, :callers, :pharos_impact, :dupes, :patch_file],
+    :perf   => [:bench_compare, :alloc_breakdown, :inspect_ir, :certify_kernel, :xray],
+    :branch => [:branch!, :counterfactual_eval, :diff_branch, :merge_branch!, :checkpoint!],
+    :oracle => [:context!, :reference!, :with_reference, :sandbox_eval, :pkg_test],
+    :lab    => [:pin, :bind_mmap, :spawn_job, :poll_job, :promote, :version],
+)
+
+const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
+    # :code
+    :Pharos => :code, :codegraph => :code, :codegraph! => :code, :use_codegraph! => :code,
+    :codegraphs => :code, :refresh! => :code, :definitions => :code, :callers => :code,
+    :locate => :code, :references => :code, :grep_defs => :code, :audit_structs => :code,
+    :find_duplicates => :code, :dupes => :code, :fields => :code, :callgraph => :code,
+    :pharos_impact => :code, :format_impact => :code, :find_callers_across => :code,
+    :check_files => :code, :patch_file => :code, :summary => :code,
+    # :perf
+    :bench => :perf, :bench_compare => :perf, Symbol("@bench") => :perf,
+    Symbol("@alloc_barrier") => :perf, :alloc_breakdown => :perf,
+    :warntype_summary => :perf, :warntype_summary_call => :perf,
+    :inspect_ir => :perf, :inspect_ircode => :perf, :inspect_effects => :perf,
+    :certify_kernel => :perf, :xray => :perf, :costs => :perf,
+    :set_blas_threads! => :perf, :get_blas_threads => :perf,
+    :fitness_report => :perf, :telemetry_path => :perf, :safe_summarysize => :perf,
+    # :branch
+    :branch! => :branch, :branches => :branch, :active_branch => :branch,
+    :switch_branch! => :branch, :diff_branch => :branch, :counterfactual_eval => :branch,
+    :merge_branch! => :branch, :drop_branch! => :branch,
+    :checkpoint => :branch, :checkpoints => :branch, :forget_checkpoint => :branch,
+    :checkpoint! => :branch, :diff_checkpoint => :branch, :restore_checkpoint! => :branch,
+    :drop_checkpoint! => :branch,
+    # :oracle
+    :context! => :oracle, :reference! => :oracle, :forget_reference! => :oracle,
+    :with_reference => :oracle, :sandbox_eval => :oracle, :pkg_test => :oracle,
+    :eval_isolated => :oracle, :isolate_module => :oracle, :reset_sandbox_module! => :oracle,
+    :sandbox_modules => :oracle, :reinclude_module! => :oracle, :reload_methods! => :oracle,
+    :reset_bindings! => :oracle, :ephemeral! => :oracle, :unephemeral! => :oracle,
+    :ephemerals => :oracle, Symbol("@ephemeral") => :oracle, :stress => :oracle,
+    # :lab
+    :lab => :lab, :help => :lab, :version => :lab, :pin => :lab, :unpin => :lab,
+    :pinned => :lab, :bind_mmap => :lab, :map_budgeted => :lab,
+    :pin_cache! => :lab, :get_cache => :lab, :cache_get! => :lab, :clear_cache! => :lab,
+    :spawn_job => :lab, :poll_job => :lab, :read_job_log => :lab, :kill_job => :lab,
+    :wait_job => :lab, :list_jobs => :lab, :jobs => :lab, :taskinfo => :lab,
+    :promote => :lab, :tools => :lab, :trust => :lab, :output => :lab,
+    :provenance => :lab, :changes => :lab, :reloads => :lab, :revival => :lab,
+    :revival_mode => :lab, :revival_mode! => :lab, :revival_summary_mode => :lab,
+    :revival_summary_mode! => :lab, :materialize_revival! => :lab,
+    :prune_completed_processes! => :lab, :scratch_dir => :lab, :jobs_dir => :lab,
+    :clear_scratch! => :lab, :host_command => :lab, :host_command_poll => :lab,
+    :host_command_wait => :lab, :host_command_cancel => :lab, :host_jobs => :lab,
+    :host_commands => :lab, :fs_digest => :lab, :bash => :lab, :sh_quote => :lab,
+    :sh_timeout => :lab, :read_artifact => :lab, :environment => :lab,
+    :world => :lab, :worldinfo => :lab, :depot_mode => :lab, :enable_shared_depot! => :lab,
+    :serve_unix_socket => :lab, :stop! => :lab, :private_lab_root => :lab,
+    :check_private_isolation => :lab, :configure_private_lab! => :lab,
+    :request_capability => :lab, :host_request => :lab, :runtime => :lab, :rlm => :lab,
+)
+
+const _LAB_DOC_ALIASES = Dict{Symbol, Symbol}(
+    :promote => :promote_tool,
+    :tools => :tool_index,
+    :trust => :trust_request,
+    :environment => :package_environment,
+    :provenance => :binding_provenance,
+    :changes => :changes_since_ack,
+    :bash => :run_bash,
+    :jobs => :task_observations,
+    :taskinfo => :task_observation,
+    :pharos_impact => :impact,
+    :refresh! => :refresh_active_codegraph!,
+)
+
+const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
+    :lab => (
+        "Api.lab() | Api.lab(\"alloc\") | Api.lab(:certify_kernel)",
+        "Never throws on unknown queries; auto-syncs with live Api exports & promoted tools.",
+    ),
+    :use_codegraph! => (
+        "g = Api.use_codegraph!(\"/path/to/repo\")",
+        "Bind external repo root first so parameterless Api.definitions/callers don't default to WORKSPACE_ROOT.",
+    ),
+    :codegraph => (
+        "g = Api.codegraph(\"/path/to/repo\")",
+        "Loads warm disk cache in milliseconds; pass use_cache=false to force a cold rebuild.",
+    ),
+    :definitions => (
+        "Api.definitions(\"fn_name\"; root=\"/path/to/repo\", snippet_lines=8)",
+        "Defaults to exact match; pass match=:substring or use Api.grep_defs(r\"pat\") for regex.",
+    ),
+    :callers => (
+        "Api.callers(\"fn_name\"; root=\"/path/to/repo\")",
+        "Bind external repo with Api.use_codegraph!(path) or pass root=... to query outside workspace.",
+    ),
+    :pharos_impact => (
+        "res = Api.pharos_impact(\"fn_name\"; max_depth=3); println(Api.format_impact(res))",
+        "timeout_s clamps safely at 86400s; pass all=true to avoid default truncation.",
+    ),
+    :dupes => (
+        "Api.dupes(; root=\"/path/to/repo\", min_copies=2)",
+        "Reports both duplicate symbol definitions (including @enum) and identical-file SHA-256 clones.",
+    ),
+    :grep_defs => (
+        "Api.grep_defs(r\"^eval_\"; root=\"/path/to/repo\", exts=(\".jl\", \".rs\"))",
+        "Searches parsed AST definitions across Julia, Rust, Python, and WGSL (not comments/strings).",
+    ),
+    :patch_file => (
+        "Api.patch_file(path, old_exact, new_exact; dry_run=false, check_syntax=true)",
+        "Fails closed if old_exact matches 0 or >1 times; auto-refreshes active Pharos graph on write.",
+    ),
+    :check_files => (
+        "Api.check_files([\"src/a.jl\", \"src/b.jl\"])",
+        "Parses Julia syntax via Meta.parseall and incrementally refreshes those files in Pharos.",
+    ),
+    :bench => (
+        "Api.bench(f, x, y; warmup=2, samples=11)",
+        "Use Api.bench_compare for interleaved A/B timing + semantic parity gating.",
+    ),
+    :bench_compare => (
+        "Api.bench_compare(f_old, f_new, x; samples=21, check_parity=true)",
+        "If f mutates inputs, pass mutate_reset=() -> copyto!(x, x0) so both variants see identical state.",
+    ),
+    :alloc_breakdown => (
+        "Api.alloc_breakdown(f, x; warmup=1)",
+        "Measures post-warmup @allocated via a typed function barrier (zero global-binding noise).",
+    ),
+    :inspect_ir => (
+        "println(Api.inspect_ir(f, (Vector{Float64},); llvm=true).summary)",
+        "Pass llvm=true to certify FP-SIMD, FMA, GC allocs, vector.memcheck, and unverified callees.",
+    ),
+    :certify_kernel => (
+        "Api.certify_kernel(f, (Vector{Float64},), x; allow_any=false, allow_alloc=false, allow_mut=false)",
+        "Argument 2 is a type tuple Tuple{...} or (T1, T2); pass allow_mut=true for in-place kernels.",
+    ),
+    :warntype_summary => (
+        "Api.warntype_summary(f, x)",
+        "Compact Type/Union/Any inference check without dumping 300 lines of raw @code_warntype.",
+    ),
+    :xray => (
+        "Api.xray(call_num)",
+        "Splits compile/GC/run time and shows dispatch/memo/reference traces when run under those contexts.",
+    ),
+    :branch! => (
+        "Api.branch!(:hyp; switch=true)",
+        "O(1) structural fork over Merkle HAMT; Treg Laws 1 & 4 block mutation of protected modules.",
+    ),
+    :counterfactual_eval => (
+        "Api.counterfactual_eval(:hyp, \"x = 42; x + 1\"; keep=false)",
+        "Runs isolated on branch :hyp and restores active branch automatically; keep=false discards :hyp.",
+    ),
+    :merge_branch! => (
+        "Api.merge_branch!(:hyp; dry_run=true)",
+        "Defaults to dry_run=true; inspect conflicts first, then pass dry_run=false to commit explicitly.",
+    ),
+    :checkpoint! => (
+        "Api.checkpoint!(:before_edit)",
+        "In-memory CoW workspace binding snapshot; use Api.restore_checkpoint!(:before_edit) to roll back.",
+    ),
+    :restore_checkpoint! => (
+        "Api.restore_checkpoint!(:before_edit)",
+        "Restores workspace bindings to a named checkpoint; does not revert files on disk.",
+    ),
+    :context! => (
+        "Api.context!(\"traced\")  # or Api.context!(nothing) to clear",
+        "Session default applies from the next call on and is not saved across kernel revival.",
+    ),
+    :reference! => (
+        "Api.reference!(fast_fn, Tuple{Vector{Float64}}, ref_fn)",
+        "Uses a thread-safe OverlayMethodTable (zero global method piracy); activate via context=\"reference\" or Api.with_reference.",
+    ),
+    :with_reference => (
+        "Api.with_reference(fast_fn, x)",
+        "Invokes registered reference overlay for one call without setting a session context.",
+    ),
+    :sandbox_eval => (
+        "Api.sandbox_eval(\"using Test; @test 1+1==2\"; nthreads=1, timeout_s=30.0)",
+        "Runs in a fresh isolated Julia subprocess; pass project=dir to test against a specific Project.toml.",
+    ),
+    :pkg_test => (
+        "Api.pkg_test(\"/path/to/Pkg\"; offline=true, max_threads=1, timeout_s=600)",
+        "Runs Pkg.test() in an isolated bounded subprocess with offline=true by default.",
+    ),
+    :reinclude_module! => (
+        "M = Api.reinclude_module!(\"/path/to/Mod.jl\")",
+        "Loads into a fresh PaletteSandbox_* container so struct redefinitions never clash with Main.",
+    ),
+    :eval_isolated => (
+        "Api.eval_isolated(\"f(x)=x+1\"; entry=:f, args=(41,))",
+        "Uses Base.invokelatest automatically so newly defined methods avoid Julia 1.12 world-age errors.",
+    ),
+    :pin => (
+        "Api.pin(() -> load_data(), :dataset; lazy=true)",
+        "Zero-byte snapshot recipe: skips serializing large data and rebuilds cleanly on revival.",
+    ),
+    :bind_mmap => (
+        "Api.bind_mmap(:W, \"/path/weights.bin\", Float32, (1024, 768))",
+        "Read-only mmap binding survives revival as tiny metadata with zero snapshot bloat.",
+    ),
+    :spawn_job => (
+        "j = Api.spawn_job(`julia -t1 script.jl`; name=\"eval\"); Api.poll_job(j.id)",
+        "Detached background job survives turn timeouts; read logs via Api.read_job_log(j.id; tail_lines=40).",
+    ),
+    :poll_job => (
+        "Api.poll_job(job_id; tail_lines=20)",
+        "Non-blocking status + log tail check; use Api.wait_job(job_id; timeout_s=30) to block boundedly.",
+    ),
+    :promote => (
+        "Api.promote(:my_helper)",
+        "Requires 3 successful calls using current definition and zero captured session globals.",
+    ),
+    :tools => (
+        "Api.tools()",
+        "Lists verified project (.palette/tools) and trusted tools without loading their code until first call.",
+    ),
+    :version => (
+        "Api.version()",
+        "Reports loaded Palette version/HEAD and warns if workspace Palette/src has server-vs-source skew.",
+    ),
+)
+
+const _LAB_SYNONYMS = Dict{String, Vector{String}}(
+    "alloc" => ["alloc", "heap", "gc", "bytes", "zero", "alloc_breakdown", "alloc_barrier", "certify_kernel"],
+    "gc" => ["alloc", "heap", "bytes", "alloc_breakdown", "xray", "costs"],
+    "heap" => ["alloc", "alloc_breakdown", "certify_kernel", "safe_summarysize"],
+    "profile" => ["bench", "bench_compare", "inspect_ir", "warntype_summary", "xray", "costs"],
+    "benchmark" => ["bench", "bench_compare", "alloc_breakdown"],
+    "speed" => ["bench", "bench_compare", "inspect_ir", "certify_kernel", "blas"],
+    "simd" => ["inspect_ir", "certify_kernel", "inspect_ircode", "llvm"],
+    "llvm" => ["inspect_ir", "certify_kernel", "inspect_ircode"],
+    "warntype" => ["warntype_summary", "warntype_summary_call", "inspect_ir", "inspect_ircode"],
+    "type" => ["warntype_summary", "inspect_ir", "inspect_ircode", "audit_structs", "fields"],
+    "effects" => ["inspect_effects", "inspect_ir", "certify_kernel"],
+    "git" => ["branch!", "branches", "diff_branch", "merge_branch!", "checkpoint!", "diff_checkpoint"],
+    "rollback" => ["restore_checkpoint!", "checkpoint!", "branch!", "switch_branch!", "drop_branch!"],
+    "snapshot" => ["checkpoint!", "checkpoints", "restore_checkpoint!", "revival", "pin"],
+    "fork" => ["branch!", "counterfactual_eval", "switch_branch!", "merge_branch!"],
+    "grep" => ["grep_defs", "definitions", "callers", "locate", "references"],
+    "search" => ["grep_defs", "definitions", "callers", "locate", "references", "lab"],
+    "ast" => ["codegraph", "definitions", "callers", "grep_defs", "fields", "callgraph", "pharos_impact"],
+    "impact" => ["pharos_impact", "format_impact", "callers", "find_callers_across", "callgraph"],
+    "duplicate" => ["dupes", "find_duplicates"],
+    "bloat" => ["dupes", "find_duplicates", "audit_structs"],
+    "edit" => ["patch_file", "check_files"],
+    "syntax" => ["check_files", "patch_file"],
+    "reload" => ["reinclude_module!", "reload_methods!", "isolate_module", "reset_bindings!", "reloads"],
+    "worldage" => ["eval_isolated", "reinclude_module!", "isolate_module"],
+    "test" => ["pkg_test", "sandbox_eval", "certify_kernel", "reference!", "with_reference", "stress"],
+    "oracle" => ["reference!", "with_reference", "forget_reference!", "context!", "sandbox_eval"],
+    "background" => ["spawn_job", "poll_job", "read_job_log", "wait_job", "kill_job", "list_jobs", "host_command"],
+    "async" => ["spawn_job", "poll_job", "jobs", "taskinfo", "host_command"],
+    "job" => ["spawn_job", "poll_job", "read_job_log", "wait_job", "kill_job", "list_jobs", "jobs", "host_jobs"],
+    "memory" => ["bind_mmap", "ephemeral!", "pin", "safe_summarysize", "alloc_breakdown", "clear_cache!"],
+    "rss" => ["bind_mmap", "ephemeral!", "pin", "safe_summarysize", "prune_completed_processes!"],
+    "cache" => ["pin_cache!", "get_cache", "cache_get!", "clear_cache!", "codegraph"],
+    "thread" => ["set_blas_threads!", "get_blas_threads", "sandbox_eval", "pkg_test"],
+    "blas" => ["set_blas_threads!", "get_blas_threads"],
+    "shell" => ["bash", "sh_quote", "sh_timeout", "host_command", "stress"],
+    "discover" => ["lab", "help", "tools", "version", "worldinfo"],
+    "help" => ["lab", "help", "version"],
+)
+
+const _LAB_INDEX_CACHE = Ref{Tuple{UInt, Int, String, Vector{LabEntry}}}((UInt(0), -1, "", LabEntry[]))
+
+function _clear_lab_cache!()
+    _LAB_INDEX_CACHE[] = (UInt(0), -1, "", LabEntry[])
+    return nothing
+end
+
+function _lab_extract_doc_from(mod::Module, sym::Symbol)::String
+    meta = try
+        Base.Docs.meta(mod)
+    catch
+        return ""
+    end
+    md = get(meta, Base.Docs.Binding(mod, sym), nothing)
+    md === nothing && return ""
+    parts = String[]
+    for sig in md.order
+        d = get(md.docs, sig, nothing)
+        d === nothing && continue
+        buf = IOBuffer()
+        for t in d.text
+            print(buf, t)
+        end
+        s = strip(String(take!(buf)))
+        isempty(s) || push!(parts, s)
+    end
+    return strip(join(parts, "\n\n"))
+end
+
+function _lab_docstring(sym::Symbol)::String
+    alias = get(_LAB_DOC_ALIASES, sym, sym)
+    for (mod, s) in ((Api, sym), (Palette, sym), (Palette, alias), (Pharos, sym), (Pharos, alias))
+        isdefined(mod, s) || continue
+        d = _lab_extract_doc_from(mod, s)
+        isempty(d) || return d
+    end
+    return ""
+end
+
+function _lab_first_summary(doc::String, sym::Symbol, kind::Symbol)::String
+    if !isempty(doc)
+        # Skip leading indented signature block lines (`    foo(x) -> ...`) to find first prose line
+        lines = split(doc, '\n')
+        in_sig = true
+        for raw in lines
+            ln = strip(raw)
+            if isempty(ln)
+                in_sig = false
+                continue
+            end
+            if in_sig && (startswith(raw, "    ") || startswith(raw, "\t"))
+                continue
+            end
+            in_sig = false
+            startswith(ln, "```") && continue
+            s = replace(ln, r"\s+" => " ")
+            return length(s) > 100 ? first(s, 97) * "..." : s
+        end
+    end
+    kind === :module && return "Palette submodule Api.$(sym)."
+    kind === :macro && return "Palette macro $(sym)."
+    kind === :tool && return "Promoted workspace/trusted tool."
+    return "Live Palette Api.$(sym) helper."
+end
+
+function _lab_clean_method_sig(m::Method, sym::Symbol)::String
+    raw = sprint(show, m)
+    at_idx = findlast(" @ ", raw)
+    head = at_idx === nothing ? raw : raw[1:first(at_idx)-1]
+    in_idx = findlast(" in ", head)
+    head = in_idx === nothing ? head : head[1:first(in_idx)-1]
+    head = replace(head, "Palette.Pharos." => "Pharos.", "Palette.Api." => "Api.", "Palette." => "")
+    s = strip(head)
+    return startswith(s, string(sym)) ? "Api." * s : s
+end
+
+function _lab_signatures(sym::Symbol, @nospecialize(val))::Vector{String}
+    s = string(sym)
+    if val isa Module
+        return String["module Api.$s"]
+    elseif startswith(s, "@")
+        return String["$s expr  (or Api.$s)"]
+    elseif val isa Function
+        sigs = String[]
+        for m in methods(val)
+            sig = _lab_clean_method_sig(m, sym)
+            sig in sigs || push!(sigs, sig)
+            length(sigs) >= 4 && break
+        end
+        return isempty(sigs) ? String["Api.$s(...)"] : sigs
+    end
+    return String["Api.$s"]
+end
+
+function _lab_classify_bucket(sym::Symbol, doc::String)::Symbol
+    curated = get(_LAB_CURATED_BUCKETS, sym, nothing)
+    curated !== nothing && return curated
+    name = lowercase(string(sym))
+    if occursin(r"(?:codegraph|pharos|definition|caller|locate|grep_def|audit_struct|duplicate|dupe|callgraph|impact|check_file|patch_file|field)", name)
+        return :code
+    elseif occursin(r"(?:bench|alloc|inspect_ir|inspect_effect|certify|warntype|xray|cost|blas|fitness|telemetry|profile|simd)", name)
+        return :perf
+    elseif occursin(r"(?:branch|counterfactual|checkpoint)", name)
+        return :branch
+    elseif occursin(r"(?:context|reference|sandbox|pkg_test|eval_isolated|isolate_module|reinclude|reload_method|reset_binding|ephemeral|stress)", name)
+        return :oracle
+    end
+    ldoc = lowercase(doc)
+    occursin("pharos", ldoc) && return :code
+    occursin("benchmark", ldoc) && return :perf
+    occursin("counterfactual", ldoc) && return :branch
+    return :lab
+end
+
+function _lab_index()::Vector{LabEntry}
+    w = Base.get_world_counter()
+    ntools = length(TOOL_STUBS)
+    ws = WORKSPACE_ROOT[]
+    cached = _LAB_INDEX_CACHE[]
+    if cached[1] == w && cached[2] == ntools && cached[3] == ws && !isempty(cached[4])
+        return cached[4]
+    end
+    entries = LabEntry[]
+    seen = Set{Symbol}()
+    for sym in sort!(collect(names(Api; all=true, imported=false)))
+        s = string(sym)
+        (sym === :Api || sym === :Palette || sym === :eval || sym === :include) && continue
+        startswith(s, '#') && continue
+        isdefined(Api, sym) || continue
+        val = getfield(Api, sym)
+        (val isa Function || val isa Module) || continue
+        push!(seen, sym)
+        kind = val isa Module ? :module : (startswith(s, "@") ? :macro : :function)
+        doc = _lab_docstring(sym)
+        bucket = _lab_classify_bucket(sym, doc)
+        sigs = _lab_signatures(sym, val)
+        summary = _lab_first_summary(doc, sym, kind)
+        rec, got = get(_LAB_RECIPES, sym, ("", ""))
+        tags = String[string(bucket), lowercase(s)]
+        push!(entries, LabEntry(sym, bucket, kind, sigs, summary, doc, rec, got, tags))
+    end
+    # Also surface verified promoted/trusted workspace tools automatically
+    tidx = try
+        tool_index()
+    catch
+        Dict{String, Dict{String, Any}}()
+    end
+    for tname in sort!(collect(keys(tidx)))
+        info = tidx[tname]
+        get(info, "verified", false) === true || continue
+        sym = Symbol(tname)
+        sym in seen && continue
+        push!(seen, sym)
+        doc = String(something(get(info, "doc", ""), ""))
+        sigs_raw = get(info, "signatures", nothing)
+        sigs = sigs_raw isa AbstractVector ? String[string(x) for x in sigs_raw] : String["$(tname)(...)"]
+        summary = _lab_first_summary(doc, sym, :tool)
+        stage = String(get(info, "stage", "project"))
+        push!(entries, LabEntry(sym, :lab, :tool, sigs, "[$stage tool] $summary", doc, "", "", String["lab", "tool", stage, lowercase(tname)]))
+    end
+    sort!(entries; by = e -> string(e.name))
+    _LAB_INDEX_CACHE[] = (w, ntools, ws, entries)
+    return entries
+end
+
+function _lab_edit_distance(a::AbstractString, b::AbstractString; max_dist::Int=2)::Int
+    ca = collect(a)
+    cb = collect(b)
+    na = length(ca)
+    nb = length(cb)
+    abs(na - nb) > max_dist && return max_dist + 1
+    na == 0 && return nb
+    nb == 0 && return na
+    prev2 = Vector{Int}(undef, nb + 1)
+    prev1 = collect(0:nb)
+    curr = Vector{Int}(undef, nb + 1)
+    for i in 1:na
+        curr[1] = i
+        row_min = i
+        for j in 1:nb
+            cost = ca[i] == cb[j] ? 0 : 1
+            v = min(prev1[j + 1] + 1, curr[j] + 1, prev1[j] + cost)
+            if i > 1 && j > 1 && ca[i] == cb[j - 1] && ca[i - 1] == cb[j]
+                v = min(v, prev2[j - 1] + 1)
+            end
+            curr[j + 1] = v
+            v < row_min && (row_min = v)
+        end
+        row_min > max_dist && return max_dist + 1
+        prev2, prev1, curr = prev1, curr, prev2
+    end
+    return prev1[nb + 1]
+end
+
+function _lab_is_subseq(needle::AbstractString, hay::AbstractString)::Bool
+    isempty(needle) && return false
+    i = firstindex(needle)
+    for c in hay
+        if c == needle[i]
+            i = nextind(needle, i)
+            i > lastindex(needle) && return true
+        end
+    end
+    return false
+end
+
+function _lab_closest_api_symbol(raw::AbstractString; max_dist::Int=2)::Union{Nothing, Symbol}
+    q = lowercase(strip(String(raw)))
+    isempty(q) && return nothing
+    best_sym = nothing
+    best_dist = max_dist + 1
+    for e in _lab_index()
+        e.kind === :tool && continue
+        cand = lowercase(string(e.name))
+        d = _lab_edit_distance(q, cand; max_dist=max_dist)
+        if d < best_dist || (d == best_dist && best_sym !== nothing && string(e.name) < string(best_sym))
+            best_dist = d
+            best_sym = e.name
+        end
+    end
+    if best_sym === nothing && length(q) >= 4
+        for e in _lab_index()
+            e.kind === :tool && continue
+            cand = lowercase(string(e.name))
+            if startswith(cand, q) || startswith(q, cand)
+                best_sym = e.name
+                break
+            end
+        end
+    end
+    return best_sym
+end
+
+function _lab_pocket_card(entries::Vector{LabEntry})::String
+    by_bucket = Dict{Symbol, Vector{LabEntry}}(b => LabEntry[] for b in _LAB_BUCKETS)
+    for e in entries
+        push!(get!(by_bucket, e.bucket, LabEntry[]), e)
+    end
+    lines = String[
+        "Palette Lab — $(length(entries)) live tools (Api.lab(:bucket) | Api.lab(\"query\") | Api.lab(:tool))"
+    ]
+    for b in _LAB_BUCKETS
+        all_b = by_bucket[b]
+        present = Set{Symbol}(e.name for e in all_b)
+        shown = Symbol[s for s in get(_LAB_FLAGSHIPS, b, Symbol[]) if s in present]
+        for e in all_b
+            length(shown) >= 5 && break
+            e.name in shown || push!(shown, e.name)
+        end
+        extra = max(0, length(all_b) - length(shown))
+        extra_str = extra > 0 ? " (+$extra more)" : ""
+        push!(lines, "  " * rpad(":$b", 8) * " " * join(string.(shown), ", ") * extra_str)
+    end
+    push!(lines, "Quick recipes:")
+    push!(lines, "  Api.use_codegraph!(\"/path/to/repo\"); Api.definitions(\"foo\"; snippet_lines=8)")
+    push!(lines, "  Api.bench_compare(f_old, f_new, args...; check_parity=true)")
+    push!(lines, "  Api.certify_kernel(f, (T,), x; allow_alloc=false)")
+    push!(lines, "  Api.counterfactual_eval(:hyp, \"code\"; keep=false)")
+    push!(lines, "  Api.sandbox_eval(\"using Test; @test 1+1==2\"; nthreads=1, timeout_s=30.0)")
+    return join(lines, "\n")
+end
+
+function _lab_bucket_card(bucket::Symbol, entries::Vector{LabEntry})::String
+    items = [e for e in entries if e.bucket === bucket]
+    title = get(_LAB_BUCKET_TITLES, bucket, "")
+    lines = String["Palette Lab [:$bucket] ($(length(items)) tools) — $title"]
+    for e in items
+        prefix = e.kind === :macro ? "" : (e.kind === :tool ? "" : "Api.")
+        push!(lines, "  " * rpad(prefix * string(e.name), 28) * " " * e.summary)
+    end
+    push!(lines, "Run Api.lab(:name) for live signature, recipe & gotchas.")
+    return join(lines, "\n")
+end
+
+function _lab_tool_card(e::LabEntry)::String
+    prefix = e.kind === :macro ? "" : (e.kind === :tool ? "" : "Api.")
+    lines = String["$(prefix)$(e.name)  [:$(e.bucket)]"]
+    push!(lines, "Signatures:")
+    for sig in e.signatures
+        push!(lines, "  $sig")
+    end
+    if !isempty(e.doc)
+        doc_lines = String[rstrip(String(ln)) for ln in split(e.doc, '\n')]
+        capped = length(doc_lines) > 12 ? vcat(doc_lines[1:12], ["..."]) : doc_lines
+        push!(lines, "Doc:")
+        for ln in capped
+            push!(lines, "  $ln")
+        end
+    else
+        push!(lines, "Summary: $(e.summary)")
+    end
+    isempty(e.recipe) || push!(lines, "Recipe: $(e.recipe)")
+    isempty(e.gotcha) || push!(lines, "Gotcha: $(e.gotcha)")
+    return join(lines, "\n")
+end
+
+function _lab_score_entry(e::LabEntry, q_norm::String, tokens::Vector{String}, expanded::Set{String})::Int
+    lname = lowercase(string(e.name))
+    bare = startswith(lname, "@") ? lname[2:end] : lname
+    score = 0
+    if q_norm == lname || q_norm == bare
+        score += 100
+    elseif startswith(lname, q_norm) || startswith(bare, q_norm)
+        score += 60
+    elseif occursin(q_norm, lname)
+        score += 40
+    else
+        max_d = length(q_norm) >= 6 ? 2 : 1
+        if length(q_norm) >= 3 && (_lab_edit_distance(q_norm, lname; max_dist=max_d) <= max_d ||
+                                   _lab_edit_distance(q_norm, bare; max_dist=max_d) <= max_d ||
+                                   (length(q_norm) >= 4 && _lab_is_subseq(q_norm, lname)))
+            score += 25
+        end
+    end
+    for tok in tokens
+        tok == lname || tok == bare ? (score += 50) :
+        startswith(lname, tok) ? (score += 30) :
+        occursin(tok, lname) ? (score += 20) : nothing
+    end
+    for syn in expanded
+        if syn == lname || syn == bare || occursin(syn, lname) || syn in e.tags
+            score += 15
+        end
+    end
+    lsum = lowercase(e.summary)
+    ldoc = lowercase(e.doc)
+    lrec = lowercase(e.recipe)
+    for tok in tokens
+        (occursin(tok, lsum) || occursin(tok, lrec)) && (score += 10)
+        occursin(tok, ldoc) && (score += 6)
+    end
+    return score
+end
+
+function _lab_search(query::AbstractString, entries::Vector{LabEntry}; limit::Int=8, header::Union{Nothing, String}=nothing)::String
+    limit = max(1, limit)
+    q_clean = strip(String(query))
+    isempty(q_clean) && return _lab_pocket_card(entries)
+    q_norm = lowercase(replace(q_clean, r"^(?:api|palette|pharos)\."i => ""))
+    if startswith(q_norm, ":") && length(q_norm) > 1
+        bsym = Symbol(q_norm[2:end])
+        bsym in _LAB_BUCKETS && return _lab_bucket_card(bsym, entries)
+    end
+    raw_tokens = [String(m.match) for m in eachmatch(r"[a-z0-9_!@]+", q_norm)]
+    tokens = unique!(filter(t -> length(t) >= 2, raw_tokens))
+    isempty(tokens) && (tokens = String[q_norm])
+    expanded = Set{String}()
+    for tok in tokens
+        for (k, syns) in _LAB_SYNONYMS
+            if tok == k || (length(tok) >= 4 && startswith(k, tok))
+                for s in syns
+                    push!(expanded, s)
+                end
+            end
+        end
+    end
+    scored = Tuple{Int, LabEntry}[]
+    for e in entries
+        sc = _lab_score_entry(e, q_norm, tokens, expanded)
+        sc > 0 && push!(scored, (sc, e))
+    end
+    sort!(scored; by = x -> (-x[1], string(x[2].name)))
+    if isempty(scored)
+        return "No live Palette tools matched $(repr(String(query))). Try Api.lab() to browse all 5 buckets (:code, :perf, :branch, :oracle, :lab)."
+    end
+    top = scored[1:min(limit, length(scored))]
+    lines = String[
+        header === nothing ?
+            "Palette Lab search $(repr(String(query))) ($(length(top)) of $(length(scored)) matches):" :
+            header
+    ]
+    for (_, e) in top
+        prefix = e.kind === :macro ? "" : (e.kind === :tool ? "" : "Api.")
+        push!(lines, "  " * rpad(prefix * string(e.name), 26) * " [:$(e.bucket)] " * e.summary)
+    end
+    push!(lines, "Run Api.lab(:name) for signature, recipe & gotchas.")
+    return join(lines, "\n")
+end
+
+"""
+    Api.lab() -> String
+    Api.lab(:code | :perf | :branch | :oracle | :lab) -> String
+    Api.lab("query"; limit=8) -> String
+    Api.lab(:tool) / Api.lab(Api.tool) -> String
+
+Zero-drift live discovery engine over every `Api` export and verified project/trusted tool:
+- `Api.lab()` returns a compact 12-line pocket card grouped into 5 intent buckets.
+- `Api.lab(:bucket)` lists all live tools in that bucket.
+- `Api.lab("query")` runs deterministic fuzzy + synonym search (never throws).
+- `Api.lab(:tool)` prints live method signatures, docstring, copy-paste recipe & gotchas.
+"""
+function lab(query::Union{Nothing, Symbol, AbstractString, Function, Module}=nothing; limit::Int=8)::String
+    entries = _lab_index()
+    query === nothing && return _lab_pocket_card(entries)
+    if query isa Function
+        nm = nameof(query)
+        idx = findfirst(e -> e.name === nm, entries)
+        idx !== nothing && return _lab_tool_card(entries[idx])
+        return lab(nm; limit)
+    elseif query isa Module
+        return lab(nameof(query); limit)
+    elseif query isa Symbol
+        query in _LAB_BUCKETS && return _lab_bucket_card(query, entries)
+        idx = findfirst(e -> e.name === query, entries)
+        if idx === nothing
+            lq = lowercase(string(query))
+            idx = findfirst(e -> lowercase(string(e.name)) == lq || lowercase(string(e.name)) == "@" * lq, entries)
+        end
+        idx !== nothing && return _lab_tool_card(entries[idx])
+        return _lab_search(string(query), entries; limit, header="No exact tool :$query — closest live matches:")
+    else
+        return _lab_search(String(query), entries; limit)
+    end
 end
