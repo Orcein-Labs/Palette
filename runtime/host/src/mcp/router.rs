@@ -29,6 +29,8 @@ use super::{atomic_json, lineage, py_json_loads, transport, valid_id, Fault};
 use crate::{private_lab, provisioning, sandbox, util};
 
 const FRAME_LIMIT: usize = 1048576;
+const DEFAULT_MAX_LIVE_WORKSPACES: usize = 4;
+const MAX_LIVE_WORKSPACES_CAP: usize = 64;
 const CONTROL_ACTIONS: [&str; 10] =
     ["status", "prepare", "restart", "interrupt", "checkpoints", "restore", "receipts", "generation_status", "activate_generation", "reload_config"];
 const INSTRUCTIONS: &str = "Select a logical workspace for each independent experiment. Omit project_root_id to keep using the legacy workspace; otherwise select a configured ID returned by palette_workspace list. Tool arguments cannot supply filesystem paths. Project-scoped workspaces on the same project root share one durable Julia lineage; thread/open workspaces remain independent. Context keys are supplied by callers, not authenticated thread identities.";
@@ -326,6 +328,24 @@ fn patch_roots_disjoint_from_state(state_dir: &Path, patch_roots: &[PathBuf]) ->
     disjoint(patch_roots, &state_artifacts(state_dir), NONE)
 }
 
+/// Parses `PALETTE_MAX_LIVE_WORKSPACES` (default 4), rejecting non-positive or
+/// non-integer values and safely clamping above `MAX_LIVE_WORKSPACES_CAP` (64).
+fn parse_max_live_workspaces(raw: Option<&str>) -> Result<usize, Fault> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_MAX_LIVE_WORKSPACES);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_MAX_LIVE_WORKSPACES);
+    }
+    let parsed: i64 = trimmed.replace('_', "").parse().map_err(|_| Fault::value(format!(
+        "invalid literal for int() with base 10: {}", util::py_repr(&Value::String(raw.to_string())))))?;
+    if parsed < 1 {
+        return Err(Fault::value("Workspace limits must be positive"));
+    }
+    Ok((parsed as u64).min(MAX_LIVE_WORKSPACES_CAP as u64) as usize)
+}
+
 impl Router {
     pub fn new() -> Result<Router, Fault> {
         let (repo, host) = child::repo_and_host().map_err(|e| Fault::new("RuntimeError", e))?;
@@ -351,14 +371,12 @@ impl Router {
             private_lab::enforce_private_isolation(strict).map_err(Fault::permission)?;
         }
         let generations = GenerationStore::new(&root.join("runtime-generations"), &repo, Path::new(&host));
-        let max_live = env("PALETTE_MAX_LIVE_WORKSPACES").unwrap_or_else(|| "4".into());
-        let max_live: i64 = max_live.trim().replace('_', "").parse().map_err(|_| Fault::value(format!(
-            "invalid literal for int() with base 10: {}", util::py_repr(&Value::String(max_live.clone())))))?;
+        let max_live = parse_max_live_workspaces(env("PALETTE_MAX_LIVE_WORKSPACES").as_deref())?;
         let idle = env("PALETTE_WORKSPACE_IDLE_SECONDS").unwrap_or_else(|| "900".into());
         let idle: f64 = idle.trim().parse().map_err(|_| Fault::value(format!(
             "could not convert string to float: {}", util::py_repr(&Value::String(idle.clone())))))?;
         let limits = transport::turn_limits(&env).map_err(Fault::value)?;
-        if max_live < 1 || idle <= 0.0 {
+        if idle <= 0.0 {
             return Err(Fault::value("Workspace limits must be positive"));
         }
         let config = Arc::new(ConfigSnapshot::load(1, &env)?);
@@ -370,7 +388,7 @@ impl Router {
         let mut router = Router {
             repo, base, legacy, legacy_receipts, root, generations,
             generation_lock: Mutex::new(()),
-            max_live: max_live as usize,
+            max_live,
             idle: Duration::try_from_secs_f64(idle).unwrap_or(Duration::MAX),
             limits,
             project_roots: BTreeMap::new(),
@@ -831,7 +849,14 @@ impl Router {
         if action == "create" {
             let scope = args.get("scope").and_then(Value::as_str).unwrap_or("thread").to_string();
             if scope == "thread" && !has_context {
-                return Err(Fault::value("Thread scope requires context_id (a routing key, not authenticated identity)"));
+                let reason = if args.contains_key("scope") {
+                    "scope=\"thread\" requires"
+                } else {
+                    "omitted scope defaults to \"thread\", which requires"
+                };
+                return Err(Fault::value(format!(
+                    "Thread scope requires context_id (a routing key, not authenticated identity): {reason} passing \"context_id\": \"<unique-key>\" on palette_workspace(action=\"create\", scope=\"thread\", context_id=\"...\"), or pass \"scope\": \"open\" (for explicit workspace_id routing without context_id) or \"scope\": \"project\"."
+                )));
             }
             let depot_mode = match args.get("depot_mode").and_then(Value::as_str) {
                 None | Some("isolated") => None,
@@ -916,30 +941,46 @@ impl Router {
         }
         if action == "list" {
             let reg = self.read_registry_snapshot()?;
-            let (live_by_state, live_count) = {
+            let (live_by_state, live_count, idle_count, busy_count) = {
                 let children = lock(&self.children);
-                let mut by_state: HashMap<PathBuf, u64> = HashMap::new();
+                let mut by_state: HashMap<PathBuf, (u64, bool)> = HashMap::new();
                 let mut count = 0usize;
+                let mut busy_total = 0usize;
                 for w in children.map.values() {
                     if w.alive() {
                         count += 1;
-                        let idle_secs = lock(&w.last_used).elapsed().as_secs();
+                        let is_busy = w.call.try_lock().is_err();
+                        if is_busy {
+                            busy_total += 1;
+                        }
+                        let age_secs = if is_busy {
+                            0
+                        } else {
+                            lock(&w.last_used).elapsed().as_secs()
+                        };
                         let state_key = util::resolve(&w.workspace_state_dir);
                         by_state
                             .entry(state_key)
-                            .and_modify(|prev| *prev = (*prev).min(idle_secs))
-                            .or_insert(idle_secs);
+                            .and_modify(|(prev_age, prev_busy)| {
+                                *prev_age = (*prev_age).min(age_secs);
+                                *prev_busy = *prev_busy || is_busy;
+                            })
+                            .or_insert((age_secs, is_busy));
                     }
                 }
-                (by_state, count)
+                (by_state, count, count.saturating_sub(busy_total), busy_total)
             };
             let attach_live = |entry: &mut Map<String, Value>| {
                 let state_key = util::resolve(Path::new(text(entry, "state_dir")));
-                if let Some(&idle_secs) = live_by_state.get(&state_key) {
+                if let Some(&(age_secs, is_busy)) = live_by_state.get(&state_key) {
                     entry.insert("live".into(), json!(true));
-                    entry.insert("idle_seconds".into(), json!(idle_secs));
+                    entry.insert("busy".into(), json!(is_busy));
+                    entry.insert("last_active_age_s".into(), json!(age_secs));
+                    entry.insert("idle_seconds".into(), json!(age_secs));
                 } else {
                     entry.insert("live".into(), json!(false));
+                    entry.insert("busy".into(), json!(false));
+                    entry.insert("last_active_age_s".into(), Value::Null);
                     entry.insert("idle_seconds".into(), Value::Null);
                 }
             };
@@ -971,6 +1012,8 @@ impl Router {
             let mut listing = json!({
                 "workspaces": workspaces,
                 "live_count": live_count,
+                "idle_count": idle_count,
+                "busy_count": busy_count,
                 "live_limit": self.max_live,
                 "available_project_roots": roots,
                 "identity": "caller-supplied context routing; not authentication",
@@ -990,7 +1033,9 @@ impl Router {
             let scope = entry.get("scope").and_then(Value::as_str).unwrap_or("");
             if !has_context {
                 if scope != "open" {
-                    return Err(Fault::value("Attach requires context_id and workspace_id"));
+                    return Err(Fault::value(
+                        "Attach requires context_id and workspace_id for non-open scopes (pass \"context_id\": \"<key>\" to bind this route, or use scope=\"open\" for context-free workspaces)"
+                    ));
                 }
                 self.with_registry(|reg| {
                     reg["active"][""] = entry["workspace_id"].clone();
@@ -1172,6 +1217,7 @@ impl Worker {
             lock(&r.children).starting.remove(&self.key);
             started?;
         }
+        *lock(&self.last_used) = Instant::now();
         let result = self.exchange(r, &mut frames, "tools/call", json!({"name": name, "arguments": args}));
         if result.is_err() {
             self.stop_proc(r);
@@ -1465,7 +1511,8 @@ fn tools(limits: (f64, f64)) -> Value {
     control["properties"]["mode"] = palette["properties"]["mode"].clone();
     control["properties"]["generation_id"] = json!({"type": "string", "maxLength": 64});
     let workspace = json!({"type": "object", "properties": {
-        "action": {"enum": ["create", "attach", "list", "status", "close"]}, "scope": {"enum": ["thread", "project", "open"]},
+        "action": {"enum": ["create", "attach", "list", "status", "close"]},
+        "scope": {"enum": ["thread", "project", "open"], "description": "Workspace visibility scope (defaults to 'thread'). 'thread' isolates by context_id and requires passing context_id on create/attach/palette calls; 'open' allows explicit workspace_id routing without context_id; 'project' shares one durable lineage across aliases of the same project_root_id."},
         "attach": {"type": "boolean", "description": "On create (default true), bind context_id as the default route for this workspace; explicit attach=true without context_id auto-binds the open route for scope='open', or emits a warning for non-open scopes and leaves the default route unchanged."}, "project_root_id": {"type": "string", "maxLength": 64},
         "depot_mode": {"enum": ["isolated", "shared_readonly"], "description": "isolated (default) uses only the workspace depot; shared_readonly appends the user's standard ~/.julia depot read-only behind the workspace depot to reuse precompiled caches."},
         "blas_threads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional OpenBLAS/BLAS thread count applied automatically on kernel boot and revival (e.g. 1 for deterministic CPU benchmarks)."},
@@ -1475,7 +1522,7 @@ fn tools(limits: (f64, f64)) -> Value {
     let tools = [
         ("palette", format!("Persistent Julia world. mode selects operator or sandbox for this workspace; omitted mode uses the active config default. source is transport-safe opaque Julia text; legacy code remains accepted. Explicit workspace_id wins over context_id's active workspace. Without either, uses the shared legacy world. context_id is a caller-chosen routing key, not verified identity. Files may remain shared. Quiet/full projection, payload and scratch retain their existing semantics. {}", transport::PALETTE_GUIDE), palette),
         ("palette_control", format!("Status, offline preparation, config reload or restart of exactly the selected workspace. Status distinguishes the running session snapshot from pending config. Reload keeps live sessions on their captured config; new sessions use the published revision. Missing routing fields select the shared legacy world. restore=false retires that world's snapshot and keeps its checkpoints. {}", transport::CONTROL_GUIDE), control),
-        ("palette_workspace", "Create/attach/list/status/close thread, project or explicitly open worlds. On create, project_root_id selects a host-configured project directory; omit it for the legacy workspace. Paths are never accepted from tool arguments. Project-scoped aliases selecting the same root share one durable Julia lineage; thread/open worlds remain independent. Thread scope compares supplied context IDs; it does not authenticate callers. Close retains snapshots. Live worlds are limited; idle ones are stopped on subsequent calls.".into(), workspace),
+        ("palette_workspace", "Create/attach/list/status/close thread (default), project or open worlds. Thread scope (the default when scope is omitted) requires context_id (a caller-chosen routing key, not authenticated identity); use scope='open' for explicit workspace_id routing without context_id. On create, project_root_id selects a host-configured project directory; omit it for the legacy workspace. Paths are never accepted from tool arguments. Project-scoped aliases selecting the same root share one durable Julia lineage; thread/open worlds remain independent. Close retains snapshots. Live slots default to 4 (PALETTE_MAX_LIVE_WORKSPACES); when full, the least-recently-used idle workspace is checkpointed and evicted automatically (active turns are never evicted), and action='list' reports live, busy, and last_active_age_s telemetry.".into(), workspace),
         ("palette_patch", "Read bounded target files, prepare, inspect or apply exact file replacements in a host-configured target. Application requires explicit user approval through supported client elicitation or the local administrator CLI. No argument grants authority. Before hashes and expiry are rechecked. Multi-file application is not atomic; use a quiescent target.".into(), patch_schema()),
     ];
     Value::Array(tools.into_iter().map(|(name, description, mut schema)| {
@@ -3058,5 +3105,174 @@ mod tests {
             assert_eq!(r.workspace_control(&obj(json!({"action": "close", "workspace_id": wid, "context_id": "ctx-other"}))).unwrap_err().kind, "PermissionError");
             assert_eq!(r.workspace_control(&obj(json!({"action": "attach", "workspace_id": wid, "context_id": "ctx-other"}))).unwrap_err().kind, "PermissionError");
         }
+    }
+
+    #[test]
+    fn w8b_max_live_workspaces_parsing_and_clamping() {
+        assert_eq!(parse_max_live_workspaces(None).unwrap(), 4);
+        assert_eq!(parse_max_live_workspaces(Some("")).unwrap(), 4);
+        assert_eq!(parse_max_live_workspaces(Some("  ")).unwrap(), 4);
+        assert_eq!(parse_max_live_workspaces(Some("1")).unwrap(), 1);
+        assert_eq!(parse_max_live_workspaces(Some(" 8 ")).unwrap(), 8);
+        assert_eq!(parse_max_live_workspaces(Some("1_6")).unwrap(), 16);
+        assert_eq!(parse_max_live_workspaces(Some("64")).unwrap(), 64);
+        assert_eq!(parse_max_live_workspaces(Some("9999")).unwrap(), MAX_LIVE_WORKSPACES_CAP);
+
+        assert_eq!(parse_max_live_workspaces(Some("0")).unwrap_err().message, "Workspace limits must be positive");
+        assert_eq!(parse_max_live_workspaces(Some("-5")).unwrap_err().message, "Workspace limits must be positive");
+        assert!(parse_max_live_workspaces(Some("not-an-int")).unwrap_err().message.contains("invalid literal for int()"));
+    }
+
+    #[test]
+    fn w8b_workspace_list_exposes_live_busy_and_last_active_age_s() {
+        let (_tmp, r) = router(4);
+        let obj = |v: Value| match v { Value::Object(m) => m, _ => unreachable!() };
+        let w_idle = open_worker(&r, "w8b-idle");
+        let w_busy = open_worker(&r, "w8b-busy");
+        let _w_cold = open_worker(&r, "w8b-cold");
+
+        make_live(&w_idle);
+        make_live(&w_busy);
+        *lock(&w_idle.last_used) = Instant::now() - Duration::from_secs(15);
+        *lock(&w_busy.last_used) = Instant::now() - Duration::from_secs(45);
+        let _active_turn = lock(&w_busy.call);
+
+        let listed = r.workspace_control(&obj(json!({"action": "list"}))).unwrap();
+        assert_eq!(listed["live_limit"], json!(4));
+        assert_eq!(listed["live_count"], json!(2));
+        assert_eq!(listed["idle_count"], json!(1));
+        assert_eq!(listed["busy_count"], json!(1));
+
+        let ws = listed["workspaces"].as_array().unwrap();
+        let idle_e = ws.iter().find(|e| e["workspace_id"] == "w8b-idle").unwrap();
+        assert_eq!(idle_e["live"], json!(true));
+        assert_eq!(idle_e["busy"], json!(false));
+        assert!(idle_e["last_active_age_s"].as_u64().unwrap() >= 15);
+        assert_eq!(idle_e["idle_seconds"], idle_e["last_active_age_s"]);
+
+        let busy_e = ws.iter().find(|e| e["workspace_id"] == "w8b-busy").unwrap();
+        assert_eq!(busy_e["live"], json!(true));
+        assert_eq!(busy_e["busy"], json!(true));
+        assert_eq!(busy_e["last_active_age_s"], json!(0));
+        assert_eq!(busy_e["idle_seconds"], json!(0));
+
+        let cold_e = ws.iter().find(|e| e["workspace_id"] == "w8b-cold").unwrap();
+        assert_eq!(cold_e["live"], json!(false));
+        assert_eq!(cold_e["busy"], json!(false));
+        assert!(cold_e["last_active_age_s"].is_null());
+        assert!(cold_e["idle_seconds"].is_null());
+
+        drop(_active_turn);
+        w_idle.stop_proc(&r);
+        w_busy.stop_proc(&r);
+    }
+
+    #[test]
+    fn w8b_five_workspaces_idle_lru_eviction_and_busy_protection() {
+        let (_tmp, r) = router(4);
+        let obj = |v: Value| match v { Value::Object(m) => m, _ => unreachable!() };
+        let w1 = open_worker(&r, "swarm-1");
+        let w2 = open_worker(&r, "swarm-2");
+        let w3 = open_worker(&r, "swarm-3");
+        let w4 = open_worker(&r, "swarm-4");
+        let w5 = open_worker(&r, "swarm-5");
+
+        for (i, w) in [&w1, &w2, &w3, &w4].iter().enumerate() {
+            fs::create_dir_all(&w.state_dir).unwrap();
+            fs::write(w.state_dir.join("persisted.txt"), format!("state-{i}")).unwrap();
+            make_live(w);
+        }
+        *lock(&w2.last_used) = Instant::now() - Duration::from_secs(120); // oldest
+        *lock(&w4.last_used) = Instant::now() - Duration::from_secs(90);  // second oldest
+        *lock(&w1.last_used) = Instant::now() - Duration::from_secs(60);
+        *lock(&w3.last_used) = Instant::now() - Duration::from_secs(10);  // newest
+
+        // 5th agent opens cleanly without crashing; w2 (oldest idle) is checkpointed/evicted
+        assert!(w5.reserve_or_evict(&r).unwrap());
+        assert!(!w2.alive(), "oldest idle worker w2 must be evicted");
+        assert!(w1.alive() && w3.alive() && w4.alive(), "other idle workers remain live");
+        assert_eq!(fs::read_to_string(w2.state_dir.join("persisted.txt")).unwrap(), "state-1");
+        lock(&r.children).starting.remove(&w5.key);
+        make_live(&w5);
+        *lock(&w5.last_used) = Instant::now() - Duration::from_secs(5);
+
+        let listed = r.workspace_control(&obj(json!({"action": "list"}))).unwrap();
+        assert_eq!(listed["live_count"], json!(4));
+        assert_eq!(listed["idle_count"], json!(4));
+        assert_eq!(listed["busy_count"], json!(0));
+        let ws = listed["workspaces"].as_array().unwrap();
+        let w2_entry = ws.iter().find(|e| e["workspace_id"] == "swarm-2").unwrap();
+        assert_eq!(w2_entry["live"], json!(false));
+        assert_eq!(w2_entry["busy"], json!(false));
+        assert!(w2_entry["last_active_age_s"].is_null());
+
+        // Busy protection: even if w4 is the oldest live worker, an active turn protects it;
+        // reviving w2 evicts the next-oldest idle worker (w1), never busy w4!
+        let _busy4 = lock(&w4.call);
+        assert!(w2.reserve_or_evict(&r).unwrap());
+        assert!(w4.alive(), "busy worker must NEVER be evicted mid-turn");
+        assert!(!w1.alive(), "next-oldest idle worker w1 should be evicted instead");
+        lock(&r.children).starting.remove(&w2.key);
+        make_live(&w2);
+
+        // When all 4 live workspaces are busy mid-turn, a 5th fails closed with all busy IDs
+        let _busy2 = lock(&w2.call);
+        let _busy3 = lock(&w3.call);
+        let _busy5 = lock(&w5.call);
+        let err = w1.reserve_or_evict(&r).unwrap_err();
+        assert!(err.message.contains("Live workspace limit (4)"), "{}", err.message);
+        for id in ["swarm-2", "swarm-3", "swarm-4", "swarm-5"] {
+            assert!(err.message.contains(id), "missing busy id {id}: {}", err.message);
+        }
+
+        drop(_busy2);
+        drop(_busy3);
+        drop(_busy4);
+        drop(_busy5);
+        for w in [&w2, &w3, &w4, &w5] {
+            w.stop_proc(&r);
+        }
+    }
+
+    #[test]
+    fn w8b_thread_scope_missing_context_id_emits_actionable_guidance() {
+        let (_tmp, r) = router(4);
+        let obj = |v: Value| match v { Value::Object(m) => m, _ => unreachable!() };
+
+        // 1. Omitted scope defaults to "thread" and tells the caller how to pass context_id or use scope="open"
+        let err_default = r.workspace_control(&obj(json!({
+            "action": "create", "workspace_id": "no-ctx-default"
+        }))).unwrap_err();
+        assert_eq!(err_default.kind, "ValueError");
+        assert!(err_default.message.contains("Thread scope requires context_id"));
+        assert!(err_default.message.contains("omitted scope defaults to \"thread\""));
+        assert!(err_default.message.contains("\"context_id\""));
+        assert!(err_default.message.contains("\"scope\": \"open\""));
+
+        // 2. Explicit scope="thread" without context_id also gives actionable guidance
+        let err_explicit = r.workspace_control(&obj(json!({
+            "action": "create", "workspace_id": "no-ctx-explicit", "scope": "thread"
+        }))).unwrap_err();
+        assert_eq!(err_explicit.kind, "ValueError");
+        assert!(err_explicit.message.contains("Thread scope requires context_id"));
+        assert!(err_explicit.message.contains("scope=\"thread\" requires"));
+        assert!(err_explicit.message.contains("\"context_id\""));
+        assert!(err_explicit.message.contains("\"scope\": \"open\""));
+
+        // 3. Tool schema documents scope defaults, LRU eviction, and list telemetry
+        let ws_tool = tools((60.0, 1800.0))
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "palette_workspace")
+            .unwrap()
+            .clone();
+        let desc = ws_tool["description"].as_str().unwrap();
+        assert!(desc.contains("context_id"));
+        assert!(desc.contains("scope='open'"));
+        assert!(desc.contains("last_active_age_s"));
+        let scope_desc = ws_tool["inputSchema"]["properties"]["scope"]["description"].as_str().unwrap();
+        assert!(scope_desc.contains("context_id"));
+        assert!(scope_desc.contains("defaults to 'thread'"));
     }
 }

@@ -4,10 +4,12 @@ using SHA
 
 export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
-       fields, callgraph, impact,
-       Reference, StructFieldInfo
+       fields, callgraph, impact, codegraph, format_impact, find_callers_across, dupes,
+       Reference, StructFieldInfo, DEFAULT_EXCLUDE
 
 const INDEX_CACHE_FORMAT = 3
+
+const DEFAULT_EXCLUDE = String[".git", "depot", ".local"]
 
 const SKIP_DIRS = Set([
     "vendor", "target", "node_modules", "__pycache__", "build", "dist", "_build", "venv",
@@ -143,8 +145,46 @@ _language(path::AbstractString) =
     endswith(path, ".wgsl") ? :wgsl : nothing
 
 function _normroot(root::AbstractString)::String
-    r = rstrip(abspath(root), '/')
+    r = rstrip(abspath(expanduser(String(root))), '/')
     return isempty(r) ? "/" : String(r)
+end
+
+@inline _rethrow_fatal(e) = (e isa InterruptException || e isa OutOfMemoryError) && rethrow(e)
+
+function _validate_target(path::AbstractString)
+    raw = strip(String(path))
+    isempty(raw) && throw(ArgumentError(
+        "Pharos: root path must not be empty. Usage: Pharos.codegraph(dir_or_file) — pass an existing directory or source file (.jl, .py, .rs, .wgsl)."
+    ))
+    abs_p = abspath(expanduser(raw))
+    if !ispath(abs_p)
+        throw(ArgumentError(
+            "Pharos: path does not exist: $(raw) (resolved: $(abs_p)). Usage: Pharos.codegraph(dir_or_file) — pass an existing repository directory or source file (.jl, .py, .rs, .wgsl)."
+        ))
+    end
+    if isfile(abs_p)
+        _language(abs_p) === nothing && throw(ArgumentError(
+            "Pharos: unsupported file extension for single-file indexing: $(abs_p) (supported: .jl, .py, .rs, .wgsl)."
+        ))
+        norm_file = replace(normpath(abs_p), '\\' => '/')
+        return (
+            root=_normroot(dirname(norm_file)),
+            single_file=String(basename(norm_file)),
+            is_single_file=true,
+            abs_target=String(norm_file),
+        )
+    elseif isdir(abs_p)
+        norm_dir = _normroot(abs_p)
+        return (
+            root=norm_dir,
+            single_file=nothing,
+            is_single_file=false,
+            abs_target=norm_dir,
+        )
+    end
+    throw(ArgumentError(
+        "Pharos: path is neither a directory nor a regular file: $(abs_p). Usage: Pharos.codegraph(dir_or_file)."
+    ))
 end
 
 # Fast pointer-wrapped SHA-256: avoids Julia SHA.jl scalar fallback on Base.CodeUnits{UInt8, String}.
@@ -185,10 +225,27 @@ end
 
 function _has_git_worktree(root::AbstractString)::Bool
     Sys.which("git") === nothing && return false
-    if !isempty(get(ENV, "GIT_DIR", "")) || !isempty(get(ENV, "GIT_WORK_TREE", ""))
-        return true
+    isdir(root) || return false
+    real_root = _normroot(try realpath(root) catch e; _rethrow_fatal(e); abspath(root) end)
+    env_wt = strip(get(ENV, "GIT_WORK_TREE", ""))
+    if !isempty(env_wt)
+        wt = _normroot(try realpath(env_wt) catch e; _rethrow_fatal(e); abspath(env_wt) end)
+        wt_pref = wt == "/" ? "/" : wt * "/"
+        return real_root == wt || startswith(real_root, wt_pref)
     end
-    d = try realpath(root) catch; abspath(root) end
+    if !isempty(get(ENV, "GIT_DIR", ""))
+        top = try
+            strip(read(pipeline(`git -C $root rev-parse --show-toplevel`, stderr=devnull), String))
+        catch e
+            _rethrow_fatal(e)
+            ""
+        end
+        isempty(top) && return false
+        real_top = _normroot(try realpath(top) catch e; _rethrow_fatal(e); abspath(top) end)
+        top_pref = real_top == "/" ? "/" : real_top * "/"
+        return real_root == real_top || startswith(real_root, top_pref)
+    end
+    d = real_root
     while true
         ispath(joinpath(d, ".git")) && return true
         p = dirname(d)
@@ -336,35 +393,150 @@ function _matches_ignore(rel::AbstractString, is_dir::Bool, rules::Vector{Tuple{
     return false
 end
 
+function _normalize_exclude(exclude)::Vector{String}
+    exclude === nothing && return copy(DEFAULT_EXCLUDE)
+    out = String[]
+    for raw in exclude
+        s = replace(strip(String(raw)), '\\' => '/')
+        s = rstrip(lstrip(s, '/'), '/')
+        while startswith(s, "./")
+            s = s[3:end]
+        end
+        isempty(s) && continue
+        push!(out, s)
+    end
+    return sort!(unique!(out))
+end
+
+const _NORM_DEFAULT_EXCLUDE = _normalize_exclude(DEFAULT_EXCLUDE)
+
+function _compile_exclude_rules(excludes::AbstractVector{<:AbstractString})::Vector{Tuple{Bool, Regex}}
+    rules = Tuple{Bool, Regex}[]
+    for raw in excludes
+        pat = rstrip(lstrip(replace(strip(String(raw)), '\\' => '/'), '/'), '/')
+        isempty(pat) && continue
+        has_slash = occursin('/', pat)
+        push!(rules, (has_slash, _glob_to_regex(pat)))
+    end
+    return rules
+end
+
+function _matches_exclude(rel::AbstractString, rules::Vector{Tuple{Bool, Regex}})::Bool
+    isempty(rules) && return false
+    norm = _norm_relpath(rel)
+    isempty(norm) && return false
+    parts = split(norm, '/'; keepempty=false)
+    for (has_slash, re) in rules
+        occursin(re, norm) && return true
+        for seg in parts
+            occursin(re, seg) && return true
+        end
+        if has_slash
+            acc = ""
+            for (i, seg) in enumerate(parts)
+                acc = i == 1 ? seg : acc * "/" * seg
+                occursin(re, acc) && return true
+            end
+        end
+    end
+    return false
+end
+
+function _clean_relpath_under_root(root::AbstractString, p::AbstractString)::Union{Nothing, String}
+    raw = replace(strip(String(p)), '\\' => '/')
+    isempty(raw) && return nothing
+    nr = _normroot(root)
+    prefix = nr == "/" ? "/" : nr * "/"
+    if startswith(raw, "/")
+        abs_p = replace(normpath(abspath(raw)), '\\' => '/')
+        if startswith(abs_p, prefix)
+            rel = _norm_relpath(abs_p[ncodeunits(prefix)+1:end])
+            return isempty(rel) ? nothing : rel
+        end
+        real_r = _normroot(try realpath(nr) catch e; _rethrow_fatal(e); nr end)
+        real_p = replace(normpath(try realpath(raw) catch e; _rethrow_fatal(e); abs_p end), '\\' => '/')
+        real_pref = real_r == "/" ? "/" : real_r * "/"
+        if startswith(real_p, real_pref)
+            rel = _norm_relpath(real_p[ncodeunits(real_pref)+1:end])
+            return isempty(rel) ? nothing : rel
+        end
+        return nothing
+    end
+    stack = String[]
+    escaped = false
+    for seg in split(raw, '/'; keepempty=false)
+        (seg == "." || isempty(seg)) && continue
+        if seg == ".."
+            if isempty(stack)
+                escaped = true
+                break
+            else
+                pop!(stack)
+            end
+        else
+            push!(stack, String(seg))
+        end
+    end
+    if !escaped
+        isempty(stack) && return nothing
+        return join(stack, '/')
+    end
+    abs_cand = replace(normpath(abspath(joinpath(nr, raw))), '\\' => '/')
+    if startswith(abs_cand, prefix)
+        rel = _norm_relpath(abs_cand[ncodeunits(prefix)+1:end])
+        return isempty(rel) ? nothing : rel
+    end
+    real_r = _normroot(try realpath(nr) catch e; _rethrow_fatal(e); nr end)
+    real_p = replace(normpath(try realpath(joinpath(nr, raw)) catch e; _rethrow_fatal(e); abs_cand end), '\\' => '/')
+    real_pref = real_r == "/" ? "/" : real_r * "/"
+    if startswith(real_p, real_pref)
+        rel = _norm_relpath(real_p[ncodeunits(real_pref)+1:end])
+        return isempty(rel) ? nothing : rel
+    end
+    return nothing
+end
+
 """
 Relative paths of .jl, .py, .rs and .wgsl files under root, sorted: the files git
 tracks or would track when root is in a work tree, else a walk that skips
-hidden, archive/worktree, `.pharosignore`, and build directories. Symlinks are not followed.
+hidden, archive/worktree, `.pharosignore`, `exclude`, and build directories. Symlinks are not followed.
 """
-function source_files(root::AbstractString)
-    ignore_rules = _load_pharosignore(root)
+function source_files(root::AbstractString; exclude::AbstractVector{<:AbstractString}=DEFAULT_EXCLUDE)
+    spec = _validate_target(root)
+    if spec.is_single_file
+        return String[spec.single_file]
+    end
+    r = spec.root
+    ignore_rules = _load_pharosignore(r)
+    ex_rules = _compile_exclude_rules(_normalize_exclude(exclude))
     listed = try
-        !_has_git_worktree(root) ? nothing :
-            read(pipeline(`git -C $root ls-files -z --cached --others --exclude-standard`, stderr=devnull), String)
-    catch
+        !_has_git_worktree(r) ? nothing :
+            read(pipeline(`git -C $r ls-files -z --cached --others --exclude-standard`, stderr=devnull), String)
+    catch e
+        _rethrow_fatal(e)
         nothing
     end
     if listed === nothing
-        return sort!(_walk!(String[], String(root), "", ignore_rules))
+        return sort!(_walk!(String[], r, "", ignore_rules, ex_rules))
     end
     out = String[]
-    for p in eachsplit(listed, '\0'; keepempty=false)
+    for raw_p in eachsplit(listed, '\0'; keepempty=false)
+        p = _clean_relpath_under_root(r, raw_p)
+        p === nothing && continue
         _language(p) === nothing && continue
-        _matches_ignore(p, false, ignore_rules; git_mode=true) && continue
-        push!(out, String(p))
+        (_matches_ignore(p, false, ignore_rules; git_mode=true) || _matches_exclude(p, ex_rules)) && continue
+        push!(out, p)
     end
     return sort!(unique!(out))[1:min(end, MAX_FILES)]
 end
 
-function _walk!(out::Vector{String}, dir::String, rel::String, ignore_rules::Vector{Tuple{Bool, Regex}})
+function _walk!(out::Vector{String}, dir::String, rel::String,
+                ignore_rules::Vector{Tuple{Bool, Regex}},
+                ex_rules::Vector{Tuple{Bool, Regex}}=Tuple{Bool, Regex}[])
     entries = try
         readdir(dir)
-    catch
+    catch e
+        _rethrow_fatal(e)
         return out
     end
     for name in sort!(entries)
@@ -373,10 +545,10 @@ function _walk!(out::Vector{String}, dir::String, rel::String, ignore_rules::Vec
         sub = isempty(rel) ? name : rel * "/" * name
         islink(full) && continue
         if isdir(full)
-            (_is_skipped_dirname(name) || _matches_ignore(sub, true, ignore_rules)) && continue
-            _walk!(out, full, sub, ignore_rules)
+            (_is_skipped_dirname(name) || _matches_ignore(sub, true, ignore_rules) || _matches_exclude(sub, ex_rules)) && continue
+            _walk!(out, full, sub, ignore_rules, ex_rules)
         elseif isfile(full) && _language(name) !== nothing
-            _matches_ignore(sub, false, ignore_rules) && continue
+            (_matches_ignore(sub, false, ignore_rules) || _matches_exclude(sub, ex_rules)) && continue
             push!(out, sub)
         end
     end
@@ -386,23 +558,49 @@ end
 _restamp(e::FileEntry, s::NTuple{3,Float64}) =
     FileEntry(e.path, e.language, e.sha256, s, e.approximate, e.definitions, e.calls, e.references, e.includes, e.imports, e.struct_fields, e.error)
 
-"Build a graph over the source files under root (or the given relative `files`)."
-function CodeGraph(root::AbstractString; files=nothing)
-    norm_root = String(_normroot(root))
-    g = CodeGraph(norm_root, Dict{String,FileEntry}(), Dict{String,Any}(), Dict{String,Float64}(), "", Set{String}(), _detect_fs_type(norm_root))
-    return refresh!(g; files=files)
+"Build a graph over the source files under root (or a single file path, or explicit relative `files`)."
+function CodeGraph(
+    root::AbstractString;
+    files=nothing,
+    exclude::AbstractVector{<:AbstractString}=DEFAULT_EXCLUDE,
+    use_cache::Bool=false,
+    cache_path::Union{Nothing, AbstractString}=nothing,
+)
+    spec = _validate_target(root)
+    if use_cache
+        return load_or_build(root; cache_path=cache_path, save=true, files=files, exclude=exclude)
+    end
+    norm_ex = _normalize_exclude(exclude)
+    eff_files = if files !== nothing
+        out_f = String[]
+        for f in files
+            nf = _clean_relpath_under_root(spec.root, String(f))
+            nf === nothing && throw(ArgumentError("Pharos: file path escapes root $(spec.root): $(f)"))
+            push!(out_f, nf)
+        end
+        sort!(unique!(out_f))
+    elseif spec.is_single_file
+        String[spec.single_file]
+    else
+        nothing
+    end
+    g = CodeGraph(spec.root, Dict{String,FileEntry}(), Dict{String,Any}(), Dict{String,Float64}(), "", Set{String}(), _detect_fs_type(spec.root))
+    g.last["exclude"] = norm_ex
+    spec.is_single_file && (g.last["single_file"] = spec.single_file)
+    g.last["scope"] = spec.is_single_file ? ("file:" * spec.single_file) : (eff_files === nothing ? "dir" : "explicit")
+    return refresh!(g; files=eff_files, exclude=norm_ex)
 end
 
 const _LAST_GRAPH = Ref{Union{Nothing, CodeGraph}}(nothing)
 
 "Re-scan changed files. Unchanged stamps are skipped, touched files are re-hashed, and only changed bytes are parsed."
-function refresh!(g::CodeGraph; files=nothing, full::Bool=false)
+function refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothing)
     _LAST_GRAPH[] = g
-    return _refresh!(g; files, full)
+    return _refresh!(g; files, full, exclude)
 end
 
 "Refresh the active or last CodeGraph (or build one for the active workspace root)."
-function refresh!(; files=nothing, full::Bool=false)
+function refresh!(; files=nothing, full::Bool=false, exclude=nothing)
     m = @__MODULE__
     p = parentmodule(m)
     if p !== m && isdefined(p, :refresh_active_codegraph!)
@@ -410,61 +608,105 @@ function refresh!(; files=nothing, full::Bool=false)
     end
     g = _LAST_GRAPH[]
     if g === nothing
-        return CodeGraph(_default_summary_root(); files)
+        return CodeGraph(_default_summary_root(); files, exclude=(exclude === nothing ? DEFAULT_EXCLUDE : exclude))
     end
-    return refresh!(g; files, full)
+    return refresh!(g; files, full, exclude)
 end
 
-function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
+function _record_refresh_meta!(last::Dict{String,Any}, eff_ex::Vector{String}, single_file::String, scope::String, explicit_files)
+    last["exclude"] = eff_ex
+    isempty(single_file) || (last["single_file"] = single_file)
+    last["scope"] = scope
+    explicit_files !== nothing && (last["explicit_files"] = explicit_files)
+    return last
+end
+
+function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothing)
     t0 = time()
+    prev_ex_raw = get(g.last, "exclude", DEFAULT_EXCLUDE)
+    prev_ex = _normalize_exclude(prev_ex_raw isa AbstractVector ? prev_ex_raw : DEFAULT_EXCLUDE)
+    eff_ex = exclude === nothing ? prev_ex : _normalize_exclude(exclude)
+    ex_rules = _compile_exclude_rules(eff_ex)
+    single_file = string(get(g.last, "single_file", ""))
+    eff_files = if files !== nothing
+        out_f = String[]
+        for f in files
+            nf = _clean_relpath_under_root(g.root, String(f))
+            nf === nothing && throw(ArgumentError("Pharos: file path escapes root $(g.root): $(f)"))
+            push!(out_f, nf)
+        end
+        sort!(unique!(out_f))
+    elseif !isempty(single_file)
+        String[single_file]
+    else
+        nothing
+    end
+    scope_str = !isempty(single_file) ? ("file:" * single_file) : (eff_files !== nothing ? "explicit" : "dir")
 
     # -------------------------------------------------------------
-    # Incremental Fast-Path (when no explicit files list requested)
+    # Incremental Fast-Path (when no explicit files list & exclude unchanged)
     # -------------------------------------------------------------
-    if files === nothing && !full && !isempty(g.files)
+    if eff_files === nothing && !full && !isempty(g.files) && prev_ex == eff_ex
         head = _git_head(g.root)
         if !isempty(head) && head == g.git_head
             status_out = _git_status_uall(g.root)
             if status_out !== nothing
-                if isempty(status_out) && isempty(g.untracked)
+                raw_lines = split(status_out, '\n'; keepempty=false)
+                status_lines = [l for l in raw_lines if length(l) >= 4 &&
+                    !let rp = strip(l[3:end]); startswith(rp, ".palette/") || rp == ".palette" end]
+                if isempty(status_lines) && isempty(g.untracked)
                     # Repository is 100% clean! Zero changes to tracked or untracked source files.
                     g.last = Dict{String,Any}(
                         "checked" => length(g.files), "hashed" => 0, "reparsed" => 0,
                         "reparsed_paths" => String[], "removed" => 0, "seconds" => time() - t0,
                         "files" => length(g.files), "strategy" => :git_clean)
+                    _record_refresh_meta!(g.last, eff_ex, single_file, scope_str, nothing)
                     return g
                 end
 
-                # Check if .gitignore or exclude rules changed
-                status_lines = split(status_out, '\n'; keepempty=false)
-                ignore_changed = any(l -> occursin(".gitignore", l) || occursin(".git/info/exclude", l), status_lines)
+                # Check if .gitignore, .pharosignore, or exclude rules changed
+                ignore_changed = any(l -> occursin(".gitignore", l) || occursin(".git/info/exclude", l) || occursin(".pharosignore", l), status_lines)
                 if !ignore_changed
+                    ignore_rules = _load_pharosignore(g.root)
                     git_prefix = _git_prefix(g.root)
                     current_untracked = Set{String}()
                     dirty_paths = String[]
                     removed_paths = String[]
+                    @inline function _keep_git_rel(raw_p)
+                        raw_p === nothing && return nothing
+                        np = _clean_relpath_under_root(g.root, raw_p)
+                        np === nothing && return nothing
+                        _language(np) === nothing && return nothing
+                        (_matches_ignore(np, false, ignore_rules; git_mode=true) || _matches_exclude(np, ex_rules)) && return nothing
+                        return np
+                    end
                     for line in status_lines
-                        length(line) >= 4 || continue
                         code = line[1:2]
                         raw_part = strip(line[3:end])
                         if startswith(code, "??")
-                            rel_p = _rel_from_git_status(raw_part, git_prefix)
-                            if rel_p !== nothing && _language(rel_p) !== nothing
-                                push!(current_untracked, rel_p)
-                                push!(dirty_paths, rel_p)
+                            np = _keep_git_rel(_rel_from_git_status(raw_part, git_prefix))
+                            if np !== nothing
+                                push!(current_untracked, np)
+                                push!(dirty_paths, np)
                             end
                         elseif startswith(code, "R") && occursin(" -> ", raw_part)
                             parts = split(raw_part, " -> ")
                             old_p = _rel_from_git_status(parts[1], git_prefix)
-                            new_p = _rel_from_git_status(parts[2], git_prefix)
-                            old_p !== nothing && _language(old_p) !== nothing && push!(removed_paths, old_p)
-                            new_p !== nothing && _language(new_p) !== nothing && push!(dirty_paths, new_p)
+                            if old_p !== nothing
+                                old_clean = _clean_relpath_under_root(g.root, old_p)
+                                old_clean !== nothing && _language(old_clean) !== nothing && push!(removed_paths, old_clean)
+                            end
+                            new_np = _keep_git_rel(_rel_from_git_status(parts[2], git_prefix))
+                            new_np !== nothing && push!(dirty_paths, new_np)
                         elseif occursin('D', code)
-                            rel_p = _rel_from_git_status(raw_part, git_prefix)
-                            rel_p !== nothing && _language(rel_p) !== nothing && push!(removed_paths, rel_p)
+                            old_p = _rel_from_git_status(raw_part, git_prefix)
+                            if old_p !== nothing
+                                old_clean = _clean_relpath_under_root(g.root, old_p)
+                                old_clean !== nothing && _language(old_clean) !== nothing && push!(removed_paths, old_clean)
+                            end
                         else
-                            rel_p = _rel_from_git_status(raw_part, git_prefix)
-                            rel_p !== nothing && _language(rel_p) !== nothing && push!(dirty_paths, rel_p)
+                            np = _keep_git_rel(_rel_from_git_status(raw_part, git_prefix))
+                            np !== nothing && push!(dirty_paths, np)
                         end
                     end
 
@@ -482,6 +724,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
                             "checked" => length(g.files), "hashed" => 0, "reparsed" => 0,
                             "reparsed_paths" => String[], "removed" => 0, "seconds" => time() - t0,
                             "files" => length(g.files), "strategy" => :git_non_source)
+                        _record_refresh_meta!(g.last, eff_ex, single_file, scope_str, nothing)
                         return g
                     end
 
@@ -507,7 +750,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
                         st = lstat(abs)
                         isfile(st) || continue
                         stamp = (Float64(st.mtime), Float64(st.size), Float64(st.inode))
-                        text = try read(abs, String) catch; continue end
+                        text = try read(abs, String) catch e; _rethrow_fatal(e); continue end
                         hashed_count += 1
                         h = _sha256_hex(text)
 
@@ -540,6 +783,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
                         "checked" => length(g.files), "hashed" => hashed_count, "reparsed" => length(reparsed_paths),
                         "reparsed_paths" => reparsed_paths, "removed" => removed_count, "seconds" => time() - t0,
                         "files" => length(g.files), "strategy" => :git_incremental)
+                    _record_refresh_meta!(g.last, eff_ex, single_file, scope_str, nothing)
                     return g
                 end
             end
@@ -549,7 +793,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
     # -------------------------------------------------------------
     # Full Refresh / Trusted Fallback Path
     # -------------------------------------------------------------
-    rels = files === nothing ? source_files(g.root) : sort!(unique(String.(files)))
+    rels = eff_files === nothing ? source_files(g.root; exclude=eff_ex) : eff_files
     old = g.files
     new = Dict{String,FileEntry}()
     checked = 0
@@ -571,7 +815,8 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
         end
         text = try
             read(abs, String)
-        catch
+        catch e
+            _rethrow_fatal(e)
             continue
         end
         hashed += 1
@@ -599,18 +844,38 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false)
         end
     end
     removed = count(k -> !haskey(new, k), keys(old))
-    graph_changed = files !== nothing || full || removed > 0 || !isempty(reparsed) || length(new) != length(old)
+    graph_changed = eff_files !== nothing || full || removed > 0 || !isempty(reparsed) || length(new) != length(old) || prev_ex != eff_ex
     g.files = new
     graph_changed && (g.index = nothing)
-    g.git_head = _git_head(g.root)
+    g.git_head = isempty(single_file) ? _git_head(g.root) : ""
     g.dirs = _record_dirs(g.root, keys(new))
-    untracked = _git_untracked_files(g.root)
+    untracked = isempty(single_file) ? _git_untracked_files(g.root) : nothing
     g.untracked = untracked === nothing ? Set{String}() : untracked
     g.last = Dict{String,Any}(
         "checked" => checked, "hashed" => hashed, "reparsed" => length(reparsed),
         "reparsed_paths" => reparsed, "removed" => removed, "seconds" => time() - t0,
         "files" => length(new), "strategy" => :full)
+    _record_refresh_meta!(g.last, eff_ex, single_file, scope_str, files === nothing ? nothing : eff_files)
     return g
+end
+
+"""
+    codegraph(root::AbstractString = default; use_cache=true, cache_path=nothing, files=nothing, exclude=DEFAULT_EXCLUDE) -> CodeGraph
+
+Build or incrementally refresh a cached `CodeGraph` for directory or single source file `root`.
+Uses the strict `(file_relpath, mtime, filesize, sha256)` disk cache when `use_cache=true`.
+"""
+function codegraph(
+    root::AbstractString=_default_summary_root();
+    use_cache::Bool=true,
+    cache_path::Union{Nothing, AbstractString}=nothing,
+    files=nothing,
+    exclude::AbstractVector{<:AbstractString}=DEFAULT_EXCLUDE,
+)
+    _validate_target(root)
+    return use_cache ?
+        load_or_build(root; cache_path=cache_path, save=true, files=files, exclude=exclude) :
+        CodeGraph(root; files=files, exclude=exclude)
 end
 
 function _unqualified_tail(n::AbstractString)
@@ -696,6 +961,9 @@ end
 
 function _norm_relpath(p::AbstractString)
     s = replace(String(p), '\\' => '/')
+    while occursin("//", s)
+        s = replace(s, "//" => "/")
+    end
     while startswith(s, "./")
         s = s[3:end]
     end
@@ -708,9 +976,58 @@ function _prefix_match(path::AbstractString, norm_prefix::String)
     return startswith(p, norm_prefix)
 end
 
-"Definitions matching `name` (`match` in `:exact`, `:prefix`, `:substring`, `:regex`), as (path, definition) pairs."
-function definitions(g::CodeGraph, name::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact)
-    out = Tuple{String,Definition}[]
+function _read_lines_cached(g::CodeGraph, path::AbstractString, cache::Dict{String, Vector{String}})
+    rel = String(_norm_relpath(path))
+    return get!(cache, rel) do
+        clean_rel = _clean_relpath_under_root(g.root, rel)
+        clean_rel === nothing && return String[]
+        abs = joinpath(g.root, clean_rel)
+        # W8A-P0-2: refuse symlinks & enforce realpath confinement under g.root
+        st = try
+            lstat(abs)
+        catch e
+            _rethrow_fatal(e)
+            return String[]
+        end
+        (!islink(st) && isfile(st)) || return String[]
+        root_real = try
+            realpath(g.root)
+        catch e
+            _rethrow_fatal(e)
+            return String[]
+        end
+        abs_real = try
+            realpath(abs)
+        catch e
+            _rethrow_fatal(e)
+            return String[]
+        end
+        root_prefix = endswith(root_real, "/") ? root_real : (root_real * "/")
+        startswith(abs_real, root_prefix) || return String[]
+        try
+            readlines(abs_real)
+        catch e
+            _rethrow_fatal(e)
+            String[]
+        end
+    end
+end
+
+function _extract_snippet(g::CodeGraph, path::AbstractString, start_line::Int, snippet_lines::Int,
+                          cache::Dict{String, Vector{String}})::String
+    snippet_lines <= 0 && return ""
+    lines = _read_lines_cached(g, path, cache)
+    (1 <= start_line <= length(lines)) || return ""
+    stop_line = min(length(lines), start_line + snippet_lines - 1)
+    return join(@view(lines[start_line:stop_line]), '\n')
+end
+
+"Definitions matching `name` (`match` in `:exact`, `:prefix`, `:substring`, `:regex`). Returns `(path, Definition)` tuples when `snippet_lines == 0`, or `(file, line, kind, name, snippet)` NamedTuples when `snippet_lines > 0`."
+function definitions(g::CodeGraph, name::Union{AbstractString, Symbol};
+                     path_prefix::AbstractString="", match::Symbol=:exact,
+                     snippet_lines::Int=0)
+    snippet_lines >= 0 || throw(ArgumentError("snippet_lines must be >= 0, got $(snippet_lines)"))
+    raw_hits = Tuple{String,Definition}[]
     s = String(name)
     matches = _matcher(s, match)
     prefix = _norm_relpath(path_prefix)
@@ -720,18 +1037,28 @@ function definitions(g::CodeGraph, name::Union{AbstractString, Symbol}; path_pre
         if bucket !== nothing
             for (path, d) in bucket
                 _prefix_match(path, prefix) || continue
-                matches(d.name) && push!(out, (path, d))
+                matches(d.name) && push!(raw_hits, (path, d))
             end
         end
-        return out
-    end
-    for (path, e) in g.files
-        _prefix_match(path, prefix) || continue
-        for d in e.definitions
-            matches(d.name) && push!(out, (path, d))
+    else
+        for (path, e) in g.files
+            _prefix_match(path, prefix) || continue
+            for d in e.definitions
+                matches(d.name) && push!(raw_hits, (path, d))
+            end
         end
+        sort!(raw_hits; by=t -> (t[1], t[2].line))
     end
-    return sort!(out; by=t -> (t[1], t[2].line))
+    snippet_lines == 0 && return raw_hits
+    line_cache = Dict{String, Vector{String}}()
+    SnipDef = NamedTuple{(:file, :line, :kind, :name, :snippet), Tuple{String, Int, Symbol, String, String}}
+    out = Vector{SnipDef}(undef, length(raw_hits))
+    for (i, (path, d)) in enumerate(raw_hits)
+        norm_p = _norm_relpath(path)
+        snip = _extract_snippet(g, norm_p, d.line, snippet_lines, line_cache)
+        out[i] = (file=norm_p, line=d.line, kind=d.kind, name=d.name, snippet=snip)
+    end
+    return out
 end
 
 "Calls whose callee matches `name` (`match` in `:exact`, `:prefix`, `:substring`, `:regex`), as (path, call) pairs."
@@ -781,10 +1108,7 @@ end
 
 function _read_context_line(g::CodeGraph, path::String, line::Int, fallback::String,
                             cache::Dict{String, Vector{String}})
-    lines = get!(cache, path) do
-        abs = joinpath(g.root, path)
-        isfile(abs) ? try readlines(abs) catch; String[] end : String[]
-    end
+    lines = _read_lines_cached(g, path, cache)
     if 1 <= line <= length(lines)
         return String(strip(lines[line]))
     end
@@ -1050,17 +1374,31 @@ const _ImpactDirectCaller = NamedTuple{(:caller, :file, :line, :callee), Tuple{S
 const _ImpactTransitiveCaller = NamedTuple{(:caller, :depth, :via), Tuple{String, Int, String}}
 
 """
-    impact(g::CodeGraph, sym; max_depth=3, path_prefix="")
-        -> NamedTuple{(:symbol, :definitions, :direct_callers, :transitive_callers, :affected_files, :truncated)}
+    impact(g::CodeGraph, sym; max_depth=3, path_prefix="", all=false, max_callers=200, max_files=50, timeout_s=10.0)
+        -> NamedTuple{(:symbol, :definitions, :direct_callers, :transitive_callers, :affected_files, :total_callers, :total_files, :truncated, :timed_out)}
 
 Perform a bounded, cycle-safe breadth-first caller impact analysis around `sym`
-using Pharos's O(1) inverted caller index up to `max_depth` hops (`max_depth >= 1`).
+using Pharos's O(1) inverted caller index up to `max_depth` hops (`max_depth >= 1`)
+with a hard wall-clock deadline (`timeout_s`). Pass `all=true` to return complete
+untruncated caller and affected-file lists.
 """
 function impact(g::CodeGraph, sym::Union{AbstractString, Symbol};
-                max_depth::Int=3, path_prefix::AbstractString="")
+                max_depth::Int=3, path_prefix::AbstractString="",
+                all::Bool=false, max_callers::Int=200, max_files::Int=50,
+                timeout_s::Real=10.0)
     max_depth >= 1 || throw(ArgumentError("impact max_depth must be at least 1, got $(max_depth)"))
+    max_callers >= 1 || throw(ArgumentError("impact max_callers must be at least 1, got $(max_callers)"))
+    max_files >= 1 || throw(ArgumentError("impact max_files must be at least 1, got $(max_files)"))
+    timeout_f = Float64(timeout_s)
+    (isfinite(timeout_f) && timeout_f > 0.0) || throw(ArgumentError("impact timeout_s must be finite and > 0, got $(timeout_s)"))
+
+    # W8A-P1-1: clamp timeout_s to avoid UInt64 overflow (e.g. timeout_s=1e20) and use wrap-safe elapsed check
+    timeout_clamped = min(timeout_f, 86_400.0)
+    start_ns = time_ns()
+    limit_ns = round(UInt64, timeout_clamped * 1.0e9)
     target = String(sym)
     prefix = _norm_relpath(path_prefix)
+    idx = _ensure_index!(g)
 
     defs = _ImpactDef[]
     affected_files_set = Set{String}()
@@ -1071,30 +1409,57 @@ function impact(g::CodeGraph, sym::Union{AbstractString, Symbol};
     end
     sort!(defs; by=d -> (d.file, d.line, d.name))
 
-    direct_callers = _ImpactDirectCaller[]
+    direct_callers_all = _ImpactDirectCaller[]
     seen_direct = Set{Tuple{String, String, Int, String}}()
-    transitive_callers = _ImpactTransitiveCaller[]
+    transitive_callers_all = _ImpactTransitiveCaller[]
 
     visited = Set{String}([target])
     frontier = Tuple{String, Int}[(target, 0)]
+    head = 1
     truncated = false
+    timed_out = false
 
-    while !isempty(frontier)
-        cur, depth = popfirst!(frontier)
+    while head <= length(frontier)
+        if (time_ns() - start_ns) >= limit_ns
+            timed_out = true
+            truncated = true
+            break
+        end
+        cur, depth = frontier[head]
+        head += 1
+        tail = String(_unqualified_tail(cur))
+        bucket = get(idx.calls_exact, tail, nothing)
+        bucket === nothing && continue
+        dot_cur = "." * cur
+
         if depth >= max_depth
             truncated && continue
-            hits = callers(g, cur; path_prefix=prefix, match=:exact)
-            for (_, c) in hits
+            for (bi, (path, c)) in enumerate(bucket)
+                if (bi & 63) == 0 && (time_ns() - start_ns) >= limit_ns
+                    timed_out = true
+                    truncated = true
+                    break
+                end
+                _prefix_match(path, prefix) || continue
+                (c.callee == cur || endswith(c.callee, dot_cur)) || continue
                 if !isempty(c.caller) && !(c.caller in visited)
                     truncated = true
                     break
                 end
             end
+            timed_out && break
             continue
         end
-        hits = callers(g, cur; path_prefix=prefix, match=:exact)
+
         next_depth = depth + 1
-        for (path, c) in hits
+        for (bi, (path, c)) in enumerate(bucket)
+            if (bi & 63) == 0 && (time_ns() - start_ns) >= limit_ns
+                timed_out = true
+                truncated = true
+                break
+            end
+            _prefix_match(path, prefix) || continue
+            (c.callee == cur || endswith(c.callee, dot_cur)) || continue
             norm_p = _norm_relpath(path)
             push!(affected_files_set, norm_p)
             isempty(c.caller) && continue
@@ -1102,22 +1467,43 @@ function impact(g::CodeGraph, sym::Union{AbstractString, Symbol};
                 dk = (c.caller, norm_p, c.line, c.callee)
                 if !(dk in seen_direct)
                     push!(seen_direct, dk)
-                    push!(direct_callers, (caller=c.caller, file=norm_p, line=c.line, callee=c.callee))
+                    push!(direct_callers_all, (caller=c.caller, file=norm_p, line=c.line, callee=c.callee))
                 end
             end
             if !(c.caller in visited)
                 push!(visited, c.caller)
                 if next_depth >= 2
-                    push!(transitive_callers, (caller=c.caller, depth=next_depth, via=cur))
+                    push!(transitive_callers_all, (caller=c.caller, depth=next_depth, via=cur))
                 end
                 push!(frontier, (c.caller, next_depth))
             end
         end
+        timed_out && break
     end
 
-    sort!(direct_callers; by=t -> (t.file, t.line, t.caller, t.callee))
-    sort!(transitive_callers; by=t -> (t.depth, t.caller, t.via))
-    affected_files = sort!(collect(affected_files_set))
+    sort!(direct_callers_all; by=t -> (t.file, t.line, t.caller, t.callee))
+    sort!(transitive_callers_all; by=t -> (t.depth, t.caller, t.via))
+    affected_files_all = sort!(collect(affected_files_set))
+
+    total_callers = length(direct_callers_all) + length(transitive_callers_all)
+    total_files = length(affected_files_all)
+
+    direct_callers = direct_callers_all
+    transitive_callers = transitive_callers_all
+    affected_files = affected_files_all
+    if !all
+        if total_files > max_files
+            affected_files = affected_files_all[1:max_files]
+            truncated = true
+        end
+        if total_callers > max_callers
+            keep_d = min(length(direct_callers_all), max_callers)
+            rem_t = max(0, max_callers - keep_d)
+            direct_callers = direct_callers_all[1:keep_d]
+            transitive_callers = transitive_callers_all[1:min(end, rem_t)]
+            truncated = true
+        end
+    end
 
     return (
         symbol=target,
@@ -1125,9 +1511,180 @@ function impact(g::CodeGraph, sym::Union{AbstractString, Symbol};
         direct_callers=direct_callers,
         transitive_callers=transitive_callers,
         affected_files=affected_files,
+        total_callers=total_callers,
+        total_files=total_files,
         truncated=truncated,
+        timed_out=timed_out,
     )
 end
+
+"""
+    format_impact(res) -> String
+
+Format a `Pharos.impact` result into a compact, human-readable report showing
+definitions, direct and transitive callers, affected files, and full totals.
+"""
+function format_impact(res)::String
+    io = IOBuffer()
+    shown_callers = length(res.direct_callers) + length(res.transitive_callers)
+    total_callers = hasproperty(res, :total_callers) ? res.total_callers : shown_callers
+    total_files = hasproperty(res, :total_files) ? res.total_files : length(res.affected_files)
+    is_timed_out = hasproperty(res, :timed_out) && res.timed_out === true
+    is_trunc = hasproperty(res, :truncated) && res.truncated === true
+
+    print(io, "Impact: ", res.symbol)
+    if is_timed_out
+        print(io, " [TIMED OUT — partial results]")
+    elseif is_trunc
+        print(io, " [TRUNCATED]")
+    end
+    println(io)
+    println(io, "  definitions=", length(res.definitions),
+            "  callers=", shown_callers, "/", total_callers,
+            " (direct=", length(res.direct_callers), ", transitive=", length(res.transitive_callers), ")",
+            "  affected_files=", length(res.affected_files), "/", total_files)
+
+    println(io, "Definitions:")
+    if isempty(res.definitions)
+        println(io, "  (none)")
+    else
+        for d in res.definitions
+            println(io, "  ", d.file, ":", d.line, " [", d.kind, "] ", d.name)
+        end
+    end
+
+    println(io, "Direct callers:")
+    if isempty(res.direct_callers)
+        println(io, "  (none)")
+    else
+        for c in res.direct_callers
+            println(io, "  ", c.file, ":", c.line, "  ", c.caller, " -> ", c.callee)
+        end
+    end
+
+    println(io, "Transitive callers:")
+    if isempty(res.transitive_callers)
+        println(io, "  (none)")
+    else
+        for tc in res.transitive_callers
+            println(io, "  depth=", tc.depth, "  ", tc.caller, " (via ", tc.via, ")")
+        end
+    end
+
+    println(io, "Affected files (", length(res.affected_files), "/", total_files, "):")
+    if isempty(res.affected_files)
+        print(io, "  (none)")
+    else
+        for (i, f) in enumerate(res.affected_files)
+            i > 1 && println(io)
+            print(io, "  ", f)
+        end
+        if total_files > length(res.affected_files)
+            println(io)
+            print(io, "  ... (", total_files - length(res.affected_files), " more; pass all=true for full list)")
+        end
+    end
+    return String(take!(io))
+end
+
+"""
+    find_callers_across(g::CodeGraph, sym; path_prefix="", match=:exact) -> Vector{Tuple{String, Int, String}}
+
+Return sorted unique `(file, line, caller)` tuples calling `sym` across `g`.
+"""
+function find_callers_across(g::CodeGraph, sym::Union{AbstractString, Symbol};
+                             path_prefix::AbstractString="", match::Symbol=:exact)
+    hits = callers(g, sym; path_prefix, match)
+    out = Tuple{String, Int, String}[]
+    seen = Set{Tuple{String, Int, String}}()
+    for (path, c) in hits
+        tup = (_norm_relpath(path), c.line, c.caller)
+        tup in seen && continue
+        push!(seen, tup)
+        push!(out, tup)
+    end
+    return sort!(out)
+end
+
+const _DUPES_DEFAULT_KINDS = (:function, :struct, :fn, :class, :macro, :type, :trait, :enum)
+
+"""
+    dupes(g::CodeGraph; min_copies=2, kinds=_DUPES_DEFAULT_KINDS, path_prefix="", unique_files_only=true)
+
+Bloat-hunter helper returning both duplicate symbol definitions (`duplicate_symbols`)
+and identical-content duplicate files grouped by SHA-256 (`duplicate_files`) with at
+least `min_copies` occurrences. When `unique_files_only=true`, same-file multi-dispatch
+methods are ignored so only cross-file duplicates are reported.
+"""
+function dupes(gs::AbstractVector{CodeGraph};
+               min_copies::Int=2,
+               kinds=_DUPES_DEFAULT_KINDS,
+               path_prefix::AbstractString="",
+               unique_files_only::Bool=true)
+    min_copies >= 2 || throw(ArgumentError("min_copies must be >= 2, got $(min_copies)"))
+    kind_set = Set{Symbol}(kinds)
+    prefix = _norm_relpath(path_prefix)
+
+    SymLoc = NamedTuple{(:root, :file, :line, :location, :kind), Tuple{String, String, Int, String, Symbol}}
+    sym_groups = Dict{Tuple{Symbol, String}, Vector{SymLoc}}()
+
+    FileLoc = NamedTuple{(:root, :file, :bytes), Tuple{String, String, Int}}
+    sha_groups = Dict{String, Vector{FileLoc}}()
+
+    for g in gs
+        for (path, e) in g.files
+            _prefix_match(path, prefix) || continue
+            norm_p = _norm_relpath(path)
+            if !isempty(e.sha256)
+                fvec = get!(Vector{FileLoc}, sha_groups, e.sha256)
+                push!(fvec, (root=g.root, file=norm_p, bytes=Int(round(e.stamp[2]))))
+            end
+            for d in e.definitions
+                d.kind in kind_set || continue
+                cat = _dup_kind_category(d.kind)
+                locs = get!(Vector{SymLoc}, sym_groups, (cat, d.name))
+                push!(locs, (
+                    root=g.root,
+                    file=norm_p,
+                    line=d.line,
+                    location="$(norm_p):$(d.line)",
+                    kind=d.kind,
+                ))
+            end
+        end
+    end
+
+    DupSym = NamedTuple{(:name, :kind, :count, :file_count, :locations), Tuple{String, Symbol, Int, Int, Vector{SymLoc}}}
+    dup_syms = DupSym[]
+    for ((cat, name), locs) in sym_groups
+        sort!(locs; by=l -> (l.root, l.file, l.line))
+        n_files = length(unique((l.root, l.file) for l in locs))
+        n_effective = unique_files_only ? n_files : length(locs)
+        n_effective >= min_copies || continue
+        push!(dup_syms, (name=name, kind=cat, count=length(locs), file_count=n_files, locations=locs))
+    end
+    sort!(dup_syms; by=t -> (-t.file_count, -t.count, string(t.kind), t.name))
+
+    DupFile = NamedTuple{(:sha256, :count, :bytes, :files), Tuple{String, Int, Int, Vector{String}}}
+    dup_files = DupFile[]
+    multi_root = length(gs) > 1
+    for (sha, fvec) in sha_groups
+        unique_entries = unique((fl.root, fl.file, fl.bytes) for fl in fvec)
+        length(unique_entries) >= min_copies || continue
+        paths = sort!(String[multi_root ? joinpath(r, f) : f for (r, f, _) in unique_entries])
+        n_bytes = unique_entries[1][3]
+        push!(dup_files, (sha256=sha, count=length(paths), bytes=n_bytes, files=paths))
+    end
+    sort!(dup_files; by=t -> (-t.count, isempty(t.files) ? "" : t.files[1], t.sha256))
+
+    return (
+        min_copies=min_copies,
+        duplicate_symbols=dup_syms,
+        duplicate_files=dup_files,
+    )
+end
+
+dupes(g::CodeGraph; kwargs...) = dupes(CodeGraph[g]; kwargs...)
 
 const _DUP_DEFAULT_KINDS = (:function, :struct, :fn)
 
@@ -1186,7 +1743,8 @@ const _PHAROS_HELP_TEXT = """
 Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, WGSL)
 
 1. Binding & Inspecting Graphs
-  Palette.codegraph(root=active)   / Api.codegraph(...)   Build or incrementally refresh CodeGraph.
+  Palette.codegraph(root=active)   / Api.codegraph(...)   Build or incrementally refresh cached CodeGraph (dir or single file).
+  Pharos.codegraph(root; use_cache=true, exclude=DEFAULT_EXCLUDE)  Sub-second disk-cached graph builder.
   Palette.use_codegraph!(g_or_root)/ Api.use_codegraph!(.) Bind external graph/root as active default graph.
   Palette.codegraph!(root)         / Api.codegraph!(root) Alias to bind external worktree/repo as active graph.
   Palette.codegraph!(nothing)                             Reset active graph root back to WORKSPACE_ROOT[].
@@ -1194,11 +1752,13 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
   Pharos.refresh!()                                       Refresh active or last CodeGraph.
   Pharos.summary(target=nothing; max_files=50)            Compact overview: (root, file_count, symbol_count, files).
   Pharos.digest(g)                                        SHA-256 over sorted path + file hashes.
-  Pharos.source_files(root)                               Sorted tracked + untracked source paths under root.
+  Pharos.source_files(root; exclude=DEFAULT_EXCLUDE)      Sorted tracked + untracked source paths under root.
 
 2. Querying Definitions, Callers & References
-  Api.definitions(name; graph=nothing, root=nothing, path_prefix="", match=:exact)  # also (g, name)
+  Api.definitions(name; graph=nothing, root=nothing, path_prefix="", match=:exact, snippet_lines=0)
+      Pass `snippet_lines=N` (e.g. `8`) to include source lines alongside `(file, line, kind, name)`.
   Api.callers(name; graph=nothing, root=nothing, path_prefix="", match=:exact)      # also (g, name)
+  Pharos.find_callers_across(g, sym; path_prefix="", match=:exact)                  # sorted (file, line, caller) tuples
   Api.locate(name; graph=nothing, root=nothing, path_prefix="", match=:exact)       # abs_path:line via g.root
   Api.references(name; graph=nothing, root=nothing, path_prefix="", match=:exact, kind=nothing, exts=nothing)
       Index & query field accesses (`.rev_full`, `x.field`) and symbol/call reads with file/line/context.
@@ -1209,17 +1769,20 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
       Return all indexed fields, types, and hygiene issues for matching Julia struct(s).
   Api.callgraph(fn_name; graph=nothing, root=nothing, depth=2, direction=:both, path_prefix="", max_nodes=64)
       Bounded BFS caller/callee graph around `fn_name` up to `depth` hops.
-  Api.pharos_impact(sym; graph=nothing, root=nothing, max_depth=3, path_prefix="")   # also Pharos.impact(g, sym)
-      Fast O(1)-indexed cycle-safe transitive caller blast radius (`definitions`, `direct_callers`, `transitive_callers`, `affected_files`, `truncated`).
+  Api.pharos_impact(sym; graph=nothing, root=nothing, max_depth=3, all=false, timeout_s=10.0)
+      Fast O(1)-indexed cycle-safe transitive caller blast radius (`total_callers`, `total_files`, `timed_out`, `truncated`).
+      Format cleanly via `Pharos.format_impact(res)`.
   Api.check_files(paths; graph=nothing, root=nothing)
       Fast `Meta.parseall` syntax check + targeted `Pharos.refresh!` over edited files.
 
-3. Julia Hygiene Auditors
+3. Julia Hygiene & Bloat Auditors
   Pharos.audit_structs(g; path_prefix="") / Api.audit_structs(; graph=nothing, root=nothing, path_prefix="")
       Flag untyped fields, `Any`, `Union{Nothing, Any}`, abstract containers (`Vector{Any}`, `Dict{String, Any}`,
       `Vector{Real}`), and bare abstract fields (`NamedTuple`, `AbstractVector`) with `file:line`, struct, signature.
   Pharos.find_duplicates(gs; kinds=(:function, :struct, :fn), path_prefix="", across_files=true)
       Report duplicate function/struct names across files in one `CodeGraph` or across `Vector{CodeGraph}`.
+  Pharos.dupes(g; min_copies=2, unique_files_only=true)
+      Bloat-hunter returning both duplicate symbol definitions and identical-file SHA-256 clones.
 
 4. `FileEntry` Fields (`g.files[relpath]`)
   path::String                      Relative path from `g.root` (forward slashes)
@@ -1236,7 +1799,7 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
   error::Union{Nothing,String}      Parse error summary, or `nothing`
 
 5. On-Disk Persistence
-  Pharos.save_index(g, path=...) / Pharos.load_index(path) / Pharos.load_or_build(root)
+  Pharos.save_index(g, path=...) / Pharos.load_index(path) / Pharos.load_or_build(root; exclude=DEFAULT_EXCLUDE)
 """
 
 help() = _PHAROS_HELP_TEXT
@@ -1401,14 +1964,15 @@ function summary(target::Union{Nothing, AbstractString}=nothing; max_files::Int=
             r = _default_summary_root()
             g = try
                 p.codegraph(r)
-            catch
-                CodeGraph(r)
+            catch e
+                _rethrow_fatal(e)
+                codegraph(r)
             end
             return _summarize_graph(g; max_files)
         end
-        return _summarize_graph(CodeGraph(_default_summary_root()); max_files)
+        return _summarize_graph(codegraph(_default_summary_root()); max_files)
     end
-    return _summarize_graph(CodeGraph(String(target)); max_files)
+    return _summarize_graph(codegraph(String(target)); max_files)
 end
 
 "sha256 hex over the sorted \"path sha\" lines of every entry."
@@ -1434,6 +1998,46 @@ function _pharos_private_root()
     return nothing
 end
 
+function _current_euid()::UInt32
+    return Sys.isunix() ? ccall(:geteuid, UInt32, ()) : UInt32(0)
+end
+
+function _ensure_private_tmp_cache_dir!()::Union{String, Nothing}
+    uid = _current_euid()
+    d = joinpath(tempdir(), "palette_pharos_cache_$(uid)")
+    if ispath(d) || islink(d)
+        st = try
+            lstat(d)
+        catch e
+            _rethrow_fatal(e)
+            return nothing
+        end
+        (!islink(st) && isdir(st)) || return nothing
+        if Sys.isunix()
+            UInt32(st.uid) == uid || return nothing
+            try
+                chmod(d, 0o700)
+            catch e
+                _rethrow_fatal(e)
+                return nothing
+            end
+        end
+        return d
+    end
+    try
+        mkpath(d)
+        if Sys.isunix()
+            chmod(d, 0o700)
+            st = lstat(d)
+            (!islink(st) && isdir(st) && UInt32(st.uid) == uid) || return nothing
+        end
+        return d
+    catch e
+        _rethrow_fatal(e)
+        return nothing
+    end
+end
+
 function _ensure_cache_dir!(dir::AbstractString)
     d = abspath(expanduser(String(dir)))
     priv = _pharos_private_root()
@@ -1449,19 +2053,27 @@ function _ensure_cache_dir!(dir::AbstractString)
         return d
     end
     mkpath(d)
+    Sys.isunix() && chmod(d, 0o700)
     return d
 end
 
 """
-    default_index_cache_path(root::AbstractString) -> String
+    default_index_cache_path(root::AbstractString; exclude=DEFAULT_EXCLUDE) -> String
 
-Returns the default on-disk cache path for `Pharos` index persistence for `root`.
-When Private Lab isolation (`PALETTE_HOME` / `PALETTE_PRIVATE_DIR`) is active,
-strictly stores caches under `<PALETTE_HOME>/pharos/`.
+Returns the default on-disk cache path for `Pharos` index persistence for `root`
+(and canonical `exclude` set). When Private Lab isolation (`PALETTE_HOME` /
+`PALETTE_PRIVATE_DIR`) is active, strictly stores caches under `<PALETTE_HOME>/pharos/`.
 """
-function default_index_cache_path(root::AbstractString)
-    norm_root = _normroot(root)
-    key = first(_sha256_hex(norm_root), 24)
+function default_index_cache_path(root::AbstractString; exclude::AbstractVector{<:AbstractString}=DEFAULT_EXCLUDE)
+    abs_p = abspath(expanduser(String(root)))
+    is_file = isfile(abs_p)
+    base_root = is_file ? _normroot(dirname(abs_p)) : _normroot(abs_p)
+    norm_ex = _normalize_exclude(exclude)
+    key_input = is_file ? replace(normpath(abs_p), '\\' => '/') : base_root
+    if norm_ex != _NORM_DEFAULT_EXCLUDE
+        key_input = key_input * "\0ex=" * join(norm_ex, "\0")
+    end
+    key = first(_sha256_hex(key_input), 24)
     priv = _pharos_private_root()
     if priv !== nothing
         custom = strip(get(ENV, "PALETTE_PHAROS_CACHE_DIR", ""))
@@ -1480,14 +2092,37 @@ function default_index_cache_path(root::AbstractString)
     if p !== m && isdefined(p, :STATE_DIR)
         sd = try
             p.STATE_DIR[]
-        catch
+        catch e
+            _rethrow_fatal(e)
             ""
         end
         if !isempty(sd)
             return joinpath(sd, "pharos", "index_$(key).jls")
         end
     end
-    return joinpath(norm_root, ".palette", "pharos_index_$(key).jls")
+    return joinpath(base_root, ".palette", "pharos_index_$(key).jls")
+end
+
+function _can_write_cache_path(cpath::AbstractString)::Bool
+    dir = dirname(abspath(String(cpath)))
+    probe = dir
+    while !ispath(probe)
+        parent = dirname(probe)
+        parent == probe && return false
+        probe = parent
+    end
+    isdir(probe) || return false
+    try
+        tmp = joinpath(probe, ".pharos_write_probe_" * string(getpid()) * "_" * string(rand(UInt32)))
+        open(tmp, "w") do io
+            write(io, UInt8(0))
+        end
+        rm(tmp; force=true)
+        return true
+    catch e
+        _rethrow_fatal(e)
+        return false
+    end
 end
 
 const _INDEX_MAGIC = (0x50, 0x48, 0x41, 0x52, 0x4f, 0x53, 0x00, 0x03)
@@ -1905,48 +2540,100 @@ function load_index(path::AbstractString; expected_root::Union{Nothing, Abstract
     isfile(src) || return nothing
     bytes = try
         read(src)
-    catch
+    catch e
+        _rethrow_fatal(e)
         return nothing
     end
     return _decode_codegraph(bytes; expected_root=expected_root)
 end
 
 """
-    load_or_build(root::AbstractString; cache_path=nothing, save::Bool=true, files=nothing) -> CodeGraph
+    load_or_build(root::AbstractString; cache_path=nothing, save::Bool=true, files=nothing, exclude=DEFAULT_EXCLUDE) -> CodeGraph
 
 Reloads a cached `CodeGraph` from `cache_path` (defaulting to
-`default_index_cache_path(root)`) and calls `refresh!(g)` so unchanged files are
-skipped via mtime/size/inode stamps (or git status fast-path) in milliseconds.
-Falls back to building a fresh `CodeGraph` on cache miss and persists it when `save=true`.
+`default_index_cache_path(root; exclude=exclude)`) and validates `(file_relpath,
+mtime, filesize, sha256)` via `refresh!(g)` so unchanged files skip re-parsing in
+milliseconds. Falls back to a fresh `CodeGraph` on cache miss or config change.
 """
 function load_or_build(
     root::AbstractString;
     cache_path::Union{Nothing, AbstractString}=nothing,
     save::Bool=true,
     files=nothing,
+    exclude::AbstractVector{<:AbstractString}=DEFAULT_EXCLUDE,
 )
-    norm_root = _normroot(root)
-    cpath = cache_path === nothing ? default_index_cache_path(norm_root) : abspath(expanduser(String(cache_path)))
-    cached = load_index(cpath; expected_root=norm_root)
-    if cached !== nothing
-        refresh!(cached; files=files)
-        cached.last["cache_hit"] = true
-        cached.last["cache_path"] = cpath
-        if save && (get(cached.last, "reparsed", 0) > 0 || get(cached.last, "removed", 0) > 0 || get(cached.last, "hashed", 0) > 0)
-            try
-                save_index(cached, cpath)
-            catch
-            end
+    spec = _validate_target(root)
+    norm_ex = _normalize_exclude(exclude)
+    eff_files = if files !== nothing
+        out_f = String[]
+        for f in files
+            nf = _clean_relpath_under_root(spec.root, String(f))
+            nf === nothing && throw(ArgumentError("Pharos: file path escapes root $(spec.root): $(f)"))
+            push!(out_f, nf)
         end
-        return cached
+        sort!(unique!(out_f))
+    elseif spec.is_single_file
+        String[spec.single_file]
+    else
+        nothing
     end
-    g = CodeGraph(norm_root; files=files)
+    expected_scope = spec.is_single_file ? ("file:" * spec.single_file) : (eff_files === nothing ? "dir" : "explicit")
+    expected_explicit = files === nothing ? nothing : eff_files
+
+    cpath = if cache_path !== nothing
+        abspath(expanduser(String(cache_path)))
+    else
+        cand = default_index_cache_path(spec.abs_target; exclude=norm_ex)
+        # W8A-P0-1: avoid write-probing on warm reads when cand already exists, and
+        # strictly isolate read-only fallback cache under UID-scoped 0o700 non-symlink dir.
+        if _pharos_private_root() === nothing && !isfile(cand) && !_can_write_cache_path(cand)
+            priv_tmp = _ensure_private_tmp_cache_dir!()
+            priv_tmp === nothing ? nothing : joinpath(priv_tmp, basename(cand))
+        else
+            cand
+        end
+    end
+
+    cached = cpath === nothing ? nothing : load_index(cpath; expected_root=spec.root)
+    if cached !== nothing
+        cached_ex_raw = get(cached.last, "exclude", DEFAULT_EXCLUDE)
+        cached_ex = _normalize_exclude(cached_ex_raw isa AbstractVector ? cached_ex_raw : DEFAULT_EXCLUDE)
+        cached_scope = string(get(cached.last, "scope", "dir"))
+        cached_explicit = get(cached.last, "explicit_files", nothing)
+        entries_valid = all(
+            p -> _clean_relpath_under_root(spec.root, p.first) == p.first &&
+                 p.second.path == p.first &&
+                 !isempty(p.second.sha256) &&
+                 length(p.second.sha256) == 64,
+            cached.files,
+        )
+        if cached_ex == norm_ex && cached_scope == expected_scope && cached_explicit == expected_explicit && entries_valid
+            prev_head = cached.git_head
+            refresh!(cached; files=eff_files, exclude=norm_ex)
+            cached.last["cache_hit"] = true
+            cached.last["cache_path"] = cpath
+            changed_on_disk = get(cached.last, "reparsed", 0) > 0 ||
+                              get(cached.last, "removed", 0) > 0 ||
+                              get(cached.last, "hashed", 0) > 0 ||
+                              prev_head != cached.git_head
+            if save && changed_on_disk && cpath !== nothing
+                try
+                    save_index(cached, cpath)
+                catch e
+                    _rethrow_fatal(e)
+                end
+            end
+            return cached
+        end
+    end
+    g = CodeGraph(root; files=files, exclude=norm_ex)
     g.last["cache_hit"] = false
-    g.last["cache_path"] = cpath
-    if save
+    g.last["cache_path"] = cpath === nothing ? "" : cpath
+    if save && cpath !== nothing
         try
             save_index(g, cpath)
-        catch
+        catch e
+            _rethrow_fatal(e)
         end
     end
     return g

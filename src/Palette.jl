@@ -1051,7 +1051,7 @@ forget_reference!(f, sig::Type{<:Tuple}) = Palette.forget_reference!(f, sig)
 promote(name::Symbol; doc::Union{Nothing, AbstractString}=nothing) = Palette.promote_tool(name; doc)
 tools() = Palette.tool_index()
 trust(name::Symbol) = Palette.trust_request(name)
-codegraph(root::AbstractString=Palette.default_codegraph_root()) = Palette.codegraph(root)
+codegraph(root::AbstractString=Palette.default_codegraph_root(); kwargs...) = Palette.codegraph(root; kwargs...)
 codegraph!(root::Union{Nothing, AbstractString}) = Palette.codegraph!(root)
 codegraph!() = Palette.codegraph!()
 use_codegraph!(root::Union{Nothing, AbstractString}) = Palette.use_codegraph!(root)
@@ -1070,12 +1070,17 @@ audit_structs(; graph=nothing, root=nothing, path_prefix::AbstractString="") =
     Palette.audit_structs(; graph, root, path_prefix)
 find_duplicates(; graph=nothing, root=nothing, kwargs...) =
     Palette.find_duplicates(; graph, root, kwargs...)
+dupes(; graph=nothing, root=nothing, kwargs...) =
+    Palette.dupes(; graph, root, kwargs...)
 fields(struct_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, path_prefix::AbstractString="", match::Symbol=:exact) =
     Palette.fields(struct_name; graph, root, path_prefix, match)
 callgraph(fn_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
     Palette.callgraph(fn_name; graph, root, depth, direction, path_prefix, max_nodes, include_operators)
-pharos_impact(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, max_depth::Int=3, path_prefix::AbstractString="") =
-    Palette.pharos_impact(sym; graph, root, max_depth, path_prefix)
+pharos_impact(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
+    Palette.pharos_impact(sym; graph, root, max_depth, path_prefix, kwargs...)
+format_impact(res) = Palette.format_impact(res)
+find_callers_across(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, path_prefix::AbstractString="", match::Symbol=:exact) =
+    Palette.find_callers_across(sym; graph, root, path_prefix, match)
 check_files(paths; graph=nothing, root=nothing) =
     Palette.check_files(paths; graph, root)
 help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing) = Palette.help(topic)
@@ -4711,7 +4716,7 @@ export reinclude_module!, reset_bindings!, @alloc_barrier, warntype_summary_call
 export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!, drop_checkpoint!
 export branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!
 export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
-export bench_compare, pharos_impact
+export bench_compare, pharos_impact, format_impact, find_callers_across, dupes
 
 """
     ephemeral_main(code)

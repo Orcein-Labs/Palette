@@ -65,3 +65,105 @@ fn a_repair_config_reaches_the_child_and_leaves_the_router_schemas_alone() {
     assert_eq!(after, before);
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn w8b_router_workspace_list_telemetry_max_live_override_and_thread_ergonomics() {
+    let tmp = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let root = tmp.join(format!("palette-w8b-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for dir in ["workspace", "state", "router-state", "capabilities", "home"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("ceiling.json"), "{}").unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).unwrap();
+    let at = |p: &str| root.join(p).to_string_lossy().into_owned();
+    let base_env: Vec<(String, String)> = [
+        ("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
+        ("HOME", at("home")),
+        ("LANG", "C.UTF-8".into()),
+        ("PALETTE_REPO", repo.to_string_lossy().into_owned()),
+        ("PALETTE_HOST", env!("CARGO_BIN_EXE_palette-host").into()),
+        ("OPERATOR_WORKSPACE", at("workspace")),
+        ("PALETTE_STATE_DIR", at("state")),
+        ("PALETTE_WORKSPACE_STATE_ROOT", at("router-state")),
+        ("PALETTE_RUNTIME_ROOT", at("capabilities")),
+        ("PALETTE_CAPABILITY_CEILING", at("ceiling.json")),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+
+    let call_router = |extra_env: &[(&str, &str)], requests: &[Value]| -> Vec<Value> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_palette-host"))
+            .arg("mcp")
+            .env_clear()
+            .envs(base_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .envs(extra_env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            for req in requests {
+                writeln!(stdin, "{req}").unwrap();
+            }
+        }
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+
+    let reqs = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "palette_workspace", "arguments": {"action": "create", "workspace_id": "missing-ctx"}}
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "palette_workspace", "arguments": {"action": "create", "workspace_id": "open-world", "scope": "open"}}
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "palette_workspace", "arguments": {"action": "list"}}
+        }),
+    ];
+    let replies = call_router(&[("PALETTE_MAX_LIVE_WORKSPACES", "8")], &reqs);
+    assert_eq!(replies.len(), 3);
+
+    // 1. Omitted scope defaults to "thread" and yields an actionable error naming context_id and scope="open"
+    assert_eq!(replies[0]["result"]["isError"], json!(true));
+    let err_payload: Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let err_msg = err_payload["error"].as_str().unwrap();
+    assert!(err_msg.contains("Thread scope requires context_id"), "{err_msg}");
+    assert!(err_msg.contains("\"scope\": \"open\""), "{err_msg}");
+
+    // 2. Open scope creates cleanly and list exposes live/busy/last_active_age_s + live_limit=8
+    assert_ne!(replies[1]["result"]["isError"], json!(true));
+    let list_payload: Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list_payload["live_limit"], json!(8));
+    assert_eq!(list_payload["live_count"], json!(0));
+    assert_eq!(list_payload["idle_count"], json!(0));
+    assert_eq!(list_payload["busy_count"], json!(0));
+    let open_ws = list_payload["workspaces"].as_array().unwrap().iter().find(|w| w["workspace_id"] == "open-world").unwrap();
+    assert_eq!(open_ws["live"], json!(false));
+    assert_eq!(open_ws["busy"], json!(false));
+    assert!(open_ws["last_active_age_s"].is_null());
+
+    // 3. Oversized PALETTE_MAX_LIVE_WORKSPACES is clamped safely to 64
+    let clamped = call_router(
+        &[("PALETTE_MAX_LIVE_WORKSPACES", "999")],
+        &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "palette_workspace", "arguments": {"action": "list"}}})],
+    );
+    let clamped_payload: Value = serde_json::from_str(clamped[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(clamped_payload["live_limit"], json!(64));
+
+    fs::remove_dir_all(&root).unwrap();
+}
