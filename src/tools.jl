@@ -381,15 +381,27 @@ function _evict_codegraphs!()
     return nothing
 end
 
-function _load_codegraph!(root::AbstractString; files=nothing, full::Bool=false)
-    key = String(Pharos._normroot(root))
-    isdir(key) || error("$key is not a directory")
+function _load_codegraph!(
+    root::AbstractString;
+    files=nothing,
+    full::Bool=false,
+    use_cache::Bool=true,
+    cache_path::Union{Nothing, AbstractString}=nothing,
+    exclude::AbstractVector{<:AbstractString}=Pharos.DEFAULT_EXCLUDE,
+)
+    spec = Pharos._validate_target(root)
+    key = spec.is_single_file ? spec.abs_target : spec.root
+    eff_files = files !== nothing ? files : (spec.is_single_file ? String[spec.single_file] : nothing)
+    norm_ex = Pharos._normalize_exclude(exclude)
     g = get(CODE_GRAPHS, key, nothing)
     if g === nothing
         length(CODE_GRAPHS) >= MAX_CODE_GRAPHS && _evict_codegraphs!()
-        g = CODE_GRAPHS[key] = Pharos.CodeGraph(key; files)
+        g = CODE_GRAPHS[key] = use_cache ?
+            Pharos.load_or_build(root; cache_path=cache_path, save=true, files=files, exclude=norm_ex) :
+            Pharos.CodeGraph(root; files=files, exclude=norm_ex)
     else
-        Pharos.refresh!(g; files, full)
+        prev_ex = Pharos._normalize_exclude(get(g.last, "exclude", Pharos.DEFAULT_EXCLUDE))
+        Pharos.refresh!(g; files=eff_files, full=(full || prev_ex != norm_ex), exclude=norm_ex)
     end
     return g, key
 end
@@ -407,14 +419,21 @@ function _cite_codegraph!(g::Pharos.CodeGraph, key::AbstractString)
 end
 
 """
-    codegraph(root = active_root_or_workspace) -> Pharos.CodeGraph
+    codegraph(root = active_root_or_workspace; use_cache=true, cache_path=nothing, files=nothing, exclude=Pharos.DEFAULT_EXCLUDE) -> Pharos.CodeGraph
 
 The definitions, calls, includes and imports of the Julia, Python, Rust and
-WGSL files under `root`, brought up to date first. The call's X-Ray cites the
+WGSL files under directory or single source file `root`, loaded from disk cache
+when unchanged and refreshed incrementally. The call's X-Ray cites the
 graph's digest and which files were parsed again.
 """
-function codegraph(root::AbstractString=default_codegraph_root())
-    g, key = _load_codegraph!(root)
+function codegraph(
+    root::AbstractString=default_codegraph_root();
+    use_cache::Bool=true,
+    cache_path::Union{Nothing, AbstractString}=nothing,
+    files=nothing,
+    exclude::AbstractVector{<:AbstractString}=Pharos.DEFAULT_EXCLUDE,
+)
+    g, key = _load_codegraph!(root; use_cache, cache_path, files, exclude)
     LAST_CODEGRAPH_ROOT[] = key
     return _cite_codegraph!(g, key)
 end
@@ -433,13 +452,13 @@ end
     codegraph!(root::AbstractString) -> Pharos.CodeGraph
     codegraph!(nothing) -> Nothing
 
-Bind an external repository root as the session's active code graph root (useful
-in `open` workspaces whose default workspace directory is separate from the
-target repository), or pass `nothing` to reset back to `WORKSPACE_ROOT[]`.
+Bind an external repository root (or single source file) as the session's active
+code graph root (useful in `open` workspaces whose default workspace directory is
+separate from the target repository), or pass `nothing` to reset back to `WORKSPACE_ROOT[]`.
 """
 function codegraph!(root::AbstractString)
-    key = String(Pharos._normroot(root))
-    isdir(key) || error("$key is not a directory")
+    spec = Pharos._validate_target(root)
+    key = spec.is_single_file ? spec.abs_target : spec.root
     ACTIVE_CODEGRAPH_ROOT[] = key
     return codegraph(key)
 end
@@ -451,8 +470,10 @@ function codegraph!(::Nothing)
 end
 
 function codegraph!(g::Pharos.CodeGraph)
-    key = String(Pharos._normroot(g.root))
-    isdir(key) || error("$key is not a directory")
+    sf = string(get(g.last, "single_file", ""))
+    target = isempty(sf) ? Pharos._normroot(g.root) : replace(normpath(joinpath(Pharos._normroot(g.root), sf)), '\\' => '/')
+    spec = Pharos._validate_target(target)
+    key = spec.is_single_file ? spec.abs_target : spec.root
     CODE_GRAPHS[key] = g
     ACTIVE_CODEGRAPH_ROOT[] = key
     return codegraph(key)
@@ -474,7 +495,7 @@ use_codegraph!(root::AbstractString) = codegraph!(root)
 use_codegraph!(::Nothing) = codegraph!(nothing)
 use_codegraph!() = codegraph!()
 
-import .Pharos: definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph
+import .Pharos: definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph, format_impact, find_callers_across, dupes
 
 function _resolve_query_graph(graph, root)
     if graph !== nothing
@@ -530,12 +551,20 @@ callgraph(fn_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, d
 callgraph(fn_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
     _timed_op("pharos.callgraph", () -> Pharos.callgraph(g, fn_name; depth, direction, path_prefix, max_nodes, include_operators))
 
-pharos_impact(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, max_depth::Int=3, path_prefix::AbstractString="") =
-    _timed_op("pharos.impact", () -> Pharos.impact(_resolve_query_graph(graph, root), sym; max_depth, path_prefix))
-pharos_impact(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; max_depth::Int=3, path_prefix::AbstractString="") =
-    _timed_op("pharos.impact", () -> Pharos.impact(g, sym; max_depth, path_prefix))
-pharos_impact(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; max_depth::Int=3, path_prefix::AbstractString="") =
-    _timed_op("pharos.impact", () -> Pharos.impact(g, sym; max_depth, path_prefix))
+pharos_impact(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
+    _timed_op("pharos.impact", () -> Pharos.impact(_resolve_query_graph(graph, root), sym; max_depth, path_prefix, kwargs...))
+pharos_impact(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
+    _timed_op("pharos.impact", () -> Pharos.impact(g, sym; max_depth, path_prefix, kwargs...))
+pharos_impact(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
+    _timed_op("pharos.impact", () -> Pharos.impact(g, sym; max_depth, path_prefix, kwargs...))
+
+find_callers_across(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, path_prefix::AbstractString="", match::Symbol=:exact) =
+    _timed_op("pharos.find_callers_across", () -> Pharos.find_callers_across(_resolve_query_graph(graph, root), sym; path_prefix, match))
+find_callers_across(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; path_prefix::AbstractString="", match::Symbol=:exact) =
+    _timed_op("pharos.find_callers_across", () -> Pharos.find_callers_across(g, sym; path_prefix, match))
+
+dupes(; graph=nothing, root=nothing, kwargs...) =
+    _timed_op("pharos.dupes", () -> Pharos.dupes(_resolve_query_graph(graph, root); kwargs...))
 
 grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root=nothing, exts=nothing, kwargs...) =
     _timed_op("pharos.grep_defs", () -> Pharos.grep_defs(_resolve_query_graph(graph, root), pattern; path_prefix, exts, kwargs...))
@@ -653,10 +682,16 @@ Api.callgraph(g::Pharos.CodeGraph, fn_name::Union{AbstractString, Symbol}; depth
     callgraph(fn_name, g; depth, direction, path_prefix, max_nodes, include_operators)
 Api.callgraph(fn_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
     callgraph(fn_name, g; depth, direction, path_prefix, max_nodes, include_operators)
-Api.pharos_impact(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; max_depth::Int=3, path_prefix::AbstractString="") =
-    pharos_impact(g, sym; max_depth, path_prefix)
-Api.pharos_impact(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; max_depth::Int=3, path_prefix::AbstractString="") =
-    pharos_impact(g, sym; max_depth, path_prefix)
+Api.pharos_impact(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
+    pharos_impact(g, sym; max_depth, path_prefix, kwargs...)
+Api.pharos_impact(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
+    pharos_impact(g, sym; max_depth, path_prefix, kwargs...)
+Api.find_callers_across(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact) =
+    find_callers_across(g, sym; path_prefix, match)
+Api.find_callers_across(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; path_prefix::AbstractString="", match::Symbol=:exact) =
+    find_callers_across(g, sym; path_prefix, match)
+Api.dupes(g::Pharos.CodeGraph; kwargs...) = Pharos.dupes(g; kwargs...)
+Api.dupes(gs::AbstractVector{Pharos.CodeGraph}; kwargs...) = Pharos.dupes(gs; kwargs...)
 Api.grep_defs(g::Pharos.CodeGraph, pattern::Union{AbstractString, Regex}; path_prefix::AbstractString="", exts=nothing, kwargs...) =
     grep_defs(g, pattern; path_prefix, exts, kwargs...)
 Api.grep_defs(pattern::Union{AbstractString, Regex}, g::Pharos.CodeGraph; path_prefix::AbstractString="", exts=nothing, kwargs...) =
@@ -698,7 +733,8 @@ Palette Session & Code Tools:
   Api.certify_kernel(f, tt, args...; allow_any=false, allow_alloc=false, allow_mut=false, warmup=1)
   Api.warntype_summary(f, args...) Compact Type/Union/Any inference check.
   Api.use_codegraph!(g_or_root)    Bind an external CodeGraph as active for parameterless Api.definitions/callers.
-  Api.pharos_impact(sym; root=nothing, max_depth=3) Cycle-safe transitive caller blast radius.
+  Api.pharos_impact(sym; root=nothing, max_depth=3, all=false, timeout_s=10.0) / Api.format_impact(res)
+  Api.find_callers_across(sym; ...) / Api.dupes(; min_copies=2) / Api.definitions(sym; snippet_lines=8)
   Api.patch_file(path, target, replacement; dry_run=false, check_syntax=true) Atomic exact-match edit + Pharos refresh.
   Api.sandbox_eval(code; ...) / Api.pkg_test(pkg_dir; ...)  Clean subprocess verification & package tests (see :jobs).
   Api.revival_summary_mode!(:compact|:full)  Configure 1-line compact or full revival summary.
