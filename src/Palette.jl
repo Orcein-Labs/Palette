@@ -26,27 +26,38 @@ using UUIDs
 using Sockets
 using JSON
 using SHA
-using Joovy
 using PrecompileTools: @compile_workload
 using Base.CoreLogging: AbstractLogger, with_logger, current_logger
 using Statistics: mean as stdlib_mean, median as stdlib_median
 
+const _JOOVY_MODULE = Ref{Union{Nothing, Module}}(nothing)
+const _JOOVY_BINDER = Ref{Union{Nothing, Function}}(nothing)
+
+joovy_available()::Bool = _JOOVY_BINDER[] !== nothing
+
+function _register_joovy_extension!(joovy_mod::Module, binder::Function)
+    _JOOVY_MODULE[] = joovy_mod
+    _JOOVY_BINDER[] = binder
+    if isdefined(@__MODULE__, :GLOBAL_STATE) && GLOBAL_STATE[] !== nothing
+        try
+            bind_joovy!(GLOBAL_STATE[].eval_module)
+        catch
+        end
+    end
+    return nothing
+end
+
 """
     bind_joovy!(mod)
 
-Put Joovy's TTFX helpers on the session module. `joovy_use` / `joovy_compile_tiered`
-must compile into `mod`, not host `Main`.
+Put Joovy's TTFX helpers on the session module when the optional `Joovy`
+package extension (`PaletteJoovyExt`) is loaded. No-op when `Joovy` is not
+loaded, keeping `Palette` free of unregistered hard dependencies.
 """
 function bind_joovy!(mod::Module)
-    Core.eval(mod, :(const Joovy = $(Joovy)))
-    Core.eval(mod, :(joovy_compile_tiered(code::AbstractString; kwargs...) =
-        $(Joovy.joovy_compile_tiered)(String(code); mod=@__MODULE__, kwargs...)))
-    Core.eval(mod, :(joovy_use(path::AbstractString; kwargs...) =
-        $(Joovy.joovy_use)(String(path); mod=@__MODULE__, kwargs...)))
-    Core.eval(mod, :(joovy_warm(packages; kwargs...) = $(Joovy.joovy_warm)(packages; kwargs...)))
-    Core.eval(mod, :(prepare_cold_load!(args...; kwargs...) = $(Joovy.prepare_cold_load!)(args...; kwargs...)))
-    Core.eval(mod, :(finish_cold_load!() = $(Joovy.finish_cold_load!)()))
-    Core.eval(mod, :(compile_report() = $(Joovy.compile_report)()))
+    binder = _JOOVY_BINDER[]
+    binder === nothing && return nothing
+    Base.invokelatest(binder, mod)
     return nothing
 end
 
@@ -1833,7 +1844,8 @@ function sync_kernel_modules_to_main!(scope_mod::Module)
         val isa Module || continue
         _is_sandbox_module(val) && continue
         (val === scope_mod || val === Base || val === Core || val === Core.Main ||
-         val === Palette || val === Api || val === Pharos || val === Joovy) && continue
+         val === Palette || val === Api || val === Pharos ||
+         (_JOOVY_MODULE[] !== nothing && val === _JOOVY_MODULE[])) && continue
         _is_user_scope_module(val, scope_mod) || continue
         if latest_isdefined(Core.Main, sym)
             if Base.invokelatest(isconst, Core.Main, sym)

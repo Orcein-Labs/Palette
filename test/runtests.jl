@@ -599,8 +599,10 @@ end
     @test "r" in first.(rows)
     @test isempty(intersect(first.(rows), string.(collect(Palette.KERNEL_BINDINGS))))
     @test run("ls isa Function").data
-    @test run("Joovy isa Module").data
-    @test run("joovy_compile_tiered(\"joovy_t(x)=x+1\"; tier=1, name=:joovy_t)(1)").data == 2
+    if Palette.joovy_available()
+        @test run("Joovy isa Module").data
+        @test run("joovy_compile_tiered(\"joovy_t(x)=x+1\"; tier=1, name=:joovy_t)(1)").data == 2
+    end
 
     # turn code reaches authority through Palette, and nothing else of the package
     @test run("Palette.request_capability isa Function").data
