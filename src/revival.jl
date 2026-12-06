@@ -1133,7 +1133,14 @@ function log_definitions!(code::String, call::Int;
             # A method of another module's function (`Base.show`) cannot be
             # looked up by name here, so it is kept.
             bound = entry["names"]
-            !isempty(bound) && !any(n -> occursin('.', n) || latest_isdefined(failed_in, Symbol(n)), bound) && continue
+            if kind == "using"
+                # Kernel-provided constants (:Pharos, :Palette, :Api, :Joovy) are already
+                # bound before user code runs; a failed `using Pharos` must not enter
+                # DEFINITION_LOG and break every future revival.
+                (isempty(bound) || all(n -> Symbol(n) in KERNEL_BINDINGS || !latest_isdefined(failed_in, Symbol(n)), bound)) && continue
+            else
+                !isempty(bound) && !any(n -> occursin('.', n) || latest_isdefined(failed_in, Symbol(n)), bound) && continue
+            end
         end
         push!(DEFINITION_LOG, entry)
     end
@@ -1432,6 +1439,8 @@ function refusal_elements(w::Walk, x::AbstractArray{E}, depth::Int=0) where {E}
     return nothing
 end
 
+_canon_type_str(@nospecialize(x)) = Base.invokelatest(sprint, show, x; context=:module => Base)
+
 # Fields and field types of a kernel-defined type, as text: a type redefined
 # with a different layout, even one Serialization would accept, is caught.
 function type_fingerprint(mod::Module, name::String)
@@ -1460,8 +1469,8 @@ function type_fingerprint(mod::Module, name::String)
     t isa Function && return "function"
     u = Base.unwrap_unionall(t)
     u isa DataType || return nothing
-    return string(u.name.name, "{", join(string.(u.parameters), ","), "}:",
-                  isstructtype(u) && !isabstracttype(u) ? join(("$f::$(fieldtype(u, f))" for f in fieldnames(u)), ";") : "abstract",
+    return string(u.name.name, "{", join((_canon_type_str(p) for p in u.parameters), ","), "}:",
+                  isstructtype(u) && !isabstracttype(u) ? join(("$f::$(_canon_type_str(fieldtype(u, f)))" for f in fieldnames(u)), ";") : "abstract",
                   ismutabletype(u) ? ":mutable" : "")
 end
 
@@ -1470,7 +1479,7 @@ function method_set(mod::Module, name::String)
     latest_isdefined(mod, Symbol(name)) || return nothing
     f = latest_global(mod, Symbol(name))
     f isa Function || return nothing
-    return sort!([string(m.sig) for m in Base.invokelatest(methods, f) if m.module === mod])
+    return sort!([_canon_type_str(m.sig) for m in Base.invokelatest(methods, f) if m.module === mod])
 end
 
 # What makes the package environment what it is: data is deserialized only

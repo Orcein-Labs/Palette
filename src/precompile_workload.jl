@@ -99,18 +99,52 @@ end
                 rm(root; recursive=true, force=true)
             end
         end
-        let p_tmp = mktempdir()
+        let p_tmp = mktempdir(),
+            old_ws_wl = WORKSPACE_ROOT[],
+            old_active_cg = ACTIVE_CODEGRAPH_ROOT[],
+            old_last_cg = LAST_CODEGRAPH_ROOT[]
             try
                 p_repo = joinpath(p_tmp, "repo")
                 mkpath(p_repo)
-                write(joinpath(p_repo, "a.jl"), "struct S; x::Int; end\nf_wl(s::S) = s.x + 1\n")
+                write(joinpath(p_repo, "a.jl"), """
+                struct S; x::Int; end
+                @enum _WlTag::UInt8 begin
+                    _WL_OK = 0x01
+                    _WL_ALT = 0x02
+                end
+                f_wl(s::S) = s.x + 1
+                """)
+                write(joinpath(p_repo, "b.jl"), """
+                @enum _WlTag _WL_DUP = 1
+                g_wl_call(x) = f_wl(S(x))
+                """)
                 p_cache = joinpath(p_tmp, "pharos_wl.jls")
                 g_wl = Pharos.load_or_build(p_repo; cache_path=p_cache)
                 Pharos.load_or_build(p_repo; cache_path=p_cache)
                 Pharos.definitions(g_wl, "f_wl")
+                Pharos.definitions(g_wl, "_WlTag"; snippet_lines=2)
                 Pharos.callers(g_wl, "missing_wl")
                 Pharos.references(g_wl, ".x")
-                Pharos.impact(g_wl, "f_wl"; max_depth=2)
+                imp_wl = Pharos.impact(g_wl, "f_wl"; max_depth=2)
+                Pharos.format_impact(imp_wl)
+                Pharos.dupes(g_wl)
+                Pharos.find_duplicates(g_wl)
+                # Warm Palette/Api codegraph path end-to-end so first user Api.codegraph skips cold JIT
+                WORKSPACE_ROOT[] = p_repo
+                g_api = Api.codegraph(p_repo)
+                Api.codegraph(p_repo)
+                empty!(CODE_GRAPHS)
+                g_api2 = Api.codegraph(p_repo)
+                Api.definitions("f_wl"; graph=g_api2, snippet_lines=2)
+                Api.locate("f_wl"; graph=g_api2)
+                Api.dupes(; graph=g_api2)
+                Api.pharos_impact("f_wl"; graph=g_api2, max_depth=2)
+                sprint(show, MIME"text/plain"(), g_api2)
+                Pharos.selftest_security(p_tmp)
+                Api.lab()
+                Api.lab(:code)
+                Api.lab("grep")
+                Api.lab(:definitions)
                 bench_compare(x -> x + 1, x -> x + 1, 1; warmup=0, samples=2)
                 inspect_ircode(+, (Int, Int))
                 inspect_effects(+, (Int, Int))
@@ -122,6 +156,10 @@ end
                 merge_branch!(:_wl_b; dry_run=true, mod=WorkloadScope)
                 drop_branch!(:_wl_b; mod=WorkloadScope)
             finally
+                empty!(CODE_GRAPHS)
+                ACTIVE_CODEGRAPH_ROOT[] = old_active_cg
+                LAST_CODEGRAPH_ROOT[] = old_last_cg
+                WORKSPACE_ROOT[] = old_ws_wl
                 rm(p_tmp; recursive=true, force=true)
             end
         end

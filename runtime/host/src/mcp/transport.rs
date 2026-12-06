@@ -213,18 +213,10 @@ pub(crate) fn control_properties() -> Map<String, Value> {
 }
 
 // The ends of the two tools' descriptions, the same on both servers.
-pub(crate) const PALETTE_GUIDE: &str = "timeout_s sets this call's time limit; Palette.host_commands() lists the host commands allowed; \
-Palette.host_command(name; wait=false) runs longer host work as a job. context runs this one call \
-traced (records the method each top-level call dispatched to, see Palette.xray), reference \
-(registered reference implementations replace the fast ones), memoized, or budgeted \
-(budget={seconds, bytes}); Palette.context!(name) sets a session default. Api.promote(:f) keeps a \
-helper used in 3 successful calls as a project tool (.palette/tools); Api.tools() lists project and \
-trusted tools, which load on first call; Api.trust(:f) asks a human to approve it as trusted. \
-Api.definitions(name) and Api.callers(name) query the workspace code graph (Api.codegraph()). Each \
-top-level statement sees the methods earlier ones defined; a function body or let block that defines \
-methods with eval or include sees them only through Base.invokelatest(f, args...). A struct \
-redefined with a new layout is a new type: the reply names the values and methods still using the \
-old one.";
+pub(crate) const PALETTE_GUIDE: &str = "MCP transport: `source` passes Julia code, `payload` carries verbatim text/map, \
+`context` selects `normal|traced|reference|memoized|budgeted` (`budget={seconds, bytes}`), \
+`timeout_s` caps call time, and `workspace_id` routes worlds (`palette_workspace` also supports \
+`live_only` and `retain_state`). Inside Julia, call Api.lab() (pocket card), Api.lab(\"query\") (live search), or Api.lab(:sym) (signature + recipe).";
 
 pub(crate) const CONTROL_GUIDE: &str = "action=checkpoints lists the checkpoints Palette.checkpoint(name) saved; action=restore with \
 checkpoint=name restarts the world at that checkpoint (fork=true makes it a new world), after saving \
@@ -338,5 +330,22 @@ mod tests {
         assert_eq!(effective_mcp_timeout(180.0, Some(180.0)), (165.0, true));
         assert_eq!(effective_mcp_timeout(600.0, Some(180.0)), (165.0, true));
         assert_eq!(effective_mcp_timeout(600.0, None), (600.0, false));
+    }
+
+    #[test]
+    fn w9b2_palette_guide_is_trimmed_and_points_to_api_lab() {
+        assert!(PALETTE_GUIDE.len() <= 460, "PALETTE_GUIDE too long: {} bytes", PALETTE_GUIDE.len());
+        for token in [
+            "source",
+            "payload",
+            "context",
+            "timeout_s",
+            "workspace_id",
+            "live_only",
+            "retain_state",
+            "Inside Julia, call Api.lab() (pocket card), Api.lab(\"query\") (live search), or Api.lab(:sym) (signature + recipe).",
+        ] {
+            assert!(PALETTE_GUIDE.contains(token), "missing token `{token}` in PALETTE_GUIDE");
+        }
     }
 }

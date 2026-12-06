@@ -88,18 +88,28 @@ pub(crate) fn returncode(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| -status.signal().unwrap_or(0))
 }
 
-/// Closes a child's stdin, then gives it `grace` to exit before SIGTERM,
-/// then 5 s before SIGKILL. True if it had to be signalled.
-pub(crate) fn retire(child: &mut Child, grace: Duration) -> (i32, bool) {
-    if let Some(code) = wait_for(child, grace) {
-        return (code, false);
+/// Closes a child's stdin, waits `eof_grace` for clean exit before SIGTERM,
+/// then waits `term_grace` before SIGKILL. True if it had to be signalled.
+pub(crate) fn retire_with_timeouts(child: &mut Child, eof_grace: Duration, term_grace: Duration) -> (i32, bool) {
+    if !eof_grace.is_zero() {
+        if let Some(code) = wait_for(child, eof_grace) {
+            return (code, false);
+        }
+    } else if let Ok(Some(status)) = child.try_wait() {
+        return (returncode(status), false);
     }
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-    if let Some(code) = wait_for(child, Duration::from_secs(5)) {
+    if let Some(code) = wait_for(child, term_grace) {
         return (code, true);
     }
     let _ = child.kill();
     (child.wait().map(returncode).unwrap_or(-9), true)
+}
+
+/// Closes a child's stdin, then gives it `grace` to exit before SIGTERM,
+/// then 5 s before SIGKILL. True if it had to be signalled.
+pub(crate) fn retire(child: &mut Child, grace: Duration) -> (i32, bool) {
+    retire_with_timeouts(child, grace, Duration::from_secs(5))
 }
 
 /// The same as `retire` for a process another thread owns, by pid; for the
@@ -498,6 +508,7 @@ struct Adapter {
     /// palette_control status reports.
     kernel_costs: Option<Map<String, Value>>,
     refresh_pending: Option<Map<String, Value>>,
+    fast_stopped: bool,
 }
 
 pub(crate) fn env(key: &str) -> Option<String> {
@@ -650,6 +661,7 @@ impl Adapter {
             connection_failure: None,
             kernel_costs: None,
             refresh_pending: None,
+            fast_stopped: false,
         })
     }
 
@@ -681,16 +693,38 @@ impl Adapter {
         }
     }
 
-    fn stop(&mut self) -> Value {
+    fn stop_with_grace(&mut self, eof_grace: Duration, term_grace: Duration) -> Value {
         let Some(mut child) = self.proc.take() else {
             return json!({"stopped": false, "returncode": null, "timed_out": false});
         };
         self.live.lock().unwrap().stdin = None;
-        // The Rust owner gives its last snapshot up to 30s before killing it.
-        let (code, timed_out) = retire(&mut child, Duration::from_secs(35));
+        let (code, timed_out) = retire_with_timeouts(&mut child, eof_grace, term_grace);
         self.live.lock().unwrap().pid = None;
         self.frames = None;
         json!({"stopped": true, "returncode": code, "timed_out": timed_out})
+    }
+
+    fn stop(&mut self) -> Value {
+        // The Rust owner gives its last snapshot up to 30s before killing it.
+        self.stop_with_grace(Duration::from_secs(35), Duration::from_secs(5))
+    }
+
+    fn stop_fast(&mut self) -> Value {
+        if let Some(proc_pid) = self.proc.as_ref().map(|c| c.id()) {
+            if let Some((pid, pgid)) = read_worker_pid_info(&self.state_dir) {
+                if pid_alive(pid) && is_descendant_pid(proc_pid, pid) {
+                    if let Some(pg) = pgid {
+                        unsafe {
+                            libc::kill(-pg as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        self.stop_with_grace(Duration::ZERO, Duration::from_millis(250))
     }
 
     fn alive(&mut self) -> bool {
@@ -1270,6 +1304,11 @@ impl Adapter {
             Some(Value::String(m)) => m.as_str(),
             Some(other) => return Err(fail(patch::no_attribute(other, "startswith"))),
         };
+        if method == "palette/fast_stop" {
+            self.stop_fast();
+            self.fast_stopped = true;
+            return Ok(None);
+        }
         if method.starts_with("notifications/") {
             return Ok(None);
         }
@@ -1338,7 +1377,11 @@ pub(crate) fn main() -> i32 {
         let raw = String::from_utf8_lossy(&buf);
         match adapter.handle(&raw, &mut caller) {
             Ok(Some(frame)) => emit(&frame),
-            Ok(None) => {}
+            Ok(None) => {
+                if adapter.fast_stopped {
+                    return 0;
+                }
+            }
             Err((mid, e)) => emit(&json!({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": e.message}})),
         }
     }

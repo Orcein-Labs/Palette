@@ -5,7 +5,7 @@ using SHA
 export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
        fields, callgraph, impact, codegraph, format_impact, find_callers_across, dupes,
-       Reference, StructFieldInfo, DEFAULT_EXCLUDE
+       selftest_security, Reference, StructFieldInfo, DEFAULT_EXCLUDE
 
 const INDEX_CACHE_FORMAT = 3
 
@@ -1686,7 +1686,7 @@ end
 
 dupes(g::CodeGraph; kwargs...) = dupes(CodeGraph[g]; kwargs...)
 
-const _DUP_DEFAULT_KINDS = (:function, :struct, :fn)
+const _DUP_DEFAULT_KINDS = (:function, :struct, :fn, :enum)
 
 function _dup_kind_category(k::Symbol)
     k === :fn && return :function
@@ -1694,15 +1694,15 @@ function _dup_kind_category(k::Symbol)
 end
 
 """
-    find_duplicates(g::CodeGraph; kinds=(:function, :struct, :fn), path_prefix="", across_files=true)
-    find_duplicates(gs::AbstractVector{CodeGraph}; kinds=(:function, :struct, :fn), path_prefix="", across_files=true)
+    find_duplicates(g::CodeGraph; kinds=(:function, :struct, :fn, :enum), path_prefix="", across_files=true)
+    find_duplicates(gs::AbstractVector{CodeGraph}; kinds=(:function, :struct, :fn, :enum), path_prefix="", across_files=true)
 
-Report duplicate function/struct names across files or repos with exact locations.
+Report duplicate function/struct/enum names across files or repos with exact locations.
 Returns NamedTuples `(name, kind, count, locations)` where each entry in `locations`
 is `(root, file, line, location, kind)`.
 """
 function find_duplicates(gs::AbstractVector{CodeGraph};
-                         kinds=(:function, :struct, :fn),
+                         kinds=_DUP_DEFAULT_KINDS,
                          path_prefix::AbstractString="",
                          across_files::Bool=true)
     kind_set = Set{Symbol}(kinds)
@@ -1783,6 +1783,8 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
       Report duplicate function/struct names across files in one `CodeGraph` or across `Vector{CodeGraph}`.
   Pharos.dupes(g; min_copies=2, unique_files_only=true)
       Bloat-hunter returning both duplicate symbol definitions and identical-file SHA-256 clones.
+  Pharos.selftest_security(root="")
+      Fast (< 0.5s) verification of symlink snippet refusal, UID-scoped 0o700/0o600 cache perms, and timeout clamp.
 
 4. `FileEntry` Fields (`g.files[relpath]`)
   path::String                      Relative path from `g.root` (forward slashes)
@@ -2002,9 +2004,9 @@ function _current_euid()::UInt32
     return Sys.isunix() ? ccall(:geteuid, UInt32, ()) : UInt32(0)
 end
 
-function _ensure_private_tmp_cache_dir!()::Union{String, Nothing}
+function _ensure_private_tmp_cache_dir!(base_tmp::AbstractString=tempdir())::Union{String, Nothing}
     uid = _current_euid()
-    d = joinpath(tempdir(), "palette_pharos_cache_$(uid)")
+    d = joinpath(String(base_tmp), "palette_pharos_cache_$(uid)")
     if ispath(d) || islink(d)
         st = try
             lstat(d)
@@ -2639,6 +2641,130 @@ function load_or_build(
     return g
 end
 
+"""
+    selftest_security(root::AbstractString="") -> NamedTuple
+
+Run fast (< 0.5s) security & boundary self-checks verifying:
+1. Symlinked files never leak source snippets via `definitions(...; snippet_lines=...)` or
+   `_read_lines_cached`, and path-traversal paths are rejected.
+2. Cache directories (`save_index`, `_ensure_private_tmp_cache_dir!`) enforce non-symlink,
+   UID-scoped `0o700` directory and `0o600` file permissions (and refuse symlink cache dirs).
+3. Extreme `impact(...; timeout_s=1e20)` deadlines clamp cleanly without `UInt64` overflow.
+
+Runs inside an isolated scratch directory (under `root` if given, or `mktempdir()`),
+removes all scratch artifacts in `finally`, and throws `ErrorException` if any check fails.
+"""
+function selftest_security(root::AbstractString="")
+    t0 = time_ns()
+    own_base = isempty(strip(String(root)))
+    base = own_base ? mktempdir() : abspath(expanduser(String(root)))
+    created_base = own_base || !ispath(base)
+    created_base && !isdir(base) && mkpath(base)
+    isdir(base) || throw(ArgumentError("Pharos.selftest_security: root must be a directory, got $(root)"))
+    work = mktempdir(base)
+    uid = _current_euid()
+    try
+        repo = joinpath(work, "repo")
+        ext = joinpath(work, "ext")
+        cache_dir = joinpath(work, "sec_cache")
+        mkpath(joinpath(repo, "src"))
+        mkpath(ext)
+
+        secret_path = joinpath(ext, "secret.txt")
+        write(secret_path, "PHAROS_SECURITY_SECRET_CANARY\n")
+
+        safe_path = joinpath(repo, "src", "safe.jl")
+        write(safe_path, """
+        function _selftest_sec_fn(x::Int)
+            return x + 1
+        end
+        """)
+        write(joinpath(repo, "src", "caller.jl"), """
+        _selftest_sec_caller(x::Int) = _selftest_sec_fn(x) * 2
+        """)
+
+        g = CodeGraph(repo)
+        hits_plain = definitions(g, "_selftest_sec_fn"; snippet_lines=3)
+        (length(hits_plain) == 1 && occursin("return x + 1", hits_plain[1].snippet)) ||
+            error("Pharos.selftest_security failed: baseline snippet check failed")
+
+        traversal_blocked = _clean_relpath_under_root(repo, "../../etc/passwd") === nothing &&
+                            _clean_relpath_under_root(repo, "/etc/passwd") === nothing
+        traversal_blocked || error("Pharos.selftest_security failed: path traversal check failed")
+
+        symlink_refusal = true
+        symlink_cache_refused = true
+        if Sys.isunix()
+            rm(safe_path)
+            symlink(secret_path, safe_path)
+            hits_sym = definitions(g, "_selftest_sec_fn"; snippet_lines=3)
+            raw_sym = _read_lines_cached(g, "src/safe.jl", Dict{String, Vector{String}}())
+            symlink_refusal = length(hits_sym) == 1 &&
+                              isempty(hits_sym[1].snippet) &&
+                              !occursin("CANARY", hits_sym[1].snippet) &&
+                              isempty(raw_sym)
+            symlink_refusal || error("Pharos.selftest_security failed: symlink snippet leaked or was not refused")
+
+            atk_tmp = joinpath(work, "atk_tmp")
+            mkpath(atk_tmp)
+            symlink(ext, joinpath(atk_tmp, "palette_pharos_cache_$(uid)"))
+            symlink_cache_refused = _ensure_private_tmp_cache_dir!(atk_tmp) === nothing
+            symlink_cache_refused || error("Pharos.selftest_security failed: symlink fallback cache dir was not refused")
+        end
+
+        cpath = joinpath(cache_dir, "selftest_index.jls")
+        saved = save_index(g, cpath)
+        reloaded = load_index(saved; expected_root=g.root)
+        reloaded !== nothing || error("Pharos.selftest_security failed: saved index reload failed")
+
+        cache_dir_mode = UInt32(0)
+        cache_file_mode = UInt32(0)
+        if Sys.isunix()
+            st_dir = lstat(cache_dir)
+            st_file = lstat(saved)
+            cache_dir_mode = UInt32(st_dir.mode & 0o777)
+            cache_file_mode = UInt32(st_file.mode & 0o777)
+            (!islink(st_dir) && isdir(st_dir) && UInt32(st_dir.uid) == uid && cache_dir_mode == 0o700) ||
+                error("Pharos.selftest_security failed: cache directory permissions $(string(cache_dir_mode, base=8)) != 700 or uid mismatch")
+            (!islink(st_file) && isfile(st_file) && UInt32(st_file.uid) == uid && cache_file_mode == 0o600) ||
+                error("Pharos.selftest_security failed: cache file permissions $(string(cache_file_mode, base=8)) != 600 or uid mismatch")
+
+            clean_tmp = joinpath(work, "priv_tmp")
+            mkpath(clean_tmp)
+            priv_tmp = _ensure_private_tmp_cache_dir!(clean_tmp)
+            priv_tmp !== nothing || error("Pharos.selftest_security failed: _ensure_private_tmp_cache_dir! returned nothing")
+            st_pt = lstat(priv_tmp)
+            pt_mode = UInt32(st_pt.mode & 0o777)
+            (!islink(st_pt) && isdir(st_pt) && UInt32(st_pt.uid) == uid && pt_mode == 0o700) ||
+                error("Pharos.selftest_security failed: private tmp cache dir failed UID/0o700/non-symlink check")
+        end
+
+        res_huge = impact(g, "_selftest_sec_fn"; timeout_s=1e20, max_depth=2)
+        timeout_clamp = res_huge.timed_out === false && res_huge.total_callers == 1
+        timeout_clamp || error("Pharos.selftest_security failed: impact(timeout_s=1e20) clamp check failed")
+
+        elapsed_s = (time_ns() - t0) / 1.0e9
+        return (
+            ok=true,
+            symlink_refusal=symlink_refusal,
+            symlink_cache_refused=symlink_cache_refused,
+            traversal_blocked=traversal_blocked,
+            cache_dir_mode=cache_dir_mode,
+            cache_file_mode=cache_file_mode,
+            uid=uid,
+            timeout_clamp=timeout_clamp,
+            elapsed_s=elapsed_s,
+        )
+    finally
+        rm(work; recursive=true, force=true)
+        if own_base
+            rm(base; recursive=true, force=true)
+        elseif created_base && isdir(base) && isempty(readdir(base))
+            rm(base; recursive=true, force=true)
+        end
+    end
+end
+
 function Base.show(io::IO, ::MIME"text/plain", g::CodeGraph)
     for lang in (:julia, :python, :rust, :wgsl)
         fs = [e for e in values(g.files) if e.language === lang]
@@ -2929,6 +3055,10 @@ function _jspecial!(st::JState, h::Symbol, a::Vector{Any}, line::Int, encl::Stri
         end
         return line
     elseif h === :macrocall && !isempty(a)
+        if _is_macro_name(a[1], "@enum")
+            r_enum = _jenum!(st, a, line, encl)
+            r_enum === nothing || return r_enum
+        end
         mname = _dotted(a[1])
         if mname !== nothing && mname != "@doc"
             push!(st.refs, Reference(encl, mname, :macro, line, ""))
@@ -2952,6 +3082,65 @@ function _jspecial!(st::JState, h::Symbol, a::Vector{Any}, line::Int, encl::Stri
         return line
     end
     return nothing
+end
+
+function _is_macro_name(head, target::String)::Bool
+    head === Symbol(target) && return true
+    head isa GlobalRef && String(head.name) == target && return true
+    d = _dotted(head)
+    return d !== nothing && (d == target || endswith(d, "." * target))
+end
+
+function _enum_header(hdr)
+    if hdr isa Symbol
+        return (string(hdr), nothing)
+    elseif hdr isa Expr && hdr.head === :(::) && length(hdr.args) == 2 && hdr.args[1] isa Symbol
+        return (string(hdr.args[1]), hdr.args[2])
+    end
+    return nothing
+end
+
+function _scan_enum_member!(st::JState, item, cur_line::Int, enum_name::String)::Int
+    item isa LineNumberNode && return item.line
+    item isa String && return cur_line
+    if item isa Expr && item.head === :macrocall && !isempty(item.args) && _is_macro_name(item.args[1], "@doc")
+        length(item.args) >= 2 && item.args[2] isa LineNumberNode && (cur_line = item.args[2].line)
+        return _scan_enum_member!(st, item.args[end], cur_line, enum_name)
+    elseif item isa Symbol
+        item !== :_ && Base.isidentifier(item) && push!(st.defs, Definition(string(item), :const, cur_line))
+        return cur_line
+    elseif item isa Expr && item.head === :(=) && length(item.args) == 2 && item.args[1] isa Symbol
+        push!(st.defs, Definition(string(item.args[1]), :const, cur_line))
+        return _jscan!(st, item.args[2], cur_line, enum_name)
+    elseif item isa Expr && item.head === :block
+        for sub in item.args
+            cur_line = _scan_enum_member!(st, sub, cur_line, enum_name)
+        end
+        return cur_line
+    end
+    return _jscan!(st, item, cur_line, enum_name)
+end
+
+function _jenum!(st::JState, a::Vector{Any}, line::Int, encl::String)
+    enum_line = line
+    cur_line = line
+    idx = 2
+    while idx <= length(a) && a[idx] isa LineNumberNode
+        cur_line = a[idx].line
+        idx += 1
+    end
+    idx <= length(a) || return nothing
+    parsed = _enum_header(a[idx])
+    parsed === nothing && return nothing
+    enum_name, type_expr = parsed
+    mname = a[1] isa GlobalRef ? string(a[1].name) : _dotted(a[1])
+    mname !== nothing && push!(st.refs, Reference(encl, mname, :macro, enum_line, ""))
+    push!(st.defs, Definition(enum_name, :enum, enum_line))
+    type_expr === nothing || (cur_line = _jscan!(st, type_expr, cur_line, enum_name))
+    for k in (idx + 1):length(a)
+        cur_line = _scan_enum_member!(st, a[k], cur_line, enum_name)
+    end
+    return cur_line
 end
 
 function _jdef!(st::JState, kind::Symbol, name::String, core, rest, line::Int, encl::String)::Int
