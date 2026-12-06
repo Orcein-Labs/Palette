@@ -193,7 +193,7 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
                              "PALETTE_STATE_DIR" => sub_sd,
                              "OPENBLAS_NUM_THREADS" => "1")
 
-                # Session 1: first-ever Api.codegraph + using UUIDs + UUID struct + failed `using Pharos`
+                # Session 1: first-ever Api.codegraph + using UUIDs + UUID struct + failed `using Pharos` + successful `using .Pharos` before error (HI-M1)
                 reqs1 = join([
                     JSON.json(Dict("request_id" => "1", "kind" => "EXECUTE",
                         "code" => "g = Api.codegraph($(repr(repo))); length(Api.definitions(\"_ProbeTag\"; graph=g))")),
@@ -201,6 +201,8 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
                         "code" => "using UUIDs; struct _W9AUuidBox; id::UUID; end; box = _W9AUuidBox(uuid4()); box.id")),
                     JSON.json(Dict("request_id" => "3", "kind" => "EXECUTE",
                         "code" => "using Pharos; 1")),
+                    JSON.json(Dict("request_id" => "3b", "kind" => "EXECUTE",
+                        "code" => "using .Pharos; error(\"intentional_after_using_dot_pharos\")")),
                 ], "\n") * "\n"
                 out1 = IOBuffer(); err1 = IOBuffer()
                 p1 = open(pipeline(cmd; stdout=out1, stderr=err1), "w")
@@ -212,7 +214,7 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
                 @test !occursin("Main.UUIDs", combined1)
                 @test !occursin("WARNING:", s_err1)
                 lines1 = filter(!isempty, split(s_out1, '\n'))
-                @test length(lines1) == 4  # HELLO + 3 RESULT
+                @test length(lines1) == 5  # HELLO + 4 RESULT
                 r1 = JSON.parse(lines1[2])
                 @test r1["success"] == true
                 @test r1["data"] == 1
@@ -221,11 +223,13 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
                 @test r2["success"] == true
                 r3 = JSON.parse(lines1[4])
                 @test r3["success"] == false
+                r3b = JSON.parse(lines1[5])
+                @test r3b["success"] == false
 
-                # Session 2: revival preserves _W9AUuidBox without Main.UUIDs warning or stale `using Pharos`
+                # Session 2: revival preserves _W9AUuidBox AND unqualified CodeGraph from `using .Pharos`, without stale `using Pharos`
                 reqs2 = join([
                     JSON.json(Dict("request_id" => "4", "kind" => "EXECUTE",
-                        "code" => "(box.id isa UUID, length(Api.definitions(\"probe_fn\"; root=$(repr(repo)))))")),
+                        "code" => "(box.id isa UUID, length(Api.definitions(\"probe_fn\"; root=$(repr(repo)))), CodeGraph === Pharos.CodeGraph)")),
                 ], "\n") * "\n"
                 out2 = IOBuffer(); err2 = IOBuffer()
                 p2 = open(pipeline(cmd; stdout=out2, stderr=err2), "w")
@@ -240,7 +244,7 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
                 @test length(lines2) == 2  # HELLO + 1 RESULT
                 r4 = JSON.parse(lines2[2])
                 @test r4["success"] == true
-                @test r4["data"] == Any[true, 1]
+                @test r4["data"] == Any[true, 1, true]
                 @test !any(msg -> occursin("using Pharos", string(msg)), get(r4["revival"], "lost", Any[]))
             end
         finally

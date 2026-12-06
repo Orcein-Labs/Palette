@@ -369,6 +369,44 @@ fn read_partial_stdout_in_state(state_dir: &Path) -> String {
     util::tail(&String::from_utf8_lossy(&bytes), 16_384)
 }
 
+/// Verify that `pgid` read from writable `state_dir/.worker_pid` actually matches
+/// the kernel-reported process group of the verified descendant `pid`, AND that
+/// `pid` is the leader of that process group (`pg == pid && getpgid(pid) == pg`).
+/// Prevents sandboxed code from forging `.worker_pid` to kill arbitrary process groups.
+fn verified_worker_pgid(pid: i32, pgid: Option<i32>) -> Option<i32> {
+    let pg = pgid?;
+    if pg <= 1 || pg != pid {
+        return None;
+    }
+    let actual_pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+    if actual_pgid == pg as libc::pid_t {
+        Some(pg)
+    } else {
+        None
+    }
+}
+
+/// Kill a verified descendant `pid`, and kill its process group `-pg` ONLY when
+/// `verified_worker_pgid(pid, pgid)` proves `pg` genuinely belongs to `pid`.
+fn kill_verified_worker_pid_and_group(pid: i32, pgid: Option<i32>) {
+    if let Some(pg) = verified_worker_pgid(pid, pgid) {
+        unsafe {
+            libc::kill(-pg as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+fn fast_stop_worker_in_state_dir(state_dir: &Path, proc_pid: u32) {
+    if let Some((pid, pgid)) = read_worker_pid_info(state_dir) {
+        if pid_alive(pid) && is_descendant_pid(proc_pid, pid) {
+            kill_verified_worker_pid_and_group(pid, pgid);
+        }
+    }
+}
+
 fn pid_alive(pid: i32) -> bool {
     if pid <= 1 {
         return false;
@@ -442,14 +480,7 @@ pub(crate) fn interrupt_worker_in_state_dir(
         });
     }
     // Still wedged after grace (e.g., native C/BLAS or non-yielding loop): hard kill.
-    if let Some(pg) = pgid {
-        unsafe {
-            libc::kill(-pg as libc::pid_t, libc::SIGKILL);
-        }
-    }
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
+    kill_verified_worker_pid_and_group(pid, pgid);
     let settle = Instant::now() + Duration::from_secs(1);
     while Instant::now() < settle && is_busy() {
         std::thread::sleep(Duration::from_millis(25));
@@ -711,18 +742,7 @@ impl Adapter {
 
     fn stop_fast(&mut self) -> Value {
         if let Some(proc_pid) = self.proc.as_ref().map(|c| c.id()) {
-            if let Some((pid, pgid)) = read_worker_pid_info(&self.state_dir) {
-                if pid_alive(pid) && is_descendant_pid(proc_pid, pid) {
-                    if let Some(pg) = pgid {
-                        unsafe {
-                            libc::kill(-pg as libc::pid_t, libc::SIGKILL);
-                        }
-                    }
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                    }
-                }
-            }
+            fast_stop_worker_in_state_dir(&self.state_dir, proc_pid);
         }
         self.stop_with_grace(Duration::ZERO, Duration::from_millis(250))
     }
@@ -1477,5 +1497,80 @@ mod tests {
     #[test]
     fn receipts_dir_sits_beside_the_state_dir() {
         assert_eq!(receipts_dir(Path::new("/a/state")), PathBuf::from("/a/state.receipts"));
+    }
+
+    #[test]
+    fn w9_b1_forged_pgid_decoy_survives_interrupt_and_stop_fast() {
+        use std::os::unix::process::CommandExt;
+
+        let tmp = std::env::temp_dir().join(format!("palette_b1_forged_pgid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Spawn an unrelated decoy process in its own process group.
+        let mut decoy = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn decoy sleep");
+        let decoy_pid = decoy.id() as i32;
+        let decoy_pgid = unsafe { libc::getpgid(decoy_pid as libc::pid_t) } as i32;
+        assert_eq!(decoy_pgid, decoy_pid);
+
+        // Helper to spawn a parent -> child chain (simulating palette-host -> julia worker)
+        // and forge state_dir/.worker_pid with the real child pid + decoy's forged pgid.
+        let spawn_forged_worker = |state_dir: &Path, decoy_pg: i32| -> (Child, i32) {
+            let mut parent = Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 30 & child=$!; echo $child; wait $child"])
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("spawn parent shell");
+            let mut reader = BufReader::new(parent.stdout.take().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let child_pid: i32 = line.trim().parse().expect("parse descendant child pid");
+            assert!(is_descendant_pid(parent.id(), child_pid));
+            fs::write(
+                state_dir.join(".worker_pid"),
+                format!("{{\"pid\": {child_pid}, \"pgid\": {decoy_pg}}}\n"),
+            )
+            .unwrap();
+            (parent, child_pid)
+        };
+
+        // 1. Test interrupt_worker_in_state_dir (hard SIGKILL fallback with forged pgid).
+        let sd_int = tmp.join("int");
+        fs::create_dir_all(&sd_int).unwrap();
+        let (mut p_int, child_int) = spawn_forged_worker(&sd_int, decoy_pgid);
+        assert_eq!(verified_worker_pgid(child_int, Some(decoy_pgid)), None);
+        let res = interrupt_worker_in_state_dir(
+            &sd_int,
+            Some(p_int.id()),
+            Duration::from_millis(50),
+            || true,
+        );
+        assert_eq!(res["method"], json!("sigkill"));
+        // Decoy MUST survive!
+        assert!(decoy.try_wait().unwrap().is_none(), "decoy process group was killed by forged pgid in interrupt!");
+        assert!(pid_alive(decoy_pid));
+        let _ = p_int.kill();
+        let _ = p_int.wait();
+
+        // 2. Test fast_stop_worker_in_state_dir (the exact helper invoked by Adapter::stop_fast).
+        let sd_fast = tmp.join("fast");
+        fs::create_dir_all(&sd_fast).unwrap();
+        let (mut p_fast, child_fast) = spawn_forged_worker(&sd_fast, decoy_pgid);
+        assert_eq!(verified_worker_pgid(child_fast, Some(decoy_pgid)), None);
+        fast_stop_worker_in_state_dir(&sd_fast, p_fast.id());
+        let _ = retire_with_timeouts(&mut p_fast, Duration::ZERO, Duration::from_millis(250));
+        // Decoy MUST survive!
+        assert!(decoy.try_wait().unwrap().is_none(), "decoy process group was killed by forged pgid in stop_fast!");
+        assert!(pid_alive(decoy_pid));
+
+        // Clean up decoy cleanly.
+        let _ = decoy.kill();
+        let _ = decoy.wait();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

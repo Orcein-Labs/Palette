@@ -1091,6 +1091,17 @@ end
 # A logged definition statement: the Expr itself when it was kept, else its text.
 logged_statement(e) = haskey(e, "expr_hex") ? deserialize(IOBuffer(hex2bytes(e["expr_hex"]))) : Meta.parse(e["code"])
 
+function _is_relative_using(st::Expr)::Bool
+    st.head === :using || return false
+    for arg in st.args
+        mod_expr = (arg isa Expr && arg.head === :(:)) ? arg.args[1] : arg
+        if mod_expr isa Expr && mod_expr.head === :. && !isempty(mod_expr.args) && mod_expr.args[1] === :.
+            return true
+        end
+    end
+    return false
+end
+
 function log_definitions!(code::String, call::Int;
                           failed_in::Union{Nothing, Module}=nothing,
                           eval_mod::Union{Nothing, Module}=(failed_in !== nothing ? failed_in :
@@ -1135,9 +1146,14 @@ function log_definitions!(code::String, call::Int;
             bound = entry["names"]
             if kind == "using"
                 # Kernel-provided constants (:Pharos, :Palette, :Api, :Joovy) are already
-                # bound before user code runs; a failed `using Pharos` must not enter
-                # DEFINITION_LOG and break every future revival.
-                (isempty(bound) || all(n -> Symbol(n) in KERNEL_BINDINGS || !latest_isdefined(failed_in, Symbol(n)), bound)) && continue
+                # bound before user code runs; a failed non-relative `using Pharos` must not
+                # enter DEFINITION_LOG and break future revivals. Relative `using .Pharos`
+                # brings unqualified exports into scope and IS kept when bound (HI-M1).
+                if _is_relative_using(st)
+                    !isempty(bound) && !any(n -> occursin('.', n) || latest_isdefined(failed_in, Symbol(n)), bound) && continue
+                else
+                    (isempty(bound) || all(n -> Symbol(n) in KERNEL_BINDINGS || !latest_isdefined(failed_in, Symbol(n)), bound)) && continue
+                end
             else
                 !isempty(bound) && !any(n -> occursin('.', n) || latest_isdefined(failed_in, Symbol(n)), bound) && continue
             end
