@@ -9,6 +9,7 @@ use crate::broker::{self, Broker, BrokerConfig, BrokerServer};
 use crate::sandbox::{self, SandboxSpec};
 use crate::util;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -116,6 +117,41 @@ pub struct Turn<'a> {
     pub caller: Option<String>,
 }
 
+pub enum LineEvent {
+    Line(Option<String>),
+    Stop,
+}
+
+struct StderrRing {
+    buf: VecDeque<u8>,
+    cap: usize,
+}
+
+impl StderrRing {
+    fn new(cap: usize) -> Self {
+        Self { buf: VecDeque::with_capacity(cap.min(4096)), cap }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.len() >= self.cap {
+            self.buf.clear();
+            self.buf.extend(&bytes[bytes.len() - self.cap..]);
+            return;
+        }
+        let overflow = (self.buf.len() + bytes.len()).saturating_sub(self.cap);
+        for _ in 0..overflow {
+            self.buf.pop_front();
+        }
+        self.buf.extend(bytes);
+    }
+
+    fn tail_str(&self, max_chars: usize) -> String {
+        let bytes: Vec<u8> = self.buf.iter().copied().collect();
+        let s = String::from_utf8_lossy(&bytes);
+        util::tail(&s, max_chars)
+    }
+}
+
 pub struct PaletteSession {
     pub session_id: String,
     pub epoch: String,
@@ -130,8 +166,10 @@ pub struct PaletteSession {
     worker_pid: u32,
     child: Child,
     stdin: Option<ChildStdin>,
-    lines: Receiver<Option<String>>,
-    stderr_tail: Arc<Mutex<String>>,
+    lines: Receiver<LineEvent>,
+    line_tx: mpsc::Sender<LineEvent>,
+    stderr_tail: Arc<Mutex<StderrRing>>,
+    write_buf: Vec<u8>,
     next_request_id: u64,
     server: Option<BrokerServer>,
     cleanser: PaletteCleanser,
@@ -214,9 +252,17 @@ fn after_kernel_stop(revives: bool) -> &'static str {
 
 impl PaletteSession {
     pub fn start(o: SessionOptions, stop: Arc<AtomicBool>) -> Result<PaletteSession, SessionError> {
+        Self::start_with_stop_notify(o, stop, None)
+    }
+
+    pub fn start_with_stop_notify(
+        o: SessionOptions,
+        stop: Arc<AtomicBool>,
+        line_stop: Option<Arc<Mutex<Option<mpsc::Sender<LineEvent>>>>>,
+    ) -> Result<PaletteSession, SessionError> {
         let session_id = format!("palette-{}", util::hex(16));
         let mut cleanser = PaletteCleanser::default();
-        match Self::start_inner(&o, &session_id, &mut cleanser, stop) {
+        match Self::start_inner(&o, &session_id, &mut cleanser, stop, line_stop) {
             Ok(s) => Ok(s),
             Err(e) => {
                 // A failure anywhere in startup must not leak the depot clone,
@@ -227,8 +273,13 @@ impl PaletteSession {
         }
     }
 
-    fn start_inner(o: &SessionOptions, session_id: &str, cleanser: &mut PaletteCleanser, stop: Arc<AtomicBool>)
-        -> Result<PaletteSession, SessionError> {
+    fn start_inner(
+        o: &SessionOptions,
+        session_id: &str,
+        cleanser: &mut PaletteCleanser,
+        stop: Arc<AtomicBool>,
+        line_stop: Option<Arc<Mutex<Option<mpsc::Sender<LineEvent>>>>>,
+    ) -> Result<PaletteSession, SessionError> {
         let err = |e: String| dead(e);
         let private_root = crate::private_lab::active_private_root();
         let sessions_root = match &private_root {
@@ -433,6 +484,10 @@ impl PaletteSession {
                     let s = n.to_string();
                     setenv("PALETTE_BLAS_THREADS", s.clone());
                     setenv("OPENBLAS_NUM_THREADS", s);
+                } else {
+                    let openblas = std::env::var("OPENBLAS_NUM_THREADS").ok().filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| "1".into());
+                    setenv("OPENBLAS_NUM_THREADS", openblas);
                 }
                 if let Some(n) = o.nthreads {
                     let s = n.to_string();
@@ -489,6 +544,8 @@ impl PaletteSession {
                     let s = n.to_string();
                     command.env("PALETTE_BLAS_THREADS", &s);
                     command.env("OPENBLAS_NUM_THREADS", &s);
+                } else if std::env::var_os("OPENBLAS_NUM_THREADS").is_none() {
+                    command.env("OPENBLAS_NUM_THREADS", "1");
                 }
                 if let Some(n) = o.nthreads {
                     let s = n.to_string();
@@ -513,7 +570,7 @@ impl PaletteSession {
         let worker_pgid = (o.mode == SessionMode::Operator).then_some(worker_pid as i32);
         // Nothing else reads the worker's stderr; left undrained, 64 KiB of
         // warnings fills the pipe and blocks the worker mid-call.
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_tail = Arc::new(Mutex::new(StderrRing::new(32_768)));
         {
             let tail = stderr_tail.clone();
             let mut e = child.stderr.take().unwrap();
@@ -523,29 +580,28 @@ impl PaletteSession {
                     if n == 0 {
                         break;
                     }
-                    let mut t = tail.lock().unwrap();
-                    t.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    let keep = util::tail(&t, 8000);
-                    *t = keep;
+                    tail.lock().unwrap().push_bytes(&buf[..n]);
                 }
             });
         }
         // Worker lines arrive on their own thread so every wait has a deadline.
         // Output is arbitrary bytes; invalid UTF-8 is replaced, never fatal.
         let (tx, lines) = mpsc::channel();
+        let line_tx = tx.clone();
         {
             let out = child.stdout.take().unwrap();
             std::thread::spawn(move || {
                 let mut r = BufReader::new(out);
+                let mut buf = Vec::new();
                 loop {
-                    let mut buf = Vec::new();
+                    buf.clear();
                     match r.read_until(b'\n', &mut buf) {
                         Ok(0) | Err(_) => {
-                            let _ = tx.send(None);
+                            let _ = tx.send(LineEvent::Line(None));
                             break;
                         }
                         Ok(_) => {
-                            if tx.send(Some(String::from_utf8_lossy(&buf).into_owned())).is_err() {
+                            if tx.send(LineEvent::Line(Some(String::from_utf8_lossy(&buf).into_owned()))).is_err() {
                                 break;
                             }
                         }
@@ -567,7 +623,9 @@ impl PaletteSession {
             child,
             stdin,
             lines,
+            line_tx,
             stderr_tail,
+            write_buf: Vec::with_capacity(512),
             next_request_id: 0,
             server: Some(server),
             cleanser: std::mem::take(cleanser),
@@ -575,16 +633,28 @@ impl PaletteSession {
             stop,
             worker_pgid,
         };
+        if let Some(hook) = &line_stop {
+            *hook.lock().unwrap() = Some(s.line_tx.clone());
+            if s.stop.load(Ordering::SeqCst) {
+                let _ = s.line_tx.send(LineEvent::Stop);
+            }
+        }
         let hello = match s.read_line(Duration::from_secs_f64(o.startup_timeout)) {
             Ok(Some(l)) => l,
             Ok(None) => {
+                if let Some(hook) = &line_stop {
+                    *hook.lock().unwrap() = None;
+                }
                 let _ = s.stop_worker();
                 std::thread::sleep(Duration::from_millis(200));
-                let tail = util::tail(&s.stderr_tail.lock().unwrap(), 2000);
+                let tail = s.stderr_tail.lock().unwrap().tail_str(2000);
                 s.teardown();
                 return Err(dead(format!("worker exited before HELLO: {tail}")));
             }
             Err(_) => {
+                if let Some(hook) = &line_stop {
+                    *hook.lock().unwrap() = None;
+                }
                 s.stop_worker();
                 s.teardown();
                 return Err(dead(format!("worker did not produce HELLO within {}s", util::fmt_g(o.startup_timeout))));
@@ -605,22 +675,24 @@ impl PaletteSession {
         Ok(s)
     }
 
+    pub fn line_sender(&self) -> mpsc::Sender<LineEvent> {
+        self.line_tx.clone()
+    }
+
     /// One line from the worker within `timeout`: Ok(None) on EOF,
     /// Err(Stopped) when asked to stop, Err(TimedOut) at the deadline.
     fn read_line(&self, timeout: Duration) -> Result<Option<String>, Wait> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.stop.load(Ordering::SeqCst) {
-                return Err(Wait::Stopped);
+        if self.stop.load(Ordering::SeqCst) {
+            return Err(Wait::Stopped);
+        }
+        match self.lines.recv_timeout(timeout) {
+            Ok(LineEvent::Line(l)) => Ok(l),
+            Ok(LineEvent::Stop) => Err(Wait::Stopped),
+            Err(RecvTimeoutError::Timeout) => {
+                if self.stop.load(Ordering::SeqCst) { Err(Wait::Stopped) } else { Err(Wait::TimedOut) }
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Wait::TimedOut);
-            }
-            match self.lines.recv_timeout(left.min(Duration::from_millis(200))) {
-                Ok(l) => return Ok(l),
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => {
+                if self.stop.load(Ordering::SeqCst) { Err(Wait::Stopped) } else { Ok(None) }
             }
         }
     }
@@ -672,8 +744,13 @@ impl PaletteSession {
         self.broker.set_in_flight(Some(session_request.clone()));
         self.broker.set_caller(t.caller);
         let _in_flight = InFlight(self.broker.clone());
+        self.write_buf.clear();
+        serde_json::to_writer(&mut self.write_buf, &req)
+            .map_err(|e| dead(format!("encoding request for {}: {e}", self.session_id)))?;
+        self.write_buf.push(b'\n');
         let write = self.stdin.as_mut().ok_or_else(|| dead("stdin closed")).and_then(|w| {
-            writeln!(w, "{req}").and_then(|_| w.flush()).map_err(|e| dead(format!("session {} pipe broke: {e}", self.session_id)))
+            w.write_all(&self.write_buf).and_then(|_| w.flush())
+                .map_err(|e| dead(format!("session {} pipe broke: {e}", self.session_id)))
         });
         write?;
         let line = match self.read_line(Duration::from_secs_f64(limit + HARD_TIMEOUT_MARGIN_S)) {
@@ -695,7 +772,7 @@ impl PaletteSession {
                         let captured_stdout = read_partial_turn_stdout(self.worker_pid);
                         self.stop_worker();
                         std::thread::sleep(Duration::from_millis(50));
-                        let captured_stderr = util::tail(&self.stderr_tail.lock().unwrap(), 4000).trim().to_string();
+                        let captured_stderr = self.stderr_tail.lock().unwrap().tail_str(4000).trim().to_string();
                         return Err(SessionError::TimedOut {
                             limit,
                             stdout: captured_stdout,
@@ -713,7 +790,7 @@ impl PaletteSession {
         let Some(line) = line else {
             let st = self.stop_worker();
             std::thread::sleep(Duration::from_millis(200));
-            let tail = util::tail(&self.stderr_tail.lock().unwrap(), 2000).trim().to_string();
+            let tail = self.stderr_tail.lock().unwrap().tail_str(2000).trim().to_string();
             let code = st.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or_else(|| "None".into());
             return Err(dead(format!("session {} kernel process exited during the turn (exit code {code}){}",
                                     self.session_id, if tail.is_empty() { String::new() } else { format!(": {tail}") })));
@@ -861,5 +938,38 @@ mod tests {
                 assert!(check_scratch_cleanup_root(root, &projects, &durable).unwrap_err().contains("overlap"));
             }
         }
+    }
+
+    #[test]
+    fn w10_stderr_ring_caps_and_retains_latest_bytes() {
+        let mut ring = StderrRing::new(10);
+        ring.push_bytes(b"hello ");
+        ring.push_bytes(b"world!");
+        assert_eq!(ring.tail_str(100), "llo world!");
+        ring.push_bytes(b"0123456789abcdef");
+        assert_eq!(ring.tail_str(100), "6789abcdef");
+        assert_eq!(ring.tail_str(4), "cdef");
+    }
+
+    #[test]
+    fn w10_line_event_stop_wakes_without_timeout() {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let tx_t = tx.clone();
+        let started = Instant::now();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            stop_t.store(true, Ordering::SeqCst);
+            let _ = tx_t.send(LineEvent::Stop);
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(LineEvent::Stop) => true,
+            _ => false,
+        };
+        let _ = h.join();
+        assert!(res);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(stop.load(Ordering::SeqCst));
     }
 }

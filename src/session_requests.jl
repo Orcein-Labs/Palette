@@ -9,7 +9,11 @@
 # session. This display writes to whatever stdout is when it is called, which
 # during a turn is the turn's captured output.
 struct TurnDisplay <: AbstractDisplay end
-Base.display(::TurnDisplay, ::MIME"text/plain", @nospecialize(x)) = (show(stdout, MIME"text/plain"(), x); println(stdout))
+function Base.display(::TurnDisplay, ::MIME"text/plain", @nospecialize(x))
+    _maybe_load_repl_for_value!(x)
+    Base.invokelatest(show, stdout, MIME"text/plain"(), x)
+    println(stdout)
+end
 Base.display(d::TurnDisplay, @nospecialize(x)) = display(d, MIME"text/plain"(), x)
 Base.displayable(::TurnDisplay, ::MIME"text/plain") = true
 

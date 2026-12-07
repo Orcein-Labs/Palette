@@ -601,8 +601,9 @@ function _extract_pin_recipe(fn::Function, name::Symbol)
     end
     if lam === nothing && startswith(target_file, "call ") && state !== nothing
         cnum = tryparse(Int, target_file[6:end])
-        if cnum !== nothing && 1 <= cnum <= length(state.execution_history)
-            parsed = try Meta.parseall(state.execution_history[cnum].code; filename=target_file) catch; nothing end
+        rec = cnum === nothing ? nothing : _history_entry(state, cnum)
+        if rec !== nothing
+            parsed = try Meta.parseall(rec.code; filename=target_file) catch; nothing end
             parsed === nothing || (lam = _find_pin_lambda(parsed, name, target_line))
         end
     end
@@ -1105,11 +1106,17 @@ end
 function log_definitions!(code::String, call::Int;
                           failed_in::Union{Nothing, Module}=nothing,
                           eval_mod::Union{Nothing, Module}=(failed_in !== nothing ? failed_in :
-                              (GLOBAL_STATE[] === nothing ? nothing : GLOBAL_STATE[].eval_module)))
-    ex = try
-        parse_complete(code; filename="call $call")
-    catch
-        return
+                              (GLOBAL_STATE[] === nothing ? nothing : GLOBAL_STATE[].eval_module)),
+                          parsed=nothing)
+    parsed === :parse_error && return nothing
+    ex = if parsed !== nothing
+        parsed
+    else
+        try
+            parse_complete(code; filename="call $call")
+        catch
+            return nothing
+        end
     end
     for st in top_statements(ex)
         kind = if eval_mod !== nothing && is_resolved_module_alias(eval_mod, st)
@@ -1500,15 +1507,32 @@ end
 
 # What makes the package environment what it is: data is deserialized only
 # into the same one.
+const _ENV_IDENTITY_KEY = Ref{Tuple{String, String, NTuple{2, Float64}, Int}}(("", "", (-1.0, -1.0), -1))
+const _ENV_IDENTITY_VAL = Ref{Union{Nothing, Dict{String, Any}}}(nothing)
+
 function environment_identity()
-    project = Base.active_project()
+    project = something(Base.active_project(), "")
     # A project that is gone (a removed checkout) has no manifest; reading it would end the snapshot.
-    manifest = project !== nothing && isfile(project) ? something(Base.project_file_manifest_path(project), "") : ""
+    manifest = !isempty(project) && isfile(project) ? something(Base.project_file_manifest_path(project), "") : ""
+    mstamp = if !isempty(manifest) && isfile(manifest)
+        st = stat(manifest)
+        (Float64(st.mtime), Float64(st.size))
+    else
+        (-1.0, -1.0)
+    end
+    key = (String(project), String(manifest), mstamp, length(Base.loaded_modules))
+    cached = _ENV_IDENTITY_VAL[]
+    if cached !== nothing && _ENV_IDENTITY_KEY[] == key
+        return cached
+    end
     pkgs = sort!([string(k.name, "@", something(pkgversion(m), "stdlib"))
                   for (k, m) in Base.loaded_modules if k.uuid !== nothing])
-    return Dict{String, Any}("julia" => string(VERSION),
-                             "manifest" => isfile(manifest) ? file_sha(manifest) : "",
-                             "packages" => pkgs)
+    val = Dict{String, Any}("julia" => string(VERSION),
+                            "manifest" => mstamp[1] >= 0.0 ? file_sha(manifest) : "",
+                            "packages" => pkgs)
+    _ENV_IDENTITY_KEY[] = key
+    _ENV_IDENTITY_VAL[] = val
+    return val
 end
 
 # A saved project or LOAD_PATH entry this kernel cannot see: after a runtime
@@ -1520,9 +1544,9 @@ unseen_path(p::AbstractString) = !isempty(p) && !startswith(p, "@") && !ispath(p
 one_line(ex) = first(replace(string(ex isa Expr ? Base.remove_linenums!(deepcopy(ex)) : ex), r"#=.*?=#" => "", r"\s+" => " "), MAX_RECIPE_CHARS)
 
 function recipe(name::String, call::Int)
-    hist = get_kernel_state().execution_history
-    1 <= call <= length(hist) || return ""
-    code = hist[call].code
+    rec = _history_entry(get_kernel_state(), call)
+    rec === nothing && return ""
+    code = rec.code
     isempty(code) && return ""
     ex = try
         Meta.parseall(code)
@@ -1652,6 +1676,44 @@ snapshot only once the new one is complete. When the last complete snapshot was
 slow and recent, and `waiting()` says a request is waiting, it stops and
 returns `nothing`; the last complete snapshot stays.
 """
+mutable struct _GroupSnapshotCacheEntry
+    mod_name::Symbol
+    saved_call::Int
+    sigs::Vector{Tuple{String, UInt, Int}}
+    user_types::Vector{String}
+    immutable_only::Bool
+    nbytes::Int
+    use_sidecar::Bool
+    file::String
+    sha::String
+end
+
+const _GROUP_SNAPSHOT_CACHE = Dict{Tuple{String, String}, _GroupSnapshotCacheEntry}()
+
+function _classify_snapshot_group_budget(nbytes::Int, inline_limit::Int, sidecar_limit::Int,
+                                         total::Int, sidecar_total::Int)
+    fits_inline = nbytes <= inline_limit && total + nbytes <= max_snapshot_bytes()
+    fits_inline && return (false, nothing)
+    if sidecar_limit > 0 && nbytes <= sidecar_limit && sidecar_total + nbytes <= max_sidecar_total_bytes()
+        return (true, nothing)
+    elseif sidecar_limit == 0
+        why = nbytes > inline_limit ?
+            "$(Base.format_bytes(nbytes)) is over the $(Base.format_bytes(max_binding_bytes())) limit per binding" :
+            "the snapshot reached its $(Base.format_bytes(max_snapshot_bytes())) limit"
+        return (false, why)
+    elseif nbytes > sidecar_limit
+        return (false, "$(Base.format_bytes(nbytes)) is over the $(Base.format_bytes(max_sidecar_bytes())) sidecar limit per binding")
+    end
+    return (false, "sidecar storage reached its $(Base.format_bytes(max_sidecar_total_bytes())) limit")
+end
+
+function _clear_snapshot_caches!()
+    empty!(_GROUP_SNAPSHOT_CACHE)
+    _ENV_IDENTITY_VAL[] = nothing
+    _ENV_IDENTITY_KEY[] = ("", "", (-1.0, -1.0), -1)
+    return nothing
+end
+
 # Unspecialized: each kernel passes its own callback, and the body compiled
 # into the package image must serve it.
 function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> false))
@@ -1789,6 +1851,7 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
     byname = Dict(b["name"] => b for b in bindings)
     written = String[]
     stored = Dict{String, Any}[]
+    hit_cache_keys = Tuple{String, String}[]
     total = 0
     sidecar_total = 0
     for g in groups
@@ -1799,6 +1862,61 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
         inline_limit = max_binding_bytes() * length(g.names)
         sidecar_limit = max_sidecar_bytes() * length(g.names)
         hard_cap = sidecar_limit > 0 ? max(inline_limit, sidecar_limit) : inline_limit
+        sorted_names = sort(g.names)
+        sorted_user_types = sort!(collect(g.user))
+        sigs = Tuple{String, UInt, Int}[
+            let v_g = latest_global(mod, Symbol(n))
+                (n, objectid(v_g), Int(byname[n]["call"]))
+            end
+            for n in sorted_names
+        ]
+        immutable_only = isempty(g.ids)
+        turn_unmutated = _LAST_TURN_CALL[] == call &&
+                         LAST_SAVED_CALL[] == call - 1 &&
+                         !_LAST_TURN_BG[] &&
+                         _LAST_TURN_PURE_NO_USER[] &&
+                         !any(n -> Symbol(n) in _LAST_TURN_REFS[], sorted_names)
+        cache_key = (dir, join(sorted_names, "\0"))
+        cached = (immutable_only || turn_unmutated) ? get(_GROUP_SNAPSHOT_CACHE, cache_key, nothing) : nothing
+        if cached !== nothing &&
+           cached.mod_name === nameof(mod) &&
+           (immutable_only || cached.saved_call == LAST_SAVED_CALL[]) &&
+           cached.sigs == sigs &&
+           cached.user_types == sorted_user_types &&
+           isfile(joinpath(dir, cached.file)) &&
+           filesize(joinpath(dir, cached.file)) == cached.nbytes
+            nbytes = cached.nbytes
+            use_sidecar, why = _classify_snapshot_group_budget(nbytes, inline_limit, sidecar_limit, total, sidecar_total)
+            if why !== nothing
+                for n in g.names
+                    byname[n]["class"] = "runtime"
+                    byname[n]["reason"] = "not saved: " * why
+                    byname[n]["recipe"] = recipe(n, byname[n]["call"])
+                end
+                continue
+            end
+            if use_sidecar == cached.use_sidecar
+                if use_sidecar
+                    sidecar_total += nbytes
+                else
+                    total += nbytes
+                end
+                entry = Dict{String, Any}("file" => cached.file, "names" => sorted_names,
+                                          "sha256" => cached.sha, "user_types" => sorted_user_types)
+                if use_sidecar
+                    entry["sidecar"] = true
+                    entry["bytes"] = nbytes
+                    for n in g.names
+                        byname[n]["sidecar"] = cached.file
+                        byname[n]["sidecar_bytes"] = nbytes
+                    end
+                end
+                push!(stored, entry)
+                push!(hit_cache_keys, cache_key)
+                continue
+            end
+        end
+
         shallow_bytes = 0
         for n in g.names
             shallow_bytes += _fast_shallow_byte_bound(latest_global(mod, Symbol(n)))
@@ -1828,22 +1946,7 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
         end
         ok || continue
         nbytes = length(bytes)
-        fits_inline = nbytes <= inline_limit && total + nbytes <= max_snapshot_bytes()
-        use_sidecar = false
-        why = nothing
-        if !fits_inline
-            if sidecar_limit > 0 && nbytes <= sidecar_limit && sidecar_total + nbytes <= max_sidecar_total_bytes()
-                use_sidecar = true
-            elseif sidecar_limit == 0
-                why = nbytes > inline_limit ?
-                    "$(Base.format_bytes(nbytes)) is over the $(Base.format_bytes(max_binding_bytes())) limit per binding" :
-                    "the snapshot reached its $(Base.format_bytes(max_snapshot_bytes())) limit"
-            elseif nbytes > sidecar_limit
-                why = "$(Base.format_bytes(nbytes)) is over the $(Base.format_bytes(max_sidecar_bytes())) sidecar limit per binding"
-            else
-                why = "sidecar storage reached its $(Base.format_bytes(max_sidecar_total_bytes())) limit"
-            end
-        end
+        use_sidecar, why = _classify_snapshot_group_budget(nbytes, inline_limit, sidecar_limit, total, sidecar_total)
         if why !== nothing
             for n in g.names
                 byname[n]["class"] = "runtime"
@@ -1868,8 +1971,10 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
             _enforce_private_file_perms!(tmp_file)
             push!(written, file)
         end
-        entry = Dict{String, Any}("file" => file, "names" => sort(g.names), "sha256" => sha,
-                                  "user_types" => sort!(collect(g.user)))
+        _GROUP_SNAPSHOT_CACHE[cache_key] = _GroupSnapshotCacheEntry(
+            nameof(mod), call, sigs, sorted_user_types, immutable_only, nbytes, use_sidecar, file, sha)
+        entry = Dict{String, Any}("file" => file, "names" => sorted_names, "sha256" => sha,
+                                  "user_types" => sorted_user_types)
         if use_sidecar
             entry["sidecar"] = true
             entry["bytes"] = nbytes
@@ -1911,6 +2016,10 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
     end
     write_state_file!(dir, "manifest.json", JSON.json(manifest))   # the commit point
     LAST_SAVED_CALL[] = call
+    for k in hit_cache_keys
+        e = get(_GROUP_SNAPSHOT_CACHE, k, nothing)
+        e === nothing || (e.saved_call = call)
+    end
     LAST_SNAPSHOT_SECONDS[] = time() - started
     keep = Set(String(g["file"]) for g in stored)
     for f in readdir(dir)
@@ -2528,11 +2637,17 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     last = max(call, something(tryparse(Int, strip(read_or_empty(joinpath(dir, "last_call")))), call))
     stopped = stopped_call(dir, last)
     hist = state.execution_history
-    while length(hist) < last
+    base = get(_HISTORY_OFFSET, state, 0)
+    if last - base > MAX_KERNEL_LOG_ENTRIES
+        empty!(hist)
+        base = last - MAX_KERNEL_LOG_ENTRIES
+        _HISTORY_OFFSET[state] = base
+    end
+    while base + length(hist) < last
         push!(hist, ExecutionRecord(uuid4(), Dates.now(), "", true, nothing, 0.0))
     end
     stopped === nothing ||
-        push!(hist, ExecutionRecord(uuid4(), Dates.now(), stopped.code, false, "the kernel stopped during this call", 0.0))
+        _push_history!(state, ExecutionRecord(uuid4(), Dates.now(), stopped.code, false, "the kernel stopped during this call", 0.0))
     empty!(DEFINITION_LOG)
     append!(DEFINITION_LOG, m["definitions"])
     for (p, s, c) in m["used_files"]

@@ -295,6 +295,7 @@ pub(crate) struct Router {
     generations: GenerationStore,
     generation_lock: Mutex<()>,
     max_live: usize,
+    max_live_rss_mib: Option<u64>,
     idle: Duration,
     limits: (f64, f64),
     project_roots: BTreeMap<String, PathBuf>,
@@ -358,6 +359,64 @@ fn parse_max_live_workspaces(raw: Option<&str>) -> Result<usize, Fault> {
     }
 }
 
+/// Parses optional `PALETTE_MAX_LIVE_RSS_MIB` budget (in MiB), rejecting
+/// non-positive or non-integer values.
+fn parse_max_live_rss_mib(raw: Option<&str>) -> Result<Option<u64>, Fault> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let cleaned = trimmed.replace('_', "");
+    match cleaned.parse::<i128>() {
+        Ok(parsed) => {
+            if parsed < 1 {
+                return Err(Fault::value("Workspace limits must be positive"));
+            }
+            Ok(Some(parsed.min(u64::MAX as i128) as u64))
+        }
+        Err(_) => Err(Fault::value(format!(
+            "invalid literal for int() with base 10: {}",
+            util::py_repr(&Value::String(raw.to_string())),
+        ))),
+    }
+}
+
+/// Sums resident memory (MiB) across `root_pid` and its descendants using
+/// `/proc/<pid>/task/*/children` + `/proc/<pid>/statm`.
+fn proc_tree_rss_mib(root_pid: u32) -> u64 {
+    let page_bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let mut visited = HashSet::new();
+    let mut queue = vec![root_pid];
+    let mut total_pages: u64 = 0;
+    while let Some(pid) = queue.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if let Ok(statm) = fs::read_to_string(format!("/proc/{pid}/statm")) {
+            if let Some(rss_pages) = statm.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+                total_pages = total_pages.saturating_add(rss_pages);
+            }
+        }
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+            for ent in tasks.flatten() {
+                if let Ok(children) = fs::read_to_string(ent.path().join("children")) {
+                    for tok in children.split_whitespace() {
+                        if let Ok(cpid) = tok.parse::<u32>() {
+                            if !visited.contains(&cpid) {
+                                queue.push(cpid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (total_pages.saturating_mul(page_bytes)) / (1024 * 1024)
+}
+
 impl Router {
     pub fn new() -> Result<Router, Fault> {
         let (repo, host) = child::repo_and_host().map_err(|e| Fault::new("RuntimeError", e))?;
@@ -384,6 +443,7 @@ impl Router {
         }
         let generations = GenerationStore::new(&root.join("runtime-generations"), &repo, Path::new(&host));
         let max_live = parse_max_live_workspaces(env("PALETTE_MAX_LIVE_WORKSPACES").as_deref())?;
+        let max_live_rss_mib = parse_max_live_rss_mib(env("PALETTE_MAX_LIVE_RSS_MIB").as_deref())?;
         let idle = env("PALETTE_WORKSPACE_IDLE_SECONDS").unwrap_or_else(|| "900".into());
         let idle: f64 = idle.trim().parse().map_err(|_| Fault::value(format!(
             "could not convert string to float: {}", util::py_repr(&Value::String(idle.clone())))))?;
@@ -401,6 +461,7 @@ impl Router {
             repo, base, legacy, legacy_receipts, root, generations,
             generation_lock: Mutex::new(()),
             max_live,
+            max_live_rss_mib,
             idle: Duration::try_from_secs_f64(idle).unwrap_or(Duration::MAX),
             limits,
             project_roots: BTreeMap::new(),
@@ -755,6 +816,22 @@ impl Router {
             }
         }
         None
+    }
+
+    fn total_live_rss_mib(&self, except: Option<&Arc<Worker>>) -> u64 {
+        let pids: Vec<u32> = {
+            let children = lock(&self.children);
+            children
+                .map
+                .values()
+                .filter(|w| !except.is_some_and(|e| Arc::ptr_eq(e, w)))
+                .filter_map(|w| {
+                    let (alive, pid) = w.pid();
+                    alive.then_some(pid).flatten()
+                })
+                .collect()
+        };
+        pids.into_iter().map(proc_tree_rss_mib).sum()
     }
 
     fn busy_workspace_ids(&self, except: Option<&Arc<Worker>>) -> Vec<String> {
@@ -1182,8 +1259,9 @@ impl Router {
         self.generations.activate(generation_id)?;
         let smoke = || -> Result<Value, Fault> {
             let smoke = self.child_for(entry).call(self, "palette", smoke_call())?;
-            let value = py_json_loads(content_text(&smoke)?)?;
-            if patch::truthy(get(&smoke, "isError")) || *get(&value, "success") == Value::Bool(false) {
+            let is_err = smoke.get("isError").and_then(Value::as_bool).unwrap_or(false);
+            let (value, _) = extract_child_event(smoke)?;
+            if is_err || *get(&value, "success") == Value::Bool(false) {
                 let error = child::text_or_empty(get(&value, "error"));
                 return Err(Fault::new("RuntimeError", if error.is_empty() { "new generation smoke call failed".into() } else { error }));
             }
@@ -1217,6 +1295,20 @@ fn content_text(result: &Value) -> Result<&str, Fault> {
     let text = item.get("text").ok_or_else(|| Fault::new("KeyError", "'text'"))?;
     text.as_str().ok_or_else(|| Fault::new("TypeError", format!(
         "the JSON object must be str, bytes or bytearray, not {}", util::py_type_name(text))))
+}
+
+/// Decodes either the fast `palette_raw_event` router<->child envelope or the
+/// standard MCP `content[0].text` wrapper (backwards-compatible with older
+/// generation child binaries).
+fn extract_child_event(mut result: Value) -> Result<(Value, bool), Fault> {
+    let is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(obj) = result.as_object_mut() {
+        if let Some(raw) = obj.remove("palette_raw_event") {
+            return Ok((raw, is_error));
+        }
+    }
+    let parsed = py_json_loads(content_text(&result)?)?;
+    Ok((parsed, is_error))
 }
 
 impl Worker {
@@ -1264,12 +1356,24 @@ impl Worker {
     }
 
     /// Reserves a live slot, transparently evicting the least-recently-used idle
-    /// live worker (saving its snapshot cleanly) if `max_live` is currently full.
+    /// live worker (saving its snapshot cleanly) if `max_live` or
+    /// `PALETTE_MAX_LIVE_RSS_MIB` is exceeded.
     /// Only fails if ALL `max_live` worlds are actively executing a turn right now.
     fn reserve_or_evict(self: &Arc<Self>, r: &Router) -> Result<bool, Fault> {
         loop {
             match self.reserve(r) {
-                Ok(needs_start) => return Ok(needs_start),
+                Ok(needs_start) => {
+                    if needs_start {
+                        if let Some(limit_mib) = r.max_live_rss_mib {
+                            while r.total_live_rss_mib(Some(self)) >= limit_mib {
+                                if r.evict_lru_idle(Some(self)).is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(needs_start);
+                }
                 Err(_) => {
                     if r.evict_lru_idle(Some(self)).is_some() {
                         continue;
@@ -1423,6 +1527,7 @@ impl Worker {
             .env("PALETTE_CONFIG_REVISION", config.revision.to_string())
             .env("PALETTE_OPERATOR_CEILING_JSON", config.ceiling.to_string())
             .env("PALETTE_SCRATCH_ROOT", &scratch)
+            .env("PALETTE_ROUTER_RAW_RESULT", "1")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         if let Some(n) = self.entry.get("blas_threads").and_then(Value::as_u64) {
             command.env("PALETTE_BLAS_THREADS", n.to_string());
@@ -1467,7 +1572,8 @@ impl Worker {
         }
         *frames = Some(pump(stdout));
         let initialized = version(&r.repo).and_then(|v| self.exchange(r, frames, "initialize", json!({
-            "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "palette-router", "version": v}})));
+            "protocolVersion": "2024-11-05", "capabilities": {"palette_raw_result": true},
+            "clientInfo": {"name": "palette-router", "version": v}})));
         if let Err(e) = initialized {
             self.stop_proc(r);
             return Err(e);
@@ -1477,11 +1583,14 @@ impl Worker {
 
     fn exchange(&self, r: &Router, frames: &mut Option<Frames>, method: &str, params: Value) -> Result<Value, Fault> {
         let rid = util::hex(32);
-        let line = json!({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).to_string() + "\n";
+        let msg = json!({"jsonrpc": "2.0", "id": rid, "method": method, "params": params});
+        let mut line = Vec::with_capacity(512);
+        serde_json::to_writer(&mut line, &msg).map_err(|e| Fault::value(e.to_string()))?;
+        line.push(b'\n');
         {
             let mut proc = lock(&self.proc);
             let stdin = proc.stdin.as_mut().ok_or_else(|| Fault::new("AttributeError", "'NoneType' object has no attribute 'stdin'"))?;
-            stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).map_err(|e| patch::bare_os(&e))?;
+            stdin.write_all(&line).and_then(|()| stdin.flush()).map_err(|e| patch::bare_os(&e))?;
         }
         // A start, its preparation and the call, whose own limit the child enforces.
         let deadline = Instant::now() + transport::response_timeout(method, &params, r.limits);
@@ -1640,11 +1749,16 @@ fn validate(args: &Value, schema: &Value) -> Result<(), Fault> {
 struct StreamClient<'a> {
     input: &'a Lines,
     out: &'a mut dyn Write,
+    write_buf: Vec<u8>,
 }
 
 impl patch::Client for StreamClient<'_> {
     fn send(&mut self, message: &Value) -> std::io::Result<()> {
-        self.out.write_all(format!("{message}\n").as_bytes())?;
+        self.write_buf.clear();
+        serde_json::to_writer(&mut self.write_buf, message)
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+        self.write_buf.push(b'\n');
+        self.out.write_all(&self.write_buf)?;
         self.out.flush()
     }
     fn recv(&mut self, timeout: Duration) -> Option<String> {
@@ -1757,7 +1871,7 @@ impl Session<'_> {
         let entry = r.resolve(&args)?;
         if name == "palette_patch" {
             let broker = self.patch_broker()?;
-            let mut client = StreamClient { input, out };
+            let mut client = StreamClient { input, out, write_buf: Vec::with_capacity(512) };
             let workspace = lineage_or_id(&entry);
             return Ok(child::text_result(&broker.call_with_apply(
                 &args,
@@ -1801,8 +1915,8 @@ impl Session<'_> {
             // durable world's adapter adopts the new validated snapshot.
             worker.stop_proc(r);
         }
-        let mut result = worker.call(r, name, forwarded)?;
-        let mut value = py_json_loads(content_text(&result)?)?;
+        let result = worker.call(r, name, forwarded)?;
+        let (mut value, is_error) = extract_child_event(result)?;
         let Some(fields) = value.as_object_mut() else { return Err(patch::no_attribute(&value, "update")) };
         let generation_id = match lock(&worker.proc).generation_id.clone() {
             Some(id) => id,
@@ -1833,8 +1947,7 @@ impl Session<'_> {
                 "config_revision": effective_revision, "connected": connected, "epoch": epoch}));
             fields.insert("active_sessions".into(), Value::Array(r.active_sessions()));
         }
-        result["content"][0]["text"] = json!(value.to_string());
-        Ok(result)
+        Ok(child::text_result(&value, is_error))
     }
 }
 
@@ -1844,6 +1957,7 @@ fn serve_stream(r: &Router, input: &Lines, out: &mut dyn Write) -> Result<(), Fa
     let protected = legacy_state_protected_paths(r);
     disjoint(&roots, &protected, NONE)?;
     let mut session = Session { r, capabilities: Map::new(), caller: None };
+    let mut write_buf = Vec::with_capacity(4096);
     loop {
         let raw = match input.recv() {
             Ok(Ok(line)) => line,
@@ -1856,7 +1970,10 @@ fn serve_stream(r: &Router, input: &Lines, out: &mut dyn Write) -> Result<(), Fa
             Ok(Some(result)) => json!({"jsonrpc": "2.0", "id": mid, "result": result}),
             Err(e) => json!({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": e.message}}),
         };
-        out.write_all(format!("{frame}\n").as_bytes()).and_then(|()| out.flush()).map_err(Fault::io)?;
+        write_buf.clear();
+        serde_json::to_writer(&mut write_buf, &frame).map_err(|e| Fault::value(e.to_string()))?;
+        write_buf.push(b'\n');
+        out.write_all(&write_buf).and_then(|()| out.flush()).map_err(Fault::io)?;
     }
 }
 
@@ -2479,6 +2596,7 @@ mod tests {
             repo, base, legacy, root,
             generation_lock: Mutex::new(()),
             max_live,
+            max_live_rss_mib: None,
             idle: Duration::from_secs(900),
             limits: (60.0, 1800.0),
             tools: Value::Null,
@@ -3464,5 +3582,36 @@ mod tests {
             assert!(err.message.contains("owner context_id"), "{}", err.message);
             assert!(err.message.contains("scope='open'"), "{}", err.message);
         }
+    }
+
+    #[test]
+    fn w10_parse_max_live_rss_mib_and_extract_child_event() {
+        assert_eq!(parse_max_live_rss_mib(None).unwrap(), None);
+        assert_eq!(parse_max_live_rss_mib(Some("  ")).unwrap(), None);
+        assert_eq!(parse_max_live_rss_mib(Some("2048")).unwrap(), Some(2048));
+        assert_eq!(parse_max_live_rss_mib(Some("4_096")).unwrap(), Some(4096));
+        assert!(parse_max_live_rss_mib(Some("0")).is_err());
+        assert!(parse_max_live_rss_mib(Some("-5")).is_err());
+        assert!(parse_max_live_rss_mib(Some("abc")).is_err());
+
+        // Self process tree RSS should be measurable on Linux (/proc/self/statm)
+        if Path::new("/proc/self/statm").exists() {
+            assert!(proc_tree_rss_mib(std::process::id()) >= 1);
+        }
+
+        // Direct fast raw envelope + legacy content[0].text envelope both decode identically
+        let (ev_fast, err_fast) = extract_child_event(json!({
+            "palette_raw_event": {"success": true, "data": 42},
+            "isError": false
+        })).unwrap();
+        assert_eq!(ev_fast, json!({"success": true, "data": 42}));
+        assert!(!err_fast);
+
+        let (ev_legacy, err_legacy) = extract_child_event(json!({
+            "content": [{"type": "text", "text": "{\"success\": false, \"error\": \"boom\"}"}],
+            "isError": true
+        })).unwrap();
+        assert_eq!(ev_legacy, json!({"success": false, "error": "boom"}));
+        assert!(err_legacy);
     }
 }

@@ -5,9 +5,9 @@ using SHA
 export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
        fields, callgraph, impact, codegraph, format_impact, find_callers_across, dupes,
-       selftest_security, Reference, StructFieldInfo, DEFAULT_EXCLUDE
+       selftest_security, oss_hygiene_scan, Reference, StructFieldInfo, DEFAULT_EXCLUDE
 
-const INDEX_CACHE_FORMAT = 3
+const INDEX_CACHE_FORMAT = 4
 
 const DEFAULT_EXCLUDE = String[".git", "depot", ".local"]
 
@@ -223,17 +223,123 @@ function _detect_fs_type(path::AbstractString)
     end
 end
 
+mutable struct _GitStatMeta
+    git_dir::String
+    common_dir::String
+    git_prefix::String
+    index_stamp::NTuple{2, Float64}
+    ignore_stamps::NTuple{3, NTuple{2, Float64}}
+    clean_verified::Bool
+end
+
+const _GIT_STAT_CACHE = WeakKeyDict{CodeGraph, _GitStatMeta}()
+
+@inline function _path_mtime_size(p::AbstractString)::NTuple{2, Float64}
+    st = lstat(p)
+    (isfile(st) || isdir(st)) ? (Float64(st.mtime), Float64(st.size)) : (-1.0, -1.0)
+end
+
+function _resolve_git_dirs(root::AbstractString)
+    isdir(root) || return nothing
+    (!isempty(strip(get(ENV, "GIT_DIR", ""))) || !isempty(strip(get(ENV, "GIT_WORK_TREE", "")))) && return nothing
+    real_root = _normroot(try realpath(root) catch e; _rethrow_fatal(e); abspath(root) end)
+    d = real_root
+    git_dir = ""
+    common_dir = ""
+    toplevel = ""
+    while true
+        dotgit = joinpath(d, ".git")
+        if isdir(dotgit)
+            git_dir = dotgit
+            common_dir = dotgit
+            toplevel = d
+            break
+        elseif isfile(dotgit)
+            first_line = try
+                open(io -> eof(io) ? "" : strip(readline(io)), dotgit)
+            catch e
+                _rethrow_fatal(e)
+                ""
+            end
+            startswith(first_line, "gitdir:") || return nothing
+            gd_raw = strip(first_line[8:end])
+            isempty(gd_raw) && return nothing
+            gd = isabspath(gd_raw) ? normpath(gd_raw) : normpath(joinpath(d, gd_raw))
+            isdir(gd) || return nothing
+            git_dir = gd
+            cfile = joinpath(gd, "commondir")
+            if isfile(cfile)
+                cd_raw = strip(try read(cfile, String) catch; "" end)
+                common_dir = isempty(cd_raw) ? gd : (isabspath(cd_raw) ? normpath(cd_raw) : normpath(joinpath(gd, cd_raw)))
+            else
+                common_dir = gd
+            end
+            toplevel = d
+            break
+        end
+        p = dirname(d)
+        p == d && return nothing
+        d = p
+    end
+    pref = if real_root == toplevel
+        ""
+    else
+        top_slash = toplevel == "/" ? "/" : toplevel * "/"
+        startswith(real_root, top_slash) || return nothing
+        rel = real_root[ncodeunits(top_slash)+1:end]
+        isempty(rel) ? "" : rel * "/"
+    end
+    return (git_dir=git_dir, common_dir=common_dir, toplevel=toplevel, git_prefix=pref)
+end
+
+function _read_git_head_fast(root::AbstractString; git_info=_resolve_git_dirs(root))::Union{Nothing, String}
+    git_info === nothing && return nothing
+    head_file = joinpath(git_info.git_dir, "HEAD")
+    isfile(head_file) || return nothing
+    head_raw = strip(try read(head_file, String) catch; return nothing end)
+    isempty(head_raw) && return ""
+    if startswith(head_raw, "ref:")
+        ref_rel = strip(head_raw[5:end])
+        isempty(ref_rel) && return nothing
+        for base in (git_info.git_dir, git_info.common_dir)
+            rpath = joinpath(base, ref_rel)
+            if isfile(rpath)
+                val = strip(try read(rpath, String) catch; return nothing end)
+                isempty(val) || return String(val)
+            end
+        end
+        packed = joinpath(git_info.common_dir, "packed-refs")
+        if isfile(packed)
+            try
+                for ln in eachline(packed)
+                    s = strip(ln)
+                    (isempty(s) || startswith(s, '#') || startswith(s, '^')) && continue
+                    parts = split(s)
+                    length(parts) >= 2 && parts[2] == ref_rel && return String(parts[1])
+                end
+            catch e
+                _rethrow_fatal(e)
+            end
+        end
+        return ""
+    elseif length(head_raw) >= 40 && all(c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), head_raw)
+        return String(head_raw)
+    end
+    return nothing
+end
+
 function _has_git_worktree(root::AbstractString)::Bool
-    Sys.which("git") === nothing && return false
     isdir(root) || return false
     real_root = _normroot(try realpath(root) catch e; _rethrow_fatal(e); abspath(root) end)
     env_wt = strip(get(ENV, "GIT_WORK_TREE", ""))
     if !isempty(env_wt)
+        Sys.which("git") === nothing && return false
         wt = _normroot(try realpath(env_wt) catch e; _rethrow_fatal(e); abspath(env_wt) end)
         wt_pref = wt == "/" ? "/" : wt * "/"
         return real_root == wt || startswith(real_root, wt_pref)
     end
     if !isempty(get(ENV, "GIT_DIR", ""))
+        Sys.which("git") === nothing && return false
         top = try
             strip(read(pipeline(`git -C $root rev-parse --show-toplevel`, stderr=devnull), String))
         catch e
@@ -247,21 +353,30 @@ function _has_git_worktree(root::AbstractString)::Bool
     end
     d = real_root
     while true
-        ispath(joinpath(d, ".git")) && return true
+        ispath(joinpath(d, ".git")) && return (Sys.which("git") !== nothing)
         p = dirname(d)
         p == d && return false
         d = p
     end
 end
 
-function _git_head(root::AbstractString)
+function _git_head_cli(root::AbstractString)
     _has_git_worktree(root) || return ""
     try
         s = read(pipeline(`git -C $root rev-parse HEAD`, stderr=devnull), String)
-        return strip(s)
+        return String(strip(s))
     catch
         return ""
     end
+end
+
+function _git_head(root::AbstractString; git_info=nothing)
+    info = git_info === nothing ? _resolve_git_dirs(root) : git_info
+    if info !== nothing
+        fast = _read_git_head_fast(root; git_info=info)
+        fast === nothing || return fast
+    end
+    return _git_head_cli(root)
 end
 
 function _git_status_uall(root::AbstractString)
@@ -273,13 +388,63 @@ function _git_status_uall(root::AbstractString)
     end
 end
 
-function _git_prefix(root::AbstractString)
+function _git_prefix(root::AbstractString; git_info=nothing)
+    info = git_info === nothing ? _resolve_git_dirs(root) : git_info
+    info !== nothing && return info.git_prefix
     _has_git_worktree(root) || return ""
     try
         return String(strip(read(pipeline(`git -C $root rev-parse --show-prefix`, stderr=devnull), String)))
     catch
         return ""
     end
+end
+
+function _git_ignore_stamps(root::AbstractString, git_info)::NTuple{3, NTuple{2, Float64}}
+    s1 = _path_mtime_size(joinpath(git_info.toplevel, ".gitignore"))
+    s2 = _path_mtime_size(joinpath(root, ".pharosignore"))
+    s3 = _path_mtime_size(joinpath(git_info.common_dir, "info", "exclude"))
+    return (s1, s2, s3)
+end
+
+function _update_git_stat_meta!(g::CodeGraph, clean_verified::Bool; git_info=_resolve_git_dirs(g.root))
+    if git_info === nothing
+        delete!(_GIT_STAT_CACHE, g)
+        return nothing
+    end
+    idx_stamp = _path_mtime_size(joinpath(git_info.git_dir, "index"))
+    ig_stamps = _git_ignore_stamps(g.root, git_info)
+    meta = _GitStatMeta(git_info.git_dir, git_info.common_dir, git_info.git_prefix, idx_stamp, ig_stamps, clean_verified)
+    _GIT_STAT_CACHE[g] = meta
+    return meta
+end
+
+function _stat_clean_check(g::CodeGraph, meta::_GitStatMeta, t0::Float64; git_info)::Bool
+    meta.clean_verified || return false
+    isempty(g.untracked) || return false
+    length(g.files) <= 2_000 || return false
+    haskey(g.dirs, "__overflow__") && return false
+    racy_cutoff = t0 - 0.02
+    idx_stamp = _path_mtime_size(joinpath(meta.git_dir, "index"))
+    (idx_stamp[1] >= 0.0 && idx_stamp == meta.index_stamp && idx_stamp[1] < racy_cutoff) || return false
+    ig_now = _git_ignore_stamps(g.root, git_info)
+    ig_now == meta.ignore_stamps || return false
+    for s in ig_now
+        s[1] >= 0.0 && s[1] >= racy_cutoff && return false
+    end
+    for (rel_d, old_mtime) in g.dirs
+        abs_d = isempty(rel_d) ? g.root : joinpath(g.root, rel_d)
+        st_d = lstat(abs_d)
+        isdir(st_d) || return false
+        m = Float64(st_d.mtime)
+        (m == old_mtime && m < racy_cutoff) || return false
+    end
+    for (rel, fe) in g.files
+        st_f = lstat(joinpath(g.root, rel))
+        isfile(st_f) || return false
+        stamp = (Float64(st_f.mtime), Float64(st_f.size), Float64(st_f.inode))
+        (stamp == fe.stamp && stamp[1] < racy_cutoff) || return false
+    end
+    return true
 end
 
 function _git_untracked_files(root::AbstractString)
@@ -302,14 +467,40 @@ function _rel_from_git_status(raw::AbstractString, git_prefix::String)
     return s[ncodeunits(git_prefix)+1:end]
 end
 
-function _record_dirs(root::AbstractString, rel_files)
+function _record_dirs(root::AbstractString, rel_files; max_dirs::Int=256, include_subdirs::Bool=true)
     dirs = Dict{String,Float64}()
+    st_root = lstat(root)
+    isdir(st_root) && (dirs[""] = Float64(st_root.mtime))
     for f in rel_files
         d = dirname(f)
-        if !haskey(dirs, d)
+        while !haskey(dirs, d)
             abs_d = isempty(d) ? root : joinpath(root, d)
             st = lstat(abs_d)
             (isfile(st) || isdir(st)) && (dirs[d] = Float64(st.mtime))
+            isempty(d) && break
+            d = dirname(d)
+        end
+    end
+    include_subdirs || return dirs
+    # Also monitor non-skipped subdirectories (so a new file added to a previously
+    # empty directory invalidates the stat-clean cache without requiring git status).
+    queue = String[""]
+    while !isempty(queue)
+        length(dirs) > max_dirs && (dirs["__overflow__"] = 1.0; break)
+        rel_d = popfirst!(queue)
+        abs_d = isempty(rel_d) ? root : joinpath(root, rel_d)
+        entries = try readdir(abs_d) catch; continue end
+        for name in entries
+            (_is_skipped_dirname(name) || startswith(name, ".")) && continue
+            sub = isempty(rel_d) ? name : rel_d * "/" * name
+            abs_sub = joinpath(abs_d, name)
+            st = lstat(abs_sub)
+            isdir(st) || continue
+            if !haskey(dirs, sub)
+                dirs[sub] = Float64(st.mtime)
+                length(dirs) > max_dirs && break
+            end
+            push!(queue, sub)
         end
     end
     return dirs
@@ -646,20 +837,33 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
     # -------------------------------------------------------------
     # Incremental Fast-Path (when no explicit files list & exclude unchanged)
     # -------------------------------------------------------------
+    git_forks = 0
     if eff_files === nothing && !full && !isempty(g.files) && prev_ex == eff_ex
-        head = _git_head(g.root)
+        git_info = _resolve_git_dirs(g.root)
+        head = _git_head(g.root; git_info=git_info)
         if !isempty(head) && head == g.git_head
+            meta = get(_GIT_STAT_CACHE, g, nothing)
+            if git_info !== nothing && meta !== nothing && _stat_clean_check(g, meta, t0; git_info=git_info)
+                g.last = Dict{String,Any}(
+                    "checked" => length(g.files), "hashed" => 0, "reparsed" => 0,
+                    "reparsed_paths" => String[], "removed" => 0, "seconds" => time() - t0,
+                    "files" => length(g.files), "strategy" => :git_clean, "git_forks" => 0)
+                _record_refresh_meta!(g.last, eff_ex, single_file, scope_str, nothing)
+                return g
+            end
             status_out = _git_status_uall(g.root)
+            git_forks += 1
             if status_out !== nothing
                 raw_lines = split(status_out, '\n'; keepempty=false)
                 status_lines = [l for l in raw_lines if length(l) >= 4 &&
                     !let rp = strip(l[3:end]); startswith(rp, ".palette/") || rp == ".palette" end]
                 if isempty(status_lines) && isempty(g.untracked)
-                    # Repository is 100% clean! Zero changes to tracked or untracked source files.
+                    # Repository is 100% clean! Record stat stamps so subsequent refreshes run in 0 forks.
+                    _update_git_stat_meta!(g, true; git_info=git_info)
                     g.last = Dict{String,Any}(
                         "checked" => length(g.files), "hashed" => 0, "reparsed" => 0,
                         "reparsed_paths" => String[], "removed" => 0, "seconds" => time() - t0,
-                        "files" => length(g.files), "strategy" => :git_clean)
+                        "files" => length(g.files), "strategy" => :git_clean, "git_forks" => git_forks)
                     _record_refresh_meta!(g.last, eff_ex, single_file, scope_str, nothing)
                     return g
                 end
@@ -668,7 +872,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                 ignore_changed = any(l -> occursin(".gitignore", l) || occursin(".git/info/exclude", l) || occursin(".pharosignore", l), status_lines)
                 if !ignore_changed
                     ignore_rules = _load_pharosignore(g.root)
-                    git_prefix = _git_prefix(g.root)
+                    git_prefix = _git_prefix(g.root; git_info=git_info)
                     current_untracked = Set{String}()
                     dirty_paths = String[]
                     removed_paths = String[]
@@ -720,19 +924,24 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
 
                     if isempty(dirty_paths) && isempty(removed_paths)
                         # Modified files exist, but none are source files!
+                        _update_git_stat_meta!(g, false; git_info=git_info)
                         g.last = Dict{String,Any}(
                             "checked" => length(g.files), "hashed" => 0, "reparsed" => 0,
                             "reparsed_paths" => String[], "removed" => 0, "seconds" => time() - t0,
-                            "files" => length(g.files), "strategy" => :git_non_source)
+                            "files" => length(g.files), "strategy" => :git_non_source, "git_forks" => git_forks)
                         _record_refresh_meta!(g.last, eff_ex, single_file, scope_str, nothing)
                         return g
                     end
 
-                    g.index = nothing
+                    idx = g.index
+                    idx_old_entries = idx !== nothing ? FileEntry[] : nothing
+                    idx_new_entries = idx !== nothing ? FileEntry[] : nothing
+
                     # Apply removals
                     removed_count = 0
                     for rp in removed_paths
                         if haskey(g.files, rp)
+                            idx_old_entries !== nothing && push!(idx_old_entries, g.files[rp])
                             delete!(g.files, rp)
                             removed_count += 1
                         end
@@ -759,15 +968,22 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                             g.files[rel] = _restamp(e, stamp)
                             continue
                         end
+                        idx_old_entries !== nothing && e !== nothing && push!(idx_old_entries, e)
                         push!(reparsed_paths, rel)
                         if lang === :python
                             push!(py_pending, (rel, abs, h, stamp, text))
                         elseif lang === :julia
-                            g.files[rel] = _julia_entry(rel, text, h, stamp)
+                            ne = _julia_entry(rel, text, h, stamp)
+                            g.files[rel] = ne
+                            idx_new_entries !== nothing && push!(idx_new_entries, ne)
                         elseif lang === :rust
-                            g.files[rel] = _rust_entry(rel, text, h, stamp)
+                            ne = _rust_entry(rel, text, h, stamp)
+                            g.files[rel] = ne
+                            idx_new_entries !== nothing && push!(idx_new_entries, ne)
                         else
-                            g.files[rel] = _wgsl_entry(rel, text, h, stamp)
+                            ne = _wgsl_entry(rel, text, h, stamp)
+                            g.files[rel] = ne
+                            idx_new_entries !== nothing && push!(idx_new_entries, ne)
                         end
                     end
 
@@ -775,14 +991,20 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                         filter!(p -> !occursin('\n', p[2]), py_pending)
                         res = _python_extract([p[2] for p in py_pending])
                         for (i, (rel, abs, h, stamp, text)) in enumerate(py_pending)
-                            g.files[rel] = res === nothing ? _python_regex_entry(rel, text, h, stamp) : _python_entry(rel, res[i], h, stamp)
+                            ne = res === nothing ? _python_regex_entry(rel, text, h, stamp) : _python_entry(rel, res[i], h, stamp)
+                            g.files[rel] = ne
+                            idx_new_entries !== nothing && push!(idx_new_entries, ne)
                         end
                     end
 
+                    if idx !== nothing && (!isempty(idx_old_entries) || !isempty(idx_new_entries))
+                        _patch_inverted_index!(idx, idx_old_entries, idx_new_entries)
+                    end
+                    _update_git_stat_meta!(g, false; git_info=git_info)
                     g.last = Dict{String,Any}(
                         "checked" => length(g.files), "hashed" => hashed_count, "reparsed" => length(reparsed_paths),
                         "reparsed_paths" => reparsed_paths, "removed" => removed_count, "seconds" => time() - t0,
-                        "files" => length(g.files), "strategy" => :git_incremental)
+                        "files" => length(g.files), "strategy" => :git_incremental, "git_forks" => git_forks)
                     _record_refresh_meta!(g.last, eff_ex, single_file, scope_str, nothing)
                     return g
                 end
@@ -845,16 +1067,62 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
     end
     removed = count(k -> !haskey(new, k), keys(old))
     graph_changed = eff_files !== nothing || full || removed > 0 || !isempty(reparsed) || length(new) != length(old) || prev_ex != eff_ex
+    if g.index !== nothing && graph_changed
+        if !full && eff_files === nothing && prev_ex == eff_ex
+            old_entries = FileEntry[]
+            new_entries = FileEntry[]
+            rep_set = Set{String}(reparsed)
+            for (k, oe) in old
+                (!haskey(new, k) || k in rep_set) && push!(old_entries, oe)
+            end
+            for (k, ne) in new
+                (!haskey(old, k) || k in rep_set) && push!(new_entries, ne)
+            end
+            _patch_inverted_index!(g.index, old_entries, new_entries)
+        else
+            g.index = nothing
+        end
+    end
     g.files = new
-    graph_changed && (g.index = nothing)
-    g.git_head = isempty(single_file) ? _git_head(g.root) : ""
-    g.dirs = _record_dirs(g.root, keys(new))
-    untracked = isempty(single_file) ? _git_untracked_files(g.root) : nothing
-    g.untracked = untracked === nothing ? Set{String}() : untracked
+    git_info = isempty(single_file) ? _resolve_git_dirs(g.root) : nothing
+    g.git_head = isempty(single_file) ? _git_head(g.root; git_info=git_info) : ""
+    g.dirs = _record_dirs(g.root, keys(new); include_subdirs=isempty(single_file))
+    if isempty(single_file) && !isempty(g.git_head)
+        status_out = _git_status_uall(g.root)
+        if status_out !== nothing
+            git_forks += 1
+            raw_lines = split(status_out, '\n'; keepempty=false)
+            status_lines = [l for l in raw_lines if length(l) >= 4 &&
+                !let rp = strip(l[3:end]); startswith(rp, ".palette/") || rp == ".palette" end]
+            ignore_rules = _load_pharosignore(g.root)
+            git_prefix = _git_prefix(g.root; git_info=git_info)
+            current_untracked = Set{String}()
+            for line in status_lines
+                startswith(line[1:2], "??") || continue
+                raw_p = _rel_from_git_status(strip(line[3:end]), git_prefix)
+                raw_p === nothing && continue
+                np = _clean_relpath_under_root(g.root, raw_p)
+                np === nothing && continue
+                _language(np) === nothing && continue
+                (_matches_ignore(np, false, ignore_rules; git_mode=true) || _matches_exclude(np, ex_rules)) && continue
+                push!(current_untracked, np)
+            end
+            g.untracked = current_untracked
+            _update_git_stat_meta!(g, isempty(status_lines) && isempty(current_untracked); git_info=git_info)
+        else
+            untracked = _git_untracked_files(g.root)
+            g.untracked = untracked === nothing ? Set{String}() : untracked
+            delete!(_GIT_STAT_CACHE, g)
+        end
+    else
+        untracked = isempty(single_file) ? _git_untracked_files(g.root) : nothing
+        g.untracked = untracked === nothing ? Set{String}() : untracked
+        delete!(_GIT_STAT_CACHE, g)
+    end
     g.last = Dict{String,Any}(
         "checked" => checked, "hashed" => hashed, "reparsed" => length(reparsed),
         "reparsed_paths" => reparsed, "removed" => removed, "seconds" => time() - t0,
-        "files" => length(new), "strategy" => :full)
+        "files" => length(new), "strategy" => :full, "git_forks" => git_forks)
     _record_refresh_meta!(g.last, eff_ex, single_file, scope_str, files === nothing ? nothing : eff_files)
     return g
 end
@@ -927,6 +1195,84 @@ function _build_inverted_index(files::Dict{String, FileEntry})::_PharosInvertedI
     end
 
     return _PharosInvertedIndex(defs_exact, defs_lower, calls_exact, refs_exact)
+end
+
+@inline function _remove_bucket_paths!(dict::Dict{String, Vector{T}}, keys_to_clean::Set{String},
+                                       removed_paths::Set{String}, path_of::F) where {T, F}
+    for k in keys_to_clean
+        vec = get(dict, k, nothing)
+        vec === nothing && continue
+        filter!(item -> !(path_of(item) in removed_paths), vec)
+        isempty(vec) && delete!(dict, k)
+    end
+end
+
+function _patch_inverted_index!(idx::_PharosInvertedIndex, old_entries::Vector{FileEntry}, new_entries::Vector{FileEntry})
+    if !isempty(old_entries)
+        removed_paths = Set{String}(e.path for e in old_entries)
+        rm_defs = Set{String}()
+        rm_defs_lower = Set{String}()
+        rm_calls = Set{String}()
+        rm_refs = Set{String}()
+        for e in old_entries
+            for d in e.definitions
+                tail = String(_unqualified_tail(d.name))
+                push!(rm_defs, tail)
+                push!(rm_defs_lower, lowercase(tail))
+            end
+            for c in e.calls
+                push!(rm_calls, String(_unqualified_tail(c.callee)))
+            end
+            for r in e.references
+                push!(rm_refs, String(_unqualified_tail(r.name)))
+            end
+        end
+        _remove_bucket_paths!(idx.defs_exact, rm_defs, removed_paths, t -> t[1])
+        _remove_bucket_paths!(idx.defs_lower, rm_defs_lower, removed_paths, t -> t[1])
+        _remove_bucket_paths!(idx.calls_exact, rm_calls, removed_paths, t -> t[1])
+        _remove_bucket_paths!(idx.refs_exact, rm_refs, removed_paths, p -> p.path)
+    end
+
+    if !isempty(new_entries)
+        dirty_defs = Set{String}()
+        dirty_defs_lower = Set{String}()
+        dirty_calls = Set{String}()
+        dirty_refs = Set{String}()
+        for e in new_entries
+            path = e.path
+            for d in e.definitions
+                tail = String(_unqualified_tail(d.name))
+                ltail = lowercase(tail)
+                _push_bucket!(idx.defs_exact, tail, (path, d))
+                _push_bucket!(idx.defs_lower, ltail, (path, d))
+                push!(dirty_defs, tail)
+                push!(dirty_defs_lower, ltail)
+            end
+            for c in e.calls
+                tail = String(_unqualified_tail(c.callee))
+                _push_bucket!(idx.calls_exact, tail, (path, c))
+                push!(dirty_calls, tail)
+            end
+            for r in e.references
+                tail = String(_unqualified_tail(r.name))
+                _push_bucket!(idx.refs_exact, tail, _RefPosting(path, r))
+                push!(dirty_refs, tail)
+            end
+        end
+        for k in dirty_defs
+            sort!(idx.defs_exact[k]; by=t -> (t[1], t[2].line))
+        end
+        for k in dirty_defs_lower
+            sort!(idx.defs_lower[k]; by=t -> (t[1], t[2].line))
+        end
+        for k in dirty_calls
+            sort!(idx.calls_exact[k]; by=t -> (t[1], t[2].line))
+        end
+        for k in dirty_refs
+            sort!(idx.refs_exact[k]; by=p -> (p.path, p.ref.line, p.ref.kind, p.ref.name, p.ref.target))
+        end
+    end
+    return idx
 end
 
 function _ensure_index!(g::CodeGraph)::_PharosInvertedIndex
@@ -2127,7 +2473,7 @@ function _can_write_cache_path(cpath::AbstractString)::Bool
     end
 end
 
-const _INDEX_MAGIC = (0x50, 0x48, 0x41, 0x52, 0x4f, 0x53, 0x00, 0x03)
+const _INDEX_MAGIC = (0x50, 0x48, 0x41, 0x52, 0x4f, 0x53, 0x00, 0x04)
 
 mutable struct _BinCursor
     data::Vector{UInt8}
@@ -2146,9 +2492,22 @@ end
     return nothing
 end
 @inline _bin_wstr(io::IOBuffer, s::AbstractString) = _bin_wstr(io, String(s))
-@inline _bin_wsym(io::IOBuffer, s::Symbol) = _bin_wstr(io, String(s))
 
-function _bin_wlast_val(io::IOBuffer, v)
+@inline function _bin_intern!(tbl::Vector{String}, idx::Dict{String, UInt32}, s::String)::UInt32
+    isempty(s) && return UInt32(0)
+    return get!(idx, s) do
+        push!(tbl, s)
+        UInt32(length(tbl))
+    end
+end
+@inline _bin_intern!(tbl::Vector{String}, idx::Dict{String, UInt32}, s::AbstractString) = _bin_intern!(tbl, idx, String(s))
+
+@inline _bin_wstr_id(io::IOBuffer, tbl::Vector{String}, idx::Dict{String, UInt32}, s::AbstractString) =
+    _bin_wu32(io, _bin_intern!(tbl, idx, s))
+@inline _bin_wsym_id(io::IOBuffer, tbl::Vector{String}, idx::Dict{String, UInt32}, s::Symbol) =
+    _bin_wu32(io, _bin_intern!(tbl, idx, String(s)))
+
+function _bin_wlast_val(io::IOBuffer, tbl::Vector{String}, idx::Dict{String, UInt32}, v)
     if v === nothing
         _bin_wu8(io, 0x00)
     elseif v isa Bool
@@ -2162,15 +2521,15 @@ function _bin_wlast_val(io::IOBuffer, v)
         _bin_wf64(io, v)
     elseif v isa AbstractString
         _bin_wu8(io, 0x04)
-        _bin_wstr(io, v)
+        _bin_wstr_id(io, tbl, idx, v)
     elseif v isa Symbol
         _bin_wu8(io, 0x05)
-        _bin_wsym(io, v)
+        _bin_wsym_id(io, tbl, idx, v)
     elseif v isa AbstractVector
         _bin_wu8(io, 0x06)
         _bin_wu32(io, length(v))
         for item in v
-            _bin_wstr(io, item isa AbstractString ? item : "")
+            _bin_wstr_id(io, tbl, idx, item isa AbstractString ? item : "")
         end
     else
         _bin_wu8(io, 0x00)
@@ -2178,101 +2537,126 @@ function _bin_wlast_val(io::IOBuffer, v)
 end
 
 function _encode_codegraph(g::CodeGraph)::Vector{UInt8}
-    io = IOBuffer()
-    for b in _INDEX_MAGIC
-        _bin_wu8(io, b)
-    end
-    _bin_wstr(io, g.root)
-    _bin_wstr(io, g.git_head)
-    _bin_wsym(io, g.fs_type)
+    tbl = String[]
+    idx = Dict{String, UInt32}()
+    body = IOBuffer()
 
-    _bin_wu32(io, length(g.dirs))
+    _bin_wstr_id(body, tbl, idx, g.root)
+    _bin_wstr_id(body, tbl, idx, g.git_head)
+    _bin_wsym_id(body, tbl, idx, g.fs_type)
+
+    _bin_wu32(body, length(g.dirs))
     for (k, v) in g.dirs
-        _bin_wstr(io, k)
-        _bin_wf64(io, v)
+        _bin_wstr_id(body, tbl, idx, k)
+        _bin_wf64(body, v)
     end
 
-    _bin_wu32(io, length(g.untracked))
+    _bin_wu32(body, length(g.untracked))
     for u in g.untracked
-        _bin_wstr(io, u)
+        _bin_wstr_id(body, tbl, idx, u)
     end
 
-    _bin_wu32(io, length(g.last))
+    _bin_wu32(body, length(g.last))
     for (k, v) in g.last
-        _bin_wstr(io, k)
-        _bin_wlast_val(io, v)
+        _bin_wstr_id(body, tbl, idx, k)
+        _bin_wlast_val(body, tbl, idx, v)
     end
 
-    _bin_wu32(io, length(g.files))
+    _bin_wu32(body, length(g.files))
     for (k, fe) in g.files
-        _bin_wstr(io, k)
-        _bin_wstr(io, fe.path)
-        _bin_wsym(io, fe.language)
-        _bin_wstr(io, fe.sha256)
-        _bin_wf64(io, fe.stamp[1])
-        _bin_wf64(io, fe.stamp[2])
-        _bin_wf64(io, fe.stamp[3])
-        _bin_wu8(io, fe.approximate ? 0x01 : 0x00)
+        _bin_wstr_id(body, tbl, idx, k)
+        _bin_wstr_id(body, tbl, idx, fe.path)
+        _bin_wsym_id(body, tbl, idx, fe.language)
+        _bin_wstr_id(body, tbl, idx, fe.sha256)
+        _bin_wf64(body, fe.stamp[1])
+        _bin_wf64(body, fe.stamp[2])
+        _bin_wf64(body, fe.stamp[3])
+        _bin_wu8(body, fe.approximate ? 0x01 : 0x00)
 
-        _bin_wu32(io, length(fe.definitions))
+        _bin_wu32(body, length(fe.definitions))
         for d in fe.definitions
-            _bin_wstr(io, d.name)
-            _bin_wsym(io, d.kind)
-            _bin_wi64(io, d.line)
+            _bin_wstr_id(body, tbl, idx, d.name)
+            _bin_wsym_id(body, tbl, idx, d.kind)
+            _bin_wi64(body, d.line)
         end
 
-        _bin_wu32(io, length(fe.calls))
+        _bin_wu32(body, length(fe.calls))
         for cl in fe.calls
-            _bin_wstr(io, cl.caller)
-            _bin_wstr(io, cl.callee)
-            _bin_wi64(io, cl.line)
+            _bin_wstr_id(body, tbl, idx, cl.caller)
+            _bin_wstr_id(body, tbl, idx, cl.callee)
+            _bin_wi64(body, cl.line)
         end
 
-        _bin_wu32(io, length(fe.references))
+        _bin_wu32(body, length(fe.references))
         for rf in fe.references
-            _bin_wstr(io, rf.enclosing)
-            _bin_wstr(io, rf.name)
-            _bin_wsym(io, rf.kind)
-            _bin_wi64(io, rf.line)
-            _bin_wstr(io, rf.target)
+            _bin_wstr_id(body, tbl, idx, rf.enclosing)
+            _bin_wstr_id(body, tbl, idx, rf.name)
+            _bin_wsym_id(body, tbl, idx, rf.kind)
+            _bin_wi64(body, rf.line)
+            _bin_wstr_id(body, tbl, idx, rf.target)
         end
 
-        _bin_wu32(io, length(fe.includes))
+        _bin_wu32(body, length(fe.includes))
         for inc in fe.includes
-            _bin_wstr(io, inc)
+            _bin_wstr_id(body, tbl, idx, inc)
         end
 
-        _bin_wu32(io, length(fe.imports))
+        _bin_wu32(body, length(fe.imports))
         for imp in fe.imports
-            _bin_wstr(io, imp)
+            _bin_wstr_id(body, tbl, idx, imp)
         end
 
-        _bin_wu32(io, length(fe.struct_fields))
+        _bin_wu32(body, length(fe.struct_fields))
         for sf in fe.struct_fields
-            _bin_wstr(io, sf.struct_name)
-            _bin_wstr(io, sf.field_name)
-            _bin_wstr(io, sf.signature)
-            _bin_wi64(io, sf.line)
+            _bin_wstr_id(body, tbl, idx, sf.struct_name)
+            _bin_wstr_id(body, tbl, idx, sf.field_name)
+            _bin_wstr_id(body, tbl, idx, sf.signature)
+            _bin_wi64(body, sf.line)
             if sf.issue === nothing
-                _bin_wu8(io, 0x00)
+                _bin_wu8(body, 0x00)
             else
-                _bin_wu8(io, 0x01)
-                _bin_wsym(io, sf.issue)
+                _bin_wu8(body, 0x01)
+                _bin_wsym_id(body, tbl, idx, sf.issue)
             end
-            _bin_wstr(io, sf.type_expr)
-            _bin_wu32(io, length(sf.type_symbols))
+            _bin_wstr_id(body, tbl, idx, sf.type_expr)
+            _bin_wu32(body, length(sf.type_symbols))
             for ts in sf.type_symbols
-                _bin_wstr(io, ts)
+                _bin_wstr_id(body, tbl, idx, ts)
             end
         end
 
         if fe.error === nothing
-            _bin_wu8(io, 0x00)
+            _bin_wu8(body, 0x00)
         else
-            _bin_wu8(io, 0x01)
-            _bin_wstr(io, fe.error)
+            _bin_wu8(body, 0x01)
+            _bin_wstr_id(body, tbl, idx, fe.error)
         end
     end
+
+    gmeta = get(_GIT_STAT_CACHE, g, nothing)
+    if gmeta === nothing
+        _bin_wu8(body, 0x00)
+    else
+        _bin_wu8(body, 0x01)
+        _bin_wu8(body, gmeta.clean_verified ? 0x01 : 0x00)
+        _bin_wf64(body, gmeta.index_stamp[1])
+        _bin_wf64(body, gmeta.index_stamp[2])
+        for ig in gmeta.ignore_stamps
+            _bin_wf64(body, ig[1])
+            _bin_wf64(body, ig[2])
+        end
+    end
+
+    body_bytes = take!(body)
+    io = IOBuffer()
+    for b in _INDEX_MAGIC
+        _bin_wu8(io, b)
+    end
+    _bin_wu32(io, length(tbl))
+    for s in tbl
+        _bin_wstr(io, s)
+    end
+    write(io, body_bytes)
     return take!(io)
 end
 
@@ -2335,7 +2719,7 @@ end
     return n
 end
 
-function _bin_rstr(c::_BinCursor)::String
+function _bin_rstr_raw(c::_BinCursor)::String
     n = Int(_bin_ru32(c))
     c.ok || return ""
     p = c.pos
@@ -2344,9 +2728,8 @@ function _bin_rstr(c::_BinCursor)::String
         return ""
     end
     n == 0 && return ""
-    buf = Vector{UInt8}(undef, n)
-    copyto!(buf, 1, c.data, p, n)
-    s = String(buf)
+    data = c.data
+    s = GC.@preserve data unsafe_string(pointer(data, p), n)
     if !isvalid(s)
         c.ok = false
         return ""
@@ -2355,13 +2738,39 @@ function _bin_rstr(c::_BinCursor)::String
     return s
 end
 
-@inline _bin_rsym(c::_BinCursor)::Symbol = Symbol(_bin_rstr(c))
+@inline function _bin_rtbl_str(c::_BinCursor, tbl::Vector{String})::String
+    id = _bin_ru32(c)
+    c.ok || return ""
+    id == 0 && return ""
+    if id > UInt32(length(tbl))
+        c.ok = false
+        return ""
+    end
+    return @inbounds tbl[Int(id)]
+end
 
-function _bin_rstr_vec(c::_BinCursor)::Vector{String}
+@inline function _bin_rtbl_sym(c::_BinCursor, tbl::Vector{String}, syms::Vector{Union{Nothing, Symbol}})::Symbol
+    id = _bin_ru32(c)
+    c.ok || return Symbol("")
+    id == 0 && return Symbol("")
+    if id > UInt32(length(tbl))
+        c.ok = false
+        return Symbol("")
+    end
+    idx = Int(id)
+    @inbounds s = syms[idx]
+    if s === nothing
+        @inbounds s = Symbol(tbl[idx])
+        @inbounds syms[idx] = s
+    end
+    return s::Symbol
+end
+
+function _bin_rtbl_str_vec(c::_BinCursor, tbl::Vector{String})::Vector{String}
     n = _bin_rcount(c, 4)
     out = Vector{String}(undef, n)
     for i in 1:n
-        out[i] = _bin_rstr(c)
+        out[i] = _bin_rtbl_str(c, tbl)
         c.ok || return out
     end
     return out
@@ -2373,20 +2782,29 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
         @inbounds data[i] == b || return nothing
     end
     c = _BinCursor(data, length(_INDEX_MAGIC) + 1, true)
-    root = _bin_rstr(c)
+    nstrs = _bin_rcount(c, 4)
+    c.ok || return nothing
+    tbl = Vector{String}(undef, nstrs)
+    for i in 1:nstrs
+        tbl[i] = _bin_rstr_raw(c)
+        c.ok || return nothing
+    end
+    syms = Vector{Union{Nothing, Symbol}}(nothing, nstrs)
+
+    root = _bin_rtbl_str(c, tbl)
     c.ok || return nothing
     if expected_root !== nothing && _normroot(root) != _normroot(expected_root)
         return nothing
     end
-    git_head = _bin_rstr(c)
-    fs_type = _bin_rsym(c)
+    git_head = _bin_rtbl_str(c, tbl)
+    fs_type = _bin_rtbl_sym(c, tbl, syms)
     c.ok || return nothing
 
     ndirs = _bin_rcount(c, 12)
     dirs = Dict{String,Float64}()
     sizehint!(dirs, ndirs)
     for _ in 1:ndirs
-        k = _bin_rstr(c)
+        k = _bin_rtbl_str(c, tbl)
         dirs[k] = _bin_rf64(c)
         c.ok || return nothing
     end
@@ -2395,7 +2813,7 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
     untracked = Set{String}()
     sizehint!(untracked, nuntracked)
     for _ in 1:nuntracked
-        push!(untracked, _bin_rstr(c))
+        push!(untracked, _bin_rtbl_str(c, tbl))
         c.ok || return nothing
     end
 
@@ -2403,7 +2821,7 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
     last = Dict{String,Any}()
     sizehint!(last, nlast)
     for _ in 1:nlast
-        k = _bin_rstr(c)
+        k = _bin_rtbl_str(c, tbl)
         tag = _bin_ru8(c)
         val::Any = if tag == 0x00
             nothing
@@ -2414,11 +2832,11 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
         elseif tag == 0x03
             _bin_ru8(c) != 0x00
         elseif tag == 0x04
-            _bin_rstr(c)
+            _bin_rtbl_str(c, tbl)
         elseif tag == 0x05
-            _bin_rsym(c)
+            _bin_rtbl_sym(c, tbl, syms)
         elseif tag == 0x06
-            _bin_rstr_vec(c)
+            _bin_rtbl_str_vec(c, tbl)
         else
             c.ok = false
             nothing
@@ -2427,14 +2845,14 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
         last[k] = val
     end
 
-    nfiles = _bin_rcount(c, 40)
+    nfiles = _bin_rcount(c, 66)
     files = Dict{String,FileEntry}()
     sizehint!(files, nfiles)
     for _ in 1:nfiles
-        key = _bin_rstr(c)
-        fpath = _bin_rstr(c)
-        lang = _bin_rsym(c)
-        sha = _bin_rstr(c)
+        key = _bin_rtbl_str(c, tbl)
+        fpath = _bin_rtbl_str(c, tbl)
+        lang = _bin_rtbl_sym(c, tbl, syms)
+        sha = _bin_rtbl_str(c, tbl)
         s1 = _bin_rf64(c)
         s2 = _bin_rf64(c)
         s3 = _bin_rf64(c)
@@ -2444,46 +2862,46 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
         ndefs = _bin_rcount(c, 16)
         defs = Vector{Definition}(undef, ndefs)
         for i in 1:ndefs
-            defs[i] = Definition(_bin_rstr(c), _bin_rsym(c), Int(_bin_ri64(c)))
+            defs[i] = Definition(_bin_rtbl_str(c, tbl), _bin_rtbl_sym(c, tbl, syms), Int(_bin_ri64(c)))
             c.ok || return nothing
         end
 
         ncalls = _bin_rcount(c, 16)
         calls = Vector{Call}(undef, ncalls)
         for i in 1:ncalls
-            calls[i] = Call(_bin_rstr(c), _bin_rstr(c), Int(_bin_ri64(c)))
+            calls[i] = Call(_bin_rtbl_str(c, tbl), _bin_rtbl_str(c, tbl), Int(_bin_ri64(c)))
             c.ok || return nothing
         end
 
         nrefs = _bin_rcount(c, 24)
         refs = Vector{Reference}(undef, nrefs)
         for i in 1:nrefs
-            refs[i] = Reference(_bin_rstr(c), _bin_rstr(c), _bin_rsym(c), Int(_bin_ri64(c)), _bin_rstr(c))
+            refs[i] = Reference(_bin_rtbl_str(c, tbl), _bin_rtbl_str(c, tbl), _bin_rtbl_sym(c, tbl, syms), Int(_bin_ri64(c)), _bin_rtbl_str(c, tbl))
             c.ok || return nothing
         end
 
-        incs = _bin_rstr_vec(c)
-        imps = _bin_rstr_vec(c)
+        incs = _bin_rtbl_str_vec(c, tbl)
+        imps = _bin_rtbl_str_vec(c, tbl)
         c.ok || return nothing
 
         nsf = _bin_rcount(c, 29)
         sfs = Vector{StructFieldInfo}(undef, nsf)
         for i in 1:nsf
-            sn = _bin_rstr(c)
-            fn = _bin_rstr(c)
-            sig = _bin_rstr(c)
+            sn = _bin_rtbl_str(c, tbl)
+            fn = _bin_rtbl_str(c, tbl)
+            sig = _bin_rtbl_str(c, tbl)
             ln = Int(_bin_ri64(c))
             has_issue = _bin_ru8(c)
             iss = if has_issue == 0x00
                 nothing
             elseif has_issue == 0x01
-                _bin_rsym(c)
+                _bin_rtbl_sym(c, tbl, syms)
             else
                 c.ok = false
                 nothing
             end
-            texpr = _bin_rstr(c)
-            tsyms = _bin_rstr_vec(c)
+            texpr = _bin_rtbl_str(c, tbl)
+            tsyms = _bin_rtbl_str_vec(c, tbl)
             c.ok || return nothing
             sfs[i] = StructFieldInfo(sn, fn, sig, ln, iss, texpr, tsyms)
         end
@@ -2492,7 +2910,7 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
         err = if has_err == 0x00
             nothing
         elseif has_err == 0x01
-            _bin_rstr(c)
+            _bin_rtbl_str(c, tbl)
         else
             c.ok = false
             nothing
@@ -2502,8 +2920,34 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
         files[key] = FileEntry(fpath, lang, sha, (s1, s2, s3), approx, defs, calls, refs, incs, imps, sfs, err)
     end
 
+    has_gm = _bin_ru8(c)
+    c.ok || return nothing
+    gm_clean = false
+    gm_idx = (-1.0, -1.0)
+    gm_ig = ((-1.0, -1.0), (-1.0, -1.0), (-1.0, -1.0))
+    if has_gm == 0x01
+        cv_b = _bin_ru8(c)
+        (cv_b == 0x00 || cv_b == 0x01) || return nothing
+        gm_clean = cv_b == 0x01
+        gm_idx = (_bin_rf64(c), _bin_rf64(c))
+        ig1 = (_bin_rf64(c), _bin_rf64(c))
+        ig2 = (_bin_rf64(c), _bin_rf64(c))
+        ig3 = (_bin_rf64(c), _bin_rf64(c))
+        gm_ig = (ig1, ig2, ig3)
+        c.ok || return nothing
+    elseif has_gm != 0x00
+        return nothing
+    end
+
     (c.ok && c.pos == length(data) + 1) || return nothing
-    return CodeGraph(root, files, last, dirs, git_head, untracked, fs_type)
+    g = CodeGraph(root, files, last, dirs, git_head, untracked, fs_type)
+    if has_gm == 0x01
+        info = _resolve_git_dirs(root)
+        if info !== nothing
+            _GIT_STAT_CACHE[g] = _GitStatMeta(info.git_dir, info.common_dir, info.git_prefix, gm_idx, gm_ig, gm_clean)
+        end
+    end
+    return g
 end
 
 """
@@ -3850,6 +4294,194 @@ function _wgsl_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float
         end
     end
     return FileEntry(rel, :wgsl, h, stamp, true, defs, Call[], refs, String[], String[], StructFieldInfo[], nothing)
+end
+
+const _OSS_LOCAL_PATH_RE = r"(?<![A-Za-z0-9_])(?:/mnt/[a-zA-Z]/|/home/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/|[A-Za-z]:\\\\Users\\\\[A-Za-z0-9_.-]+\\\\)"
+const _OSS_LOCAL_EMAIL_RE = r"[A-Za-z0-9._%+-]+@(?:local|localhost|[A-Za-z0-9.-]+\.local)\b"
+const _OSS_TOML_UUID_RE = r"^\s*uuid\s*=\s*\"([0-9a-fA-F-]+)\""
+const _OSS_TOML_PATH_RE = r"(?:^|[,{\s])path\s*=\s*\"([^\"]+)\""
+const _OSS_PLACEHOLDER_UUIDS = Set([
+    "00000000-0000-0000-0000-000000000000",
+    "11111111-1111-1111-1111-111111111111",
+    "12345678-1234-1234-1234-123456789012",
+    "deadbeef-dead-beef-dead-beefdeadbeef",
+    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+])
+
+function _is_placeholder_uuid(u::AbstractString)::Bool
+    lu = lowercase(strip(u))
+    lu in _OSS_PLACEHOLDER_UUIDS && return true
+    hex = replace(lu, '-' => "")
+    length(hex) == 32 && length(unique(hex)) <= 2 && return true
+    startswith(lu, "01234567-") || startswith(lu, "12345678-") ||
+        startswith(lu, "a1b2c3d4-") || startswith(lu, "deadbeef-")
+end
+
+function _classify_license_text(txt::AbstractString)::String
+    low = lowercase(txt)
+    (occursin("gnu affero general public license", low) || occursin("agpl-3", low) || occursin("agplv3", low)) && return "AGPL-3.0"
+    (occursin("business source license", low) || occursin("bsl-1", low) || occursin("bsl 1.", low)) && return "BSL"
+    (occursin("apache license", low) || occursin("apache-2.0", low) || occursin("apache 2.0", low)) && return "Apache-2.0"
+    (occursin("mit license", low) || occursin("permission is hereby granted, free of charge", low) || occursin("license: mit", low)) && return "MIT"
+    (occursin("gnu general public license", low) || occursin("gpl-3", low) || occursin("gplv3", low)) && return "GPL-3.0"
+    (occursin("gnu lesser general public", low) || occursin("lgpl", low)) && return "LGPL"
+    (occursin("mozilla public license", low) || occursin("mpl-2.0", low)) && return "MPL-2.0"
+    (occursin("bsd 3-clause", low) || occursin("bsd-3-clause", low)) && return "BSD-3-Clause"
+    (occursin("bsd 2-clause", low) || occursin("bsd-2-clause", low)) && return "BSD-2-Clause"
+    return ""
+end
+
+function _canon_license_id(raw::AbstractString)::String
+    s = uppercase(strip(raw))
+    startswith(s, "MIT") && return "MIT"
+    startswith(s, "APACHE") && return "Apache-2.0"
+    (startswith(s, "BSL") || occursin("BUSINESS SOURCE", s)) && return "BSL"
+    (startswith(s, "AGPL-3") || startswith(s, "AGPL")) && return "AGPL-3.0"
+    startswith(s, "GPL-3") && return "GPL-3.0"
+    startswith(s, "GPL-2") && return "GPL-2.0"
+    startswith(s, "MPL-2") && return "MPL-2.0"
+    startswith(s, "BSD-3") && return "BSD-3-Clause"
+    startswith(s, "BSD-2") && return "BSD-2-Clause"
+    return isempty(s) ? "" : String(strip(raw))
+end
+
+"""
+    oss_hygiene_scan(root::AbstractString=_default_summary_root(); exclude=DEFAULT_EXCLUDE)
+
+Pure read-only (`0` `Core.eval`) public-release hygiene scanner over `root`.
+Checks `LICENSE*`, `Project.toml`, `Cargo.toml`, `README.md`, and `source_files(root)`
+for:
+- `:MISSING_LICENSE`
+- `:LICENSE_MISMATCH`
+- `:HARDCODED_LOCAL_PATH` (`/mnt/`, `/home/`, `/Users/`)
+- `:PLACEHOLDER_UUID`
+- `:LOCAL_SOURCE_PATH` (`Project.toml` `[sources]` / `Cargo.toml` local `path = ...`)
+- `:LOCAL_EMAIL` (`@local`, `@localhost`, `*.local`)
+
+Returns sorted `(severity, rule, file, line, detail)` NamedTuples.
+"""
+function oss_hygiene_scan(root::AbstractString=_default_summary_root();
+                          exclude::AbstractVector{<:AbstractString}=DEFAULT_EXCLUDE)
+    spec = _validate_target(root)
+    r = spec.root
+    FindingT = NamedTuple{(:severity, :rule, :file, :line, :detail), Tuple{Symbol, Symbol, String, Int, String}}
+    findings = FindingT[]
+
+    # 1. License presence & consistency check
+    lic_file = nothing
+    for cand in ("LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", "COPYING.md")
+        p = joinpath(r, cand)
+        st = lstat(p)
+        if !islink(st) && isfile(st)
+            lic_file = cand
+            break
+        end
+    end
+    lic_kind = ""
+    if lic_file === nothing
+        push!(findings, (severity=:error, rule=:MISSING_LICENSE, file=".", line=1,
+            detail="No LICENSE or COPYING file found at repository root"))
+    else
+        txt = try read(joinpath(r, lic_file), String) catch; "" end
+        lic_kind = _classify_license_text(txt)
+    end
+
+    # 2. Manifest checks (Project.toml, Cargo.toml)
+    for manifest in ("Project.toml", "Cargo.toml")
+        mp = joinpath(r, manifest)
+        st = lstat(mp)
+        (!islink(st) && isfile(st)) || continue
+        lines = try readlines(mp) catch; String[] end
+        section = ""
+        for (ln, line) in enumerate(lines)
+            s = strip(line)
+            if startswith(s, "[") && endswith(s, "]")
+                section = lowercase(strip(s[2:end-1]))
+            end
+            if !isempty(lic_kind) && (m = match(r"^\s*license\s*=\s*\"([^\"]+)\"", line)) !== nothing
+                decl = _canon_license_id(m.captures[1])
+                if !isempty(decl) && decl != lic_kind
+                    push!(findings, (severity=:error, rule=:LICENSE_MISMATCH, file=manifest, line=ln,
+                        detail="$(manifest) declares license=$(repr(String(m.captures[1]))) ($decl) while $(lic_file) is $(lic_kind)"))
+                end
+            end
+            if manifest == "Project.toml" && (m = match(_OSS_TOML_UUID_RE, line)) !== nothing
+                u = String(m.captures[1])
+                if _is_placeholder_uuid(u)
+                    push!(findings, (severity=:error, rule=:PLACEHOLDER_UUID, file=manifest, line=ln,
+                        detail="Placeholder UUID detected: $(u)"))
+                end
+            end
+            if (m = match(_OSS_TOML_PATH_RE, line)) !== nothing
+                pth = String(m.captures[1])
+                in_sources = manifest == "Project.toml" && (section == "sources" || startswith(section, "sources."))
+                in_cargo_patch = manifest == "Cargo.toml" && (startswith(section, "patch.") || startswith(pth, "/") || startswith(pth, "~") || startswith(pth, ".."))
+                if in_sources || in_cargo_patch
+                    push!(findings, (severity=:error, rule=:LOCAL_SOURCE_PATH, file=manifest, line=ln,
+                        detail="Local path dependency override in $(manifest) [$(section)]: path=$(repr(pth))"))
+                end
+            end
+            if (m = match(_OSS_LOCAL_PATH_RE, line)) !== nothing
+                push!(findings, (severity=:error, rule=:HARDCODED_LOCAL_PATH, file=manifest, line=ln,
+                    detail="Hardcoded local filesystem path $(repr(String(m.match)))"))
+            end
+            if (m = match(_OSS_LOCAL_EMAIL_RE, line)) !== nothing
+                push!(findings, (severity=:warning, rule=:LOCAL_EMAIL, file=manifest, line=ln,
+                    detail="Local/dummy email address $(repr(String(m.match)))"))
+            end
+        end
+    end
+
+    # 3. README license mismatch + local path/email check
+    for readme in ("README.md", "README.txt", "README")
+        rp = joinpath(r, readme)
+        st = lstat(rp)
+        (!islink(st) && isfile(st)) || continue
+        lines = try readlines(rp) catch; String[] end
+        in_lic_section = false
+        for (ln, line) in enumerate(lines)
+            low = lowercase(strip(line))
+            if startswith(low, "#")
+                in_lic_section = occursin("license", low)
+            end
+            if !isempty(lic_kind) && (in_lic_section || occursin("licensed under", low) || occursin("license:", low))
+                rkind = _classify_license_text(line)
+                if !isempty(rkind) && rkind != lic_kind
+                    push!(findings, (severity=:error, rule=:LICENSE_MISMATCH, file=readme, line=ln,
+                        detail="$(readme) mentions $(rkind) while $(lic_file) is $(lic_kind)"))
+                end
+            end
+            if (m = match(_OSS_LOCAL_PATH_RE, line)) !== nothing
+                push!(findings, (severity=:error, rule=:HARDCODED_LOCAL_PATH, file=readme, line=ln,
+                    detail="Hardcoded local filesystem path $(repr(String(m.match)))"))
+            end
+            if (m = match(_OSS_LOCAL_EMAIL_RE, line)) !== nothing
+                push!(findings, (severity=:warning, rule=:LOCAL_EMAIL, file=readme, line=ln,
+                    detail="Local/dummy email address $(repr(String(m.match)))"))
+            end
+        end
+    end
+
+    # 4. Source files scan
+    for rel in source_files(r; exclude=exclude)
+        abs = joinpath(r, rel)
+        st = lstat(abs)
+        (!islink(st) && isfile(st)) || continue
+        lines = try readlines(abs) catch e; _rethrow_fatal(e); String[] end
+        for (ln, line) in enumerate(lines)
+            if (m = match(_OSS_LOCAL_PATH_RE, line)) !== nothing
+                push!(findings, (severity=:error, rule=:HARDCODED_LOCAL_PATH, file=rel, line=ln,
+                    detail="Hardcoded local filesystem path $(repr(String(m.match)))"))
+            end
+            if (m = match(_OSS_LOCAL_EMAIL_RE, line)) !== nothing
+                push!(findings, (severity=:warning, rule=:LOCAL_EMAIL, file=rel, line=ln,
+                    detail="Local/dummy email address $(repr(String(m.match)))"))
+            end
+        end
+    end
+
+    return sort!(findings; by=f -> (f.file, f.line, string(f.rule)))
 end
 
 end # module Pharos

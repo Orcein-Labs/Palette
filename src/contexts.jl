@@ -260,13 +260,18 @@ const REFERENCES = Dict{Tuple{Any, Type}, Any}()
 # (f, signature) => Method registered ONLY in Palette.REFERENCE_MT (never global table).
 const REFERENCE_OVERLAY_METHODS = Dict{Tuple{Any, Type}, Method}()
 
+struct _PaletteCodeCache
+    dict::IdDict{Core.MethodInstance, Core.CodeInstance}
+end
+_PaletteCodeCache() = _PaletteCodeCache(IdDict{Core.MethodInstance, Core.CodeInstance}())
+
 struct _ReferenceOverlayInterpreter <: Core.Compiler.AbstractInterpreter
     mt::Core.MethodTable
     world::UInt
     inf_params::Core.Compiler.InferenceParams
     opt_params::Core.Compiler.OptimizationParams
     inf_cache::Vector{Core.Compiler.InferenceResult}
-    code_cache::IdDict{Core.MethodInstance, Core.CodeInstance}
+    code_cache::_PaletteCodeCache
 end
 
 function _ReferenceOverlayInterpreter(mt::Core.MethodTable, world::UInt=Base.get_world_counter())
@@ -277,7 +282,7 @@ function _ReferenceOverlayInterpreter(mt::Core.MethodTable, world::UInt=Base.get
         CC.InferenceParams(),
         CC.OptimizationParams(),
         CC.InferenceResult[],
-        IdDict{Core.MethodInstance, Core.CodeInstance}(),
+        _PaletteCodeCache(),
     )
 end
 
@@ -291,23 +296,23 @@ Core.Compiler.method_table(interp::_ReferenceOverlayInterpreter) =
 Core.Compiler.code_cache(interp::_ReferenceOverlayInterpreter) =
     Core.Compiler.WorldView(interp.code_cache, Core.Compiler.WorldRange(interp.world))
 Core.Compiler.get(
-    wvc::Core.Compiler.WorldView{IdDict{Core.MethodInstance, Core.CodeInstance}},
+    wvc::Core.Compiler.WorldView{_PaletteCodeCache},
     mi::Core.MethodInstance,
     default,
-) = get(wvc.cache, mi, default)
+) = get(wvc.cache.dict, mi, default)
 Core.Compiler.getindex(
-    wvc::Core.Compiler.WorldView{IdDict{Core.MethodInstance, Core.CodeInstance}},
+    wvc::Core.Compiler.WorldView{_PaletteCodeCache},
     mi::Core.MethodInstance,
-) = wvc.cache[mi]
+) = wvc.cache.dict[mi]
 Core.Compiler.haskey(
-    wvc::Core.Compiler.WorldView{IdDict{Core.MethodInstance, Core.CodeInstance}},
+    wvc::Core.Compiler.WorldView{_PaletteCodeCache},
     mi::Core.MethodInstance,
-) = haskey(wvc.cache, mi)
+) = haskey(wvc.cache.dict, mi)
 Core.Compiler.setindex!(
-    wvc::Core.Compiler.WorldView{IdDict{Core.MethodInstance, Core.CodeInstance}},
+    wvc::Core.Compiler.WorldView{_PaletteCodeCache},
     ci::Core.CodeInstance,
     mi::Core.MethodInstance,
-) = (wvc.cache[mi] = ci)
+) = (wvc.cache.dict[mi] = ci)
 
 function _register_overlay_method!(f, sig::Type{<:Tuple}, impl)
     names = [Symbol("a", i) for i in 1:length(sig.parameters)]

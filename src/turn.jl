@@ -68,33 +68,126 @@ end
 # runs) from removing each other's capture file.
 capture_path() = joinpath(tempdir(), "palette-turn-output-$(getpid())")
 
-# Runs `f` with fd 1 and fd 2 on a fresh append-only file. A process the
-# turn left running keeps its descriptor to that file, now unlinked, so its
-# later output reaches neither this turn nor the next one.
+const _CAPTURE_IO = Ref{Union{Nothing, IOStream}}(nothing)
+const _CAPTURE_PID = Ref{Int}(0)
+
+function _close_capture_stream!()
+    io = _CAPTURE_IO[]
+    _CAPTURE_IO[] = nothing
+    _CAPTURE_PID[] = 0
+    if io !== nothing
+        try
+            isopen(io) && close(io)
+        catch
+        end
+    end
+    rm(capture_path(); force=true)
+    return nothing
+end
+
+function _open_capture_stream!()
+    pid = Int(getpid())
+    io = _CAPTURE_IO[]
+    if io !== nothing && _CAPTURE_PID[] == pid && isopen(io)
+        truncate(io, 0)
+        seekstart(io)
+        return io
+    end
+    if io !== nothing
+        try isopen(io) && close(io) catch end
+        _CAPTURE_IO[] = nothing
+    end
+    path = capture_path()
+    rm(path; force=true)
+    new_io = open(path, "a+")
+    _CAPTURE_IO[] = new_io
+    _CAPTURE_PID[] = pid
+    return new_io
+end
+
+const _CAPTURE_ACTIVE = Ref{Bool}(false)
+
+# Runs `f` with fd 1 and fd 2 on a fresh (or reused clean) append-only file.
+# If a process is left running after the call, the file is closed & rotated to
+# LATE_FILES so later child output reaches neither this turn nor the next one.
+# When zero child/sandbox processes are running (the 99% case), reuse the open
+# capture stream via ftruncate(0) with zero unlink/open/mv/LATE_FILES churn.
+# Re-entrant/nested calls use an isolated scratch file so they never truncate
+# an active outer capture stream.
 function capture_output(@nospecialize(f))
     # Boxed so the closures below compile once, not once per caller: the
     # first real turn compiled them again for its own closure type (0.7s).
     fn = Ref{Function}(f)
-    path = capture_path()
-    rm(path; force=true)
-    file = open(path, "a+")
-    value = nothing
+    if _CAPTURE_ACTIVE[]
+        npath = "$(capture_path())-nested-$(LATE_SEQ[] += 1)"
+        rm(npath; force=true)
+        file = open(npath, "a+")
+        value = nothing
+        try
+            redirect_stdout(file) do
+                redirect_stderr(file) do
+                    Base._redirect_io_global(FdWriter(1, file), 1)
+                    Base._redirect_io_global(FdWriter(2, file), 2)
+                    value = fn[]()
+                end
+            end
+        finally
+            flush(file)
+            close(file)
+        end
+        total = filesize(npath)
+        output = total == 0 ? "" : String(open(io -> read(io, min(total, MAX_OUTPUT_BYTES)), npath))
+        if !isempty(sandbox_pids())
+            keep_for_late_output!(npath, total)
+        else
+            rm(npath; force=true)
+        end
+        total > MAX_OUTPUT_BYTES && (output *= "\n[output truncated: $total bytes total]")
+        return value, output
+    end
+
+    _CAPTURE_ACTIVE[] = true
     try
-        redirect_stdout(file) do
-            redirect_stderr(file) do
-                Base._redirect_io_global(FdWriter(1, file), 1)
-                Base._redirect_io_global(FdWriter(2, file), 2)
-                value = fn[]()
+        file = _open_capture_stream!()
+        value = nothing
+        completed = false
+        try
+            redirect_stdout(file) do
+                redirect_stderr(file) do
+                    Base._redirect_io_global(FdWriter(1, file), 1)
+                    Base._redirect_io_global(FdWriter(2, file), 2)
+                    value = fn[]()
+                end
+            end
+            completed = true
+        finally
+            if !completed
+                _CAPTURE_IO[] = nothing
+                try isopen(file) && close(file) catch end
             end
         end
+        flush(file)
+        seekend(file)
+        total = Int(position(file))
+        output = if total == 0
+            ""
+        else
+            seekstart(file)
+            String(read(file, min(total, MAX_OUTPUT_BYTES)))
+        end
+        if !isempty(sandbox_pids())
+            _CAPTURE_IO[] = nothing
+            close(file)
+            keep_for_late_output!(capture_path(), total)
+        else
+            truncate(file, 0)
+            seekstart(file)
+        end
+        total > MAX_OUTPUT_BYTES && (output *= "\n[output truncated: $total bytes total]")
+        return value, output
     finally
-        close(file)
+        _CAPTURE_ACTIVE[] = false
     end
-    total = filesize(path)
-    output = String(open(io -> read(io, MAX_OUTPUT_BYTES), path))
-    keep_for_late_output!(path, total)
-    total > MAX_OUTPUT_BYTES && (output *= "\n[output truncated: $total bytes total]")
-    return value, output
 end
 
 # A process a call left running keeps writing to that call's capture file.
@@ -115,6 +208,7 @@ function keep_for_late_output!(path::String, total::Int)
 end
 
 function late_output()
+    isempty(LATE_FILES) && return ""
     parts = String[]
     for (i, (path, read_to)) in enumerate(LATE_FILES)
         total = isfile(path) ? filesize(path) : 0
@@ -180,8 +274,55 @@ function _with_string_elision_hint(value, rendered::String)
     return rendered * "\n# [elided $(m[1]) bytes of $(ncodeunits(value)) total; read slices with println(ans[1:thisind(ans, min(end, 8000))]) or readlines(path)]"
 end
 
+const _REPL_PKG = Base.PkgId(Base.UUID("3fa0cd96-eef1-5676-8a61-b3b8758bbffb"), "REPL")
+const _REPL_LOADED = Ref{Bool}(false)
+
+function _ensure_repl_loaded!()
+    _REPL_LOADED[] && return true
+    if haskey(Base.loaded_modules, _REPL_PKG)
+        _REPL_LOADED[] = true
+        return true
+    end
+    "@stdlib" in LOAD_PATH || push!(LOAD_PATH, "@stdlib")
+    try
+        Base.require(_REPL_PKG)
+        _REPL_LOADED[] = true
+        return true
+    catch
+        return false
+    end
+end
+
+function _maybe_load_repl_for_value!(@nospecialize(value))
+    _REPL_LOADED[] && return false
+    if value isa Base.Docs.DocStr || value isa Base.Docs.Binding ||
+       parentmodule(typeof(value)) === Base.Docs || string(nameof(typeof(value))) == "MD"
+        return _ensure_repl_loaded!()
+    end
+    return false
+end
+
+function _mentions_doc_macro(@nospecialize(ex))::Bool
+    ex isa Expr || return false
+    ex.head in (:quote, :inert) && return false
+    if ex.head === :macrocall && !isempty(ex.args)
+        m = ex.args[1]
+        if m === Symbol("@doc") || (m isa GlobalRef && m.name === Symbol("@doc")) ||
+           (m isa Expr && m.head === :. && length(m.args) == 2 && m.args[2] isa QuoteNode && m.args[2].value === Symbol("@doc"))
+            return true
+        end
+    elseif ex.head === :call && !isempty(ex.args)
+        c = ex.args[1]
+        if c isa Expr && c.head === :. && length(c.args) == 2 && c.args[2] isa QuoteNode && c.args[2].value === :doc
+            return true
+        end
+    end
+    return any(_mentions_doc_macro, ex.args)
+end
+
 function text_display(value)
     value === nothing && return nothing
+    _maybe_load_repl_for_value!(value)
     writer = DisplayWriter(UInt8[])
     try
         summary = testset_summary(value)
@@ -257,9 +398,7 @@ end
 own_namespace() = getpid() == 1 ||
     (ccall(:getppid, Cint, ()) == 1 && isfile("/proc/1/comm") && strip(read("/proc/1/comm", String)) == "bwrap")
 
-function descendant_pids(root_pid::Integer=Int(getpid()))
-    isdir("/proc") || return Set{Int}()
-    root = Int(root_pid)
+function _descendant_pids_stat_scan(root::Int)
     children = Dict{Int, Vector{Int}}()
     for d in readdir("/proc")
         pid = tryparse(Int, d)
@@ -281,6 +420,53 @@ function descendant_pids(root_pid::Integer=Int(getpid()))
             if !(child in descendants) && child != root && child != 1
                 push!(descendants, child)
                 push!(queue, child)
+            end
+        end
+    end
+    return descendants
+end
+
+function _read_direct_children(pid::Int)
+    tasks_dir = "/proc/$pid/task"
+    tids = try readdir(tasks_dir) catch; return nothing, false end
+    supported = false
+    out = Int[]
+    for tid in tids
+        cpath = "$tasks_dir/$tid/children"
+        isfile(cpath) || continue
+        supported = true
+        s = try read(cpath, String) catch; continue end
+        isempty(s) && continue
+        for tok in split(s)
+            c = tryparse(Int, tok)
+            c === nothing || push!(out, c)
+        end
+    end
+    return out, supported
+end
+
+function descendant_pids(root_pid::Integer=Int(getpid()))
+    isdir("/proc") || return Set{Int}()
+    root = Int(root_pid)
+    first_children, supported = _read_direct_children(root)
+    supported || return _descendant_pids_stat_scan(root)
+    descendants = Set{Int}()
+    isempty(first_children) && return descendants
+    queue = Int[]
+    for c in first_children
+        if c != root && c != 1 && !(c in descendants)
+            push!(descendants, c)
+            push!(queue, c)
+        end
+    end
+    while !isempty(queue)
+        cur = popfirst!(queue)
+        more, _ = _read_direct_children(cur)
+        more === nothing && continue
+        for c in more
+            if c != root && c != 1 && !(c in descendants)
+                push!(descendants, c)
+                push!(queue, c)
             end
         end
     end
@@ -496,16 +682,46 @@ The host's init owns unrelated system services, so operator mode excludes them.
 function background_processes()
     out = Tuple{Int, String, Float64}[]
     isfile("/proc/uptime") || return out
-    me = getpid()
+    me = Int(getpid())
     sandbox = get(ENV, "PALETTE_MODE", "operator") == "sandbox"
+    candidates = if !sandbox
+        kids, supported = _read_direct_children(me)
+        if supported
+            isempty(kids) && return out
+            kids
+        else
+            nothing
+        end
+    else
+        nothing
+    end
     uptime = parse(Float64, split(read("/proc/uptime", String))[1])
     hz = ccall(:sysconf, Clong, (Cint,), 2)   # _SC_CLK_TCK
+    if candidates !== nothing
+        for pid in candidates
+            (pid == me || pid == 1) && continue
+            stat = try read("/proc/$pid/stat", String) catch; continue end
+            rparen = findlast(')', stat)
+            rparen === nothing && continue
+            rest = split(stat[rparen+2:end])
+            length(rest) >= 20 || continue
+            ppid = tryparse(Int, rest[2])
+            ppid == me || continue
+            cmd = strip(replace(try read("/proc/$pid/cmdline", String) catch; "" end, '\0' => ' '))
+            (isempty(cmd) || occursin("session_loop.jl", cmd)) && continue
+            push!(out, (pid, cmd, max(0.0, uptime - parse(Float64, rest[20]) / hz)))
+        end
+        return sort!(out; by=first)
+    end
     for p in readdir("/proc")
         pid = tryparse(Int, p)
         (pid === nothing || pid == me || pid == 1) && continue
         stat = try read("/proc/$pid/stat", String) catch; continue end
-        rest = split(stat[findlast(')', stat)+2:end])
-        ppid = parse(Int, rest[2])
+        rparen = findlast(')', stat)
+        rparen === nothing && continue
+        rest = split(stat[rparen+2:end])
+        length(rest) >= 20 || continue
+        ppid = tryparse(Int, rest[2])
         (ppid == me || (sandbox && ppid == 1)) || continue
         cmd = strip(replace(try read("/proc/$pid/cmdline", String) catch; "" end, '\0' => ' '))
         (isempty(cmd) || occursin("session_loop.jl", cmd)) && continue
@@ -657,16 +873,21 @@ function _statement_path_tokens(ex)
 end
 
 """
-    note_files_named!(code, call)
+    note_files_named!(code, call; parsed=nothing)
 
 Records each workspace file that `code` names in a string literal, sh"..."
 commands included, as used by `call`.
 """
-function note_files_named!(code::String, call::Int)
-    ex = try
-        Meta.parseall(code)
-    catch
-        return
+function note_files_named!(code::String, call::Int; parsed=nothing)
+    parsed === :parse_error && return
+    ex = if parsed !== nothing
+        parsed
+    else
+        try
+            Meta.parseall(code)
+        catch
+            return
+        end
     end
     for tok in _statement_path_tokens(ex)
         note_file!(tok, call)
@@ -708,9 +929,9 @@ const BINDING_IDENTITIES = Dict{Symbol, Any}()
 const MAX_LISTED_BINDINGS = 200
 
 function binding_source_digest(call::Int)
-    history = get_kernel_state().execution_history
-    1 <= call <= length(history) || return nothing
-    code = history[call].code
+    rec = _history_entry(get_kernel_state(), call)
+    rec === nothing && return nothing
+    code = rec.code
     return isempty(code) ? nothing : bytes2hex(SHA.sha256(code))
 end
 
@@ -779,6 +1000,83 @@ function short_type(v)
     return length(t) > 40 ? string(nameof(T)) : t
 end
 
+const _LAST_BINDING_CACHE = Ref{Tuple{Module, Int, UInt, Int, Vector{String}}}((Main, -1, UInt(0), -1, String[]))
+
+function _invalidate_binding_cache!()
+    _LAST_BINDING_CACHE[] = (Main, -1, UInt(0), -1, String[])
+    return nothing
+end
+
+function _reflect_bindings_in_module!(mod::Module, call::Int;
+                                      variables::Union{Nothing, Dict{String, Any}}=nothing,
+                                      sync_main::Bool=false,
+                                      collect_rows::Bool=true)::Vector{String}
+    rows = String[]
+    live = collect_rows ? Set{Symbol}() : nothing
+    live_str = variables !== nothing ? Set{String}() : nothing
+    source_digest = collect_rows && call > 0 ? binding_source_digest(call) : nothing
+    definitions = collect_rows ? IdDict{Any, Any}() : nothing
+    can_sync = sync_main && ccall(:jl_generating_output, Cint, ()) == 0 && mod !== Core.Main
+    scope_name = nameof(mod)
+    syms = collect_rows ? sort!(Base.invokelatest(names, mod; all=true)) : Base.invokelatest(names, mod; all=true)
+    for sym in syms
+        session_binding(mod, sym) || continue
+        latest_isdefined(mod, sym) || continue
+        v = latest_global(mod, sym)
+        if variables !== nothing
+            s = string(sym)
+            variables[s] = v
+            push!(live_str, s)
+        end
+        if can_sync && v isa Module
+            _sync_module_entry_to_main!(mod, scope_name, sym, v)
+        end
+        if collect_rows
+            push!(live, sym)
+            id = objectid(v)
+            seen = get(BINDING_SEEN, sym, nothing)
+            identity_changed = v isa Union{Type, Module} && get(BINDING_IDENTITIES, sym, nothing) !== v
+            if seen === nothing || seen[1] != id || identity_changed
+                BINDING_SEEN[sym] = (id, call)
+                BINDING_ORIGINS[sym] = Dict("epoch" => TASK_EPOCH[], "source_digest" => source_digest)
+                key = v isa Union{Type, Function} ? v : typeof(v)
+                definition = get!(definitions, key) do
+                    definition_observation(v)
+                end
+                definition === nothing || (BINDING_ORIGINS[sym]["definition"] = definition)
+            end
+            if get(get(BINDING_ORIGINS, sym, Dict()), "observed_call", nothing) == call
+                BINDING_ORIGINS[sym]["source_digest"] = source_digest
+                definition = get!(definitions, v isa Union{Type, Function} ? v : typeof(v)) do
+                    definition_observation(v)
+                end
+                definition === nothing || (BINDING_ORIGINS[sym]["definition"] = definition)
+            end
+            v isa Union{Type, Module} ? (BINDING_IDENTITIES[sym] = v) : delete!(BINDING_IDENTITIES, sym)
+            length(rows) < MAX_LISTED_BINDINGS && push!(rows, "$sym ($(short_type(v)), call $(BINDING_SEEN[sym][2]))")
+        end
+    end
+    if variables !== nothing
+        filter!(kv -> kv.first in live_str, variables)
+    end
+    if collect_rows
+        filter!(kv -> kv.first in live, BINDING_SEEN)
+        filter!(kv -> kv.first in live, BINDING_ORIGINS)
+        filter!(kv -> kv.first in live, BINDING_IDENTITIES)
+    end
+    return rows
+end
+
+@inline function _reflect_session_bindings!(state::KernelState, call::Int;
+                                          update_variables::Bool=true,
+                                          sync_main::Bool=true,
+                                          collect_rows::Bool=true)::Vector{String}
+    return _reflect_bindings_in_module!(state.eval_module, call;
+        variables=(update_variables ? state.variables : nothing),
+        sync_main=sync_main,
+        collect_rows=collect_rows)
+end
+
 """
     binding_list!(mod, call) -> Vector{String}
 
@@ -786,41 +1084,14 @@ end
 the last call that gave it a new value.
 """
 function binding_list!(mod::Module, call::Int)
-    rows = String[]
-    live = Set{Symbol}()
-    source_digest = binding_source_digest(call)
-    definitions = IdDict{Any, Any}()
-    for sym in sort!(Base.invokelatest(names, mod; all=true))
-        session_binding(mod, sym) || continue
-        latest_isdefined(mod, sym) || continue
-        v = latest_global(mod, sym)
-        push!(live, sym)
-        id = objectid(v)
-        seen = get(BINDING_SEEN, sym, nothing)
-        identity_changed = v isa Union{Type, Module} && get(BINDING_IDENTITIES, sym, nothing) !== v
-        if seen === nothing || seen[1] != id || identity_changed
-            BINDING_SEEN[sym] = (id, call)
-            BINDING_ORIGINS[sym] = Dict("epoch" => TASK_EPOCH[], "source_digest" => source_digest)
-            key = v isa Union{Type, Function} ? v : typeof(v)
-            definition = get!(definitions, key) do
-                definition_observation(v)
-            end
-            definition === nothing || (BINDING_ORIGINS[sym]["definition"] = definition)
-        end
-        if get(get(BINDING_ORIGINS, sym, Dict()), "observed_call", nothing) == call
-            BINDING_ORIGINS[sym]["source_digest"] = source_digest
-            definition = get!(definitions, v isa Union{Type, Function} ? v : typeof(v)) do
-                definition_observation(v)
-            end
-            definition === nothing || (BINDING_ORIGINS[sym]["definition"] = definition)
-        end
-        v isa Union{Type, Module} ? (BINDING_IDENTITIES[sym] = v) : delete!(BINDING_IDENTITIES, sym)
-        length(rows) < MAX_LISTED_BINDINGS && push!(rows, "$sym ($(short_type(v)), call $(BINDING_SEEN[sym][2]))")
+    state = get_kernel_state()
+    c_mod, c_call, c_wc, c_tot, c_rows = _LAST_BINDING_CACHE[]
+    if c_mod === mod && c_call == call && c_wc == Base.get_world_counter() && c_tot == _total_executions(state)
+        _invalidate_binding_cache!()
+        return c_rows
     end
-    filter!(kv -> kv.first in live, BINDING_SEEN)
-    filter!(kv -> kv.first in live, BINDING_ORIGINS)
-    filter!(kv -> kv.first in live, BINDING_IDENTITIES)
-    return rows
+    vars = mod === state.eval_module ? state.variables : nothing
+    return _reflect_bindings_in_module!(mod, call; variables=vars, sync_main=false, collect_rows=true)
 end
 
 const OBSERVATION_ACK = Ref{Union{Nothing, Dict{String, Any}}}(nothing)
@@ -832,7 +1103,7 @@ function world_observation()
     end
     jobs = Dict(string(name) => (objectid(task), istaskfailed(task) ? "failed" : istaskdone(task) ? "finished" : "running")
         for (task, name) in bound_tasks(get_kernel_state().eval_module))
-    return Dict{String, Any}("epoch" => TASK_EPOCH[], "through_call" => length(get_kernel_state().execution_history),
+    return Dict{String, Any}("epoch" => TASK_EPOCH[], "through_call" => _total_executions(get_kernel_state()),
         "bindings" => Dict(string(k) => v for (k, v) in BINDING_SEEN if k !== :ans),
         "definitions" => definitions, "files" => Dict(path => isfile(path) ? file_stamp(path) : nothing for path in keys(USED_FILES)),
         "jobs" => jobs, "reload_sequence" => RELOAD_SEQUENCE[], "revival" => get(REVIVAL_OBSERVATION[], "state", "unknown"))
@@ -915,6 +1186,7 @@ function run_execute_turn(code::String, timeout_s::Union{Nothing, Float64}, call
         refresh_workspace_packages!()
         costs["maintenance_seconds"] = (time_ns() - maintained) / 1e9
         costs["phase"] = "execution"
+        parsed_ref = Ref{Any}(nothing)
         turn = run_turn(() -> with_context(ctx) do
             # User eval runs on this task, not execute_turn's caller. Sync bash
             # on this task keeps the ShellResult; @async bash rings the doorbell.
@@ -924,7 +1196,7 @@ function run_execute_turn(code::String, timeout_s::Union{Nothing, Float64}, call
             compiled = first(Base.cumulative_compile_time_ns())
             gc0 = Base.gc_num()
             receipt = try
-                execute(ExecuteCode(code))
+                _execute_code(ExecuteCode(code); parsed_out=parsed_ref, reflect=false)
             finally
                 gc = Base.GC_Diff(Base.gc_num(), gc0)
                 costs["compile_seconds"] = (first(Base.cumulative_compile_time_ns()) - compiled) / 1e9
@@ -950,15 +1222,69 @@ function run_execute_turn(code::String, timeout_s::Union{Nothing, Float64}, call
         # the closure finish, so the phase it already recorded is the one to keep.
         turn[2] && get!(costs, "failed_phase", costs["phase"])
         refresh_workspace_packages!(reload=false)
-        sync_kernel_modules_to_main!(state.eval_module)
-        note_files_named!(code, call)
+        note_files_named!(code, call; parsed=parsed_ref[])
         ok = turn[1] isa OperationReceipt && turn[1].result.success && !turn[2]
-        ex = log_definitions!(code, call; failed_in=ok ? nothing : state.eval_module, eval_mod=state.eval_module)
+        ex = log_definitions!(code, call; failed_in=ok ? nothing : state.eval_module, eval_mod=state.eval_module, parsed=parsed_ref[])
         _maybe_attach_world_age_hint!(costs, ex)
         ok && note_tool_uses!(ex, call, session_request)
         observe_tasks!(state.eval_module, call, code)
+        _record_turn_snapshot_hint!(call, parsed_ref[], state.eval_module)
+        rows = _reflect_session_bindings!(state, call; update_variables=true, sync_main=true, collect_rows=true)
+        _LAST_BINDING_CACHE[] = (state.eval_module, call, Base.get_world_counter(), _total_executions(state), rows)
         turn
     end
+end
+
+const _LAST_TURN_CALL = Ref{Int}(0)
+const _LAST_TURN_REFS = Ref{Set{Symbol}}(Set{Symbol}())
+const _LAST_TURN_PURE_NO_USER = Ref{Bool}(false)
+const _LAST_TURN_BG = Ref{Bool}(true)
+
+const _UNSAFE_SNAPSHOT_BASE_CALLEES = Set([
+    :eval, :include, :reinclude_module!, :reset_bindings!, :invokelatest, :bash,
+    :yield, :sleep, :schedule, :wait, :fetch, :notify, :close, :write, :ccall,
+    :unsafe_load, :unsafe_store!, :unsafe_wrap, :setfield!, :setproperty!,
+])
+
+function _is_call_safe_for_unchanged_groups(@nospecialize(ex), mod::Module)::Bool
+    ex isa Expr || return true
+    h = ex.head
+    h in (:quote, :inert, :meta, :line) && return true
+    h in (:macrocall, :eval, :module, :baremodule, :function, :macro, :struct, :abstract, :primitive,
+          :ccall, :foreigncall, :llvmcall) && return false
+    if h === :call && !isempty(ex.args)
+        c = ex.args[1]
+        ok_callee = if c isa Expr && c.head === :. && length(c.args) == 2 &&
+                       c.args[1] in (:Api, :Pharos) && c.args[2] isa QuoteNode && c.args[2].value isa Symbol
+            !(c.args[2].value in _UNSAFE_SNAPSHOT_BASE_CALLEES) && !endswith(string(c.args[2].value), '!')
+        elseif c isa Symbol
+            !(c in _UNSAFE_SNAPSHOT_BASE_CALLEES) &&
+            !endswith(string(c), '!') &&
+            (!latest_isdefined(mod, c) || c in (:varinfo, :kernelinfo, :ls)) &&
+            (isdefined(Base, c) || c in (:varinfo, :kernelinfo, :ls))
+        else
+            false
+        end
+        ok_callee || return false
+    elseif !(h in _SAFE_BINARY_EQUALS_HEADS) && endswith(String(h), '=')
+        lhs = isempty(ex.args) ? nothing : ex.args[1]
+        lhs isa Symbol || return false
+    end
+    return all(a -> _is_call_safe_for_unchanged_groups(a, mod), ex.args)
+end
+
+function _record_turn_snapshot_hint!(call::Int, parsed, mod::Module)
+    if parsed isa Expr
+        _LAST_TURN_CALL[] = call
+        _LAST_TURN_REFS[] = symbol_references(parsed)
+        _LAST_TURN_PURE_NO_USER[] = _is_call_safe_for_unchanged_groups(parsed, mod)
+        _LAST_TURN_BG[] = !isempty(bound_tasks(mod))
+    else
+        _LAST_TURN_CALL[] = 0
+        _LAST_TURN_PURE_NO_USER[] = false
+        _LAST_TURN_BG[] = true
+    end
+    return nothing
 end
 
 const WORLD_AGE_HINT_TEXT =

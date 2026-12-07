@@ -61,6 +61,95 @@ function bind_joovy!(mod::Module)
     return nothing
 end
 
+const _ORCEINCORE_MISSING_MSG = "Load OrceinCore (using OrceinCore) to enable @omniscient / @physics_warp"
+const _ORCEINCORE_MODULE = Ref{Union{Nothing, Module}}(nothing)
+const _ORCEINCORE_BINDER = Ref{Union{Nothing, Function}}(nothing)
+const _ORCEINCORE_OMNISCIENT = Ref{Union{Nothing, Function}}(nothing)
+const _ORCEINCORE_PHYSICS_WARP = Ref{Union{Nothing, Function}}(nothing)
+
+"""
+    orceincore_available() -> Bool
+    Api.orceincore_available() -> Bool
+
+Return `true` when the optional weak dependency `OrceinCore` (`PaletteOrceinCoreExt`)
+is loaded in the current Julia session, or `false` when unloaded.
+"""
+orceincore_available()::Bool = _ORCEINCORE_BINDER[] !== nothing
+
+function _register_orceincore_extension!(
+    orcein_mod::Module,
+    binder::Function;
+    omniscient_fn::Union{Nothing, Function} = nothing,
+    physics_warp_fn::Union{Nothing, Function} = nothing,
+)
+    _ORCEINCORE_MODULE[] = orcein_mod
+    _ORCEINCORE_BINDER[] = binder
+    _ORCEINCORE_OMNISCIENT[] = omniscient_fn
+    _ORCEINCORE_PHYSICS_WARP[] = physics_warp_fn
+    if isdefined(@__MODULE__, :GLOBAL_STATE) && GLOBAL_STATE[] !== nothing
+        try
+            bind_orceincore!(GLOBAL_STATE[].eval_module)
+        catch err
+            (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+        end
+    end
+    return nothing
+end
+
+@inline function _bind_if_undef!(mod::Module, sym::Symbol, ex)
+    latest_isdefined(mod, sym) && return nothing
+    Core.eval(mod, ex)
+    return nothing
+end
+
+@inline function _bind_const_if_undef!(mod::Module, sym::Symbol, val)
+    return _bind_if_undef!(mod, sym, Expr(:const, Expr(:(=), sym, QuoteNode(val))))
+end
+
+"""
+    bind_orceincore!(mod)
+
+Bind available `OrceinCore` helpers (`OrceinCore`, and Stage-6 `Omniscient`, `PhysicsWarp`,
+`@omniscient`, `@why`, `@physics_warp`, `physics_warp`, `compile_physics_warp`, `omniscient_*`,
+`when_first`, `fork_from`, `causal_blame`, `causal_blame_branches` when present) onto session
+module `mod` when `PaletteOrceinCoreExt` is loaded. No-op when `OrceinCore` is not loaded,
+and idempotent with respect to `using OrceinCore` or repeated calls.
+"""
+function bind_orceincore!(mod::Module)
+    binder = _ORCEINCORE_BINDER[]
+    binder === nothing && return nothing
+    Base.invokelatest(binder, mod)
+    return nothing
+end
+
+"""
+    omniscient(args...; kwargs...)
+    Api.omniscient(tape, step_fn, ctx, n_steps; rng=nothing)
+
+Invoke `OrceinCore.Omniscient` recording, `when_first`, `fork_from`, or `causal_blame` when
+the optional `OrceinCore` extension (`PaletteOrceinCoreExt`) is loaded. Gracefully returns
+`"Load OrceinCore (using OrceinCore) to enable @omniscient / @physics_warp"` when unloaded.
+"""
+function omniscient(args...; kwargs...)
+    fn = _ORCEINCORE_OMNISCIENT[]
+    fn === nothing && return _ORCEINCORE_MISSING_MSG
+    return Base.invokelatest(fn, args...; kwargs...)
+end
+
+"""
+    physics_warp(args...; kwargs...)
+    Api.physics_warp(mode::Symbol, f, args...; arena=nothing, allow_dynamic=false, allow_foreigncall=false)
+
+Invoke `OrceinCore.PhysicsWarp.physics_warp` (or `:compile` / `:clear_cache`) when the optional
+`OrceinCore` extension (`PaletteOrceinCoreExt`) is loaded. Gracefully returns
+`"Load OrceinCore (using OrceinCore) to enable @omniscient / @physics_warp"` when unloaded.
+"""
+function physics_warp(args...; kwargs...)
+    fn = _ORCEINCORE_PHYSICS_WARP[]
+    fn === nothing && return _ORCEINCORE_MISSING_MSG
+    return Base.invokelatest(fn, args...; kwargs...)
+end
+
 #==============================================================================
 PHASE 2: Operator Types & Vocabulary (leaf types first)
 ==============================================================================#
@@ -276,6 +365,7 @@ mutable struct KernelState
         # Models type `ls`; Julia Base only has readdir. Bind both names.
         Core.eval(state.eval_module, :(ls(path::AbstractString=".") = readdir(path)))
         bind_joovy!(state.eval_module)
+        bind_orceincore!(state.eval_module)
         if ccall(:jl_generating_output, Cint, ()) == 0
             scope_sym = nameof(state.eval_module)
             if startswith(string(scope_sym), "KernelScope_") &&
@@ -311,8 +401,39 @@ function get_kernel_state()::KernelState
     return state
 end
 
+# Bounded history/receipt retention (prevents multi-hour unbounded RSS growth while
+# preserving exact monotonic call numbers via _HISTORY_OFFSET).
+const MAX_KERNEL_LOG_ENTRIES = 2_000
+const _HISTORY_OFFSET = WeakKeyDict{KernelState, Int}()
+
+@inline _total_executions(state::KernelState) = get(_HISTORY_OFFSET, state, 0) + length(state.execution_history)
+
+@inline function _history_entry(state::KernelState, call::Int)
+    idx = call - get(_HISTORY_OFFSET, state, 0)
+    1 <= idx <= length(state.execution_history) ? state.execution_history[idx] : nothing
+end
+
+function _push_history!(state::KernelState, record::ExecutionRecord)
+    push!(state.execution_history, record)
+    if length(state.execution_history) > MAX_KERNEL_LOG_ENTRIES
+        drop = length(state.execution_history) - MAX_KERNEL_LOG_ENTRIES
+        deleteat!(state.execution_history, 1:drop)
+        _HISTORY_OFFSET[state] = get(_HISTORY_OFFSET, state, 0) + drop
+    end
+    return state.execution_history
+end
+
+function _push_receipt!(state::KernelState, receipt::OperationReceipt)
+    push!(state.receipt_log, _logged(receipt))
+    if length(state.receipt_log) > MAX_KERNEL_LOG_ENTRIES
+        drop = length(state.receipt_log) - MAX_KERNEL_LOG_ENTRIES
+        deleteat!(state.receipt_log, 1:drop)
+    end
+    return state.receipt_log
+end
+
 # The number of the call in flight, or of the next one between calls.
-next_call() = length(get_kernel_state().execution_history) + 1
+next_call() = _total_executions(get_kernel_state()) + 1
 
 # Session code defines globals after the kernel's own world was fixed, so
 # reads of them go through the latest world.
@@ -336,6 +457,8 @@ function reset_kernel_state()
     empty!(_SEEN_LAB_TIPS)
     _clear_lab_cache!()
     ACTIVE_CODEGRAPH_ROOT[] = nothing
+    _invalidate_binding_cache!()
+    _clear_snapshot_caches!()
     return nothing
 end
 
@@ -358,7 +481,9 @@ function reset_kernel_state!(; process::Bool=false, keep_state_dir::Bool=false)
     if state !== nothing
         empty!(state.execution_history)
         empty!(state.receipt_log)
+        delete!(_HISTORY_OFFSET, state)
     end
+    _invalidate_binding_cache!()
     empty!(TURN_COSTS)
     empty!(DEFINITION_LOG); clear_definition_index!()
     empty!(CALL_FILES); empty!(USED_FILES)
@@ -396,6 +521,8 @@ function reset_kernel_state!(; process::Bool=false, keep_state_dir::Bool=false)
     RELOAD_SEQUENCE[] = 0
     foreach(f -> rm(f[1]; force=true), LATE_FILES)
     empty!(LATE_FILES)
+    _close_capture_stream!()
+    _clear_snapshot_caches!()
     TASK_EPOCH[] = ""
     RESTORE_INFO[] = nothing
     PENDING_CHECKPOINT[] = nothing
@@ -403,6 +530,7 @@ function reset_kernel_state!(; process::Bool=false, keep_state_dir::Bool=false)
     SESSION_CONTEXT[] = nothing
     ACTIVE_CODEGRAPH_ROOT[] = nothing
     empty!(CODE_GRAPHS)
+    empty!(Pharos._GIT_STAT_CACHE)
     return nothing
 end
 
@@ -1209,6 +1337,9 @@ Run the shell command `cmd` `n` times, `jobs` at a time, and report the exit
 codes and the first failing run; run `i` sees `STRESS_RUN=i`.
 """
 stress(cmd::AbstractString; kwargs...) = Palette.stress(cmd; kwargs...)
+orceincore_available() = Palette.orceincore_available()
+omniscient(args...; kwargs...) = Palette.omniscient(args...; kwargs...)
+physics_warp(args...; kwargs...) = Palette.physics_warp(args...; kwargs...)
 end
 
 # Bindings the kernel creates in every session module. They are not the
@@ -1218,6 +1349,11 @@ const KERNEL_BINDINGS = (:eval, :include, :bash, Symbol("@sh_str"), Symbol("@eph
                          :Palette, :Api, :Pharos, :ShellResult,
                          :varinfo, :kernelinfo, :ls, :Joovy, :joovy_compile_tiered, :joovy_use,
                          :joovy_warm, :prepare_cold_load!, :finish_cold_load!, :compile_report,
+                         :OrceinCore, :Omniscient, :PhysicsWarp,
+                         :omniscient_tape, :omniscient_record!, :omniscient_reset!,
+                         :when_first, :fork_from, :causal_blame, :causal_blame_branches,
+                         :compile_physics_warp, :physics_warp,
+                         Symbol("@omniscient"), Symbol("@why"), Symbol("@physics_warp"),
                          :ans, :PAYLOAD, :Main)
 
 """
@@ -1448,7 +1584,7 @@ Executes code in the kernel's real, persistent eval module and returns a
 structured receipt. This performs a genuine `Core.eval` -- the result is the
 actual value Julia computed, not a placeholder.
 """
-function execute(op::ExecuteCode)::OperationReceipt
+function _execute_code(op::ExecuteCode; parsed_out::Union{Nothing, Ref{Any}}=nothing, reflect::Bool=true)::OperationReceipt
     state = get_kernel_state()
     start_time = time_ns()
 
@@ -1464,37 +1600,21 @@ function execute(op::ExecuteCode)::OperationReceipt
         # statement, yielding the last statement's value -- REPL semantics).
         # A per-call file name gives every error a location the model can use.
         parsed = parse_complete(op.code; filename=call_file)
+        parsed_out === nothing || (parsed_out[] = parsed)
+        _mentions_doc_macro(parsed) && _ensure_repl_loaded!()
         value = eval_observed(state.eval_module, parsed)
         result = OperationResult(value, true, nothing)
         # REPL semantics: the last call's value stays reachable without having
         # been assigned.
         Core.eval(state.eval_module, Expr(:global, Expr(:(=), :ans, QuoteNode(value))))
 
-        # Variable index for GetState/discovery convenience, built from
-        # real module reflection (`names`) rather than regex-guessing
-        # assignment targets out of the source text -- the previous
-        # approach matched one simple `name =` per line and silently
-        # missed destructuring (`a, b = 1, 2`), multi-statement lines
-        # (`x = 1; y = 2`), and anything else that isn't that one shape.
-        # `names(module; all=true)` reports exactly what Julia itself
-        # considers a top-level binding in this module, which is the
-        # actual question being asked here.
-        # World age: Core.eval above defined eval_module's new bindings in a
-        # newer world than this function runs in, so plain
-        # names/isdefined/getfield here would miss them. Base.invokelatest
-        # reads the current world.
-        for sym in Base.invokelatest(names, state.eval_module; all=true)
-            # :Palette is the constant KernelState's constructor binds here so
-            # turn code can reach `Palette.request_capability` without
-            # re-importing it every turn -- not a user variable, must not
-            # show up in GetState/discovery any more than :eval or :include do.
-            session_binding(state.eval_module, sym) || continue
-            if latest_isdefined(state.eval_module, sym)
-                state.variables[string(sym)] = latest_global(state.eval_module, sym)
-            end
-        end
-        sync_kernel_modules_to_main!(state.eval_module)
+        # Fused reflection pass updates & prunes state.variables and mirrors
+        # user modules to Core.Main in a single `names(mod; all=true)` scan.
+        # When `reflect=false` (inside `execute_turn`), the caller runs one
+        # single fused pass at the end of the turn covering `binding_list!` too.
+        reflect && _reflect_session_bindings!(state, 0; update_variables=true, sync_main=true, collect_rows=false)
     catch e
+        parsed_out !== nothing && parsed_out[] === nothing && (parsed_out[] = :parse_error)
         # invokelatest: rendering a frame of a function this call defined
         # reads its binding, and from this function's older world age Julia
         # 1.12 warned "access to binding ... in a world prior to its definition".
@@ -1513,7 +1633,7 @@ function execute(op::ExecuteCode)::OperationReceipt
         error_msg,
         duration_ms
     )
-    push!(state.execution_history, record)
+    _push_history!(state, record)
 
     receipt = OperationReceipt(
         uuid4(),
@@ -1524,10 +1644,12 @@ function execute(op::ExecuteCode)::OperationReceipt
         state.id,
         was_interrupted ? Dict{String, Any}("interrupted" => true) : Dict{String, Any}()
     )
-    push!(state.receipt_log, _logged(receipt))
+    _push_receipt!(state, receipt)
 
     return receipt
 end
+
+execute(op::ExecuteCode)::OperationReceipt = _execute_code(op; parsed_out=nothing, reflect=true)
 
 struct EphemeralToolViolation <: Exception
     reason::String
@@ -1725,7 +1847,7 @@ function execute(op::EphemeralTool)::OperationReceipt
         kernel_state.id,
         Dict{String,Any}("tool_id" => op.tool_id)
     )
-    push!(kernel_state.receipt_log, _logged(receipt))
+    _push_receipt!(kernel_state, receipt)
     record_tool_capsule(op.tool_id, op.code, result, duration_ms)
 
     return receipt
@@ -1804,7 +1926,7 @@ function enable_shared_depot!(path::AbstractString=joinpath(homedir(), ".julia")
 end
 
 const _MAIN_SYNC_EXCLUDED_NAMES = Set{Symbol}((
-    :Base, :Core, :Main, :Palette, :Api, :Pharos, :Joovy,
+    :Base, :Core, :Main, :Palette, :Api, :Pharos, :Joovy, :OrceinCore,
     :UUIDs, :Dates, :JSON, :SHA, :Sockets, :Serialization, :Test,
     :Statistics, :PrecompileTools, :REPL, :InteractiveUtils, :LinearAlgebra, :Random,
     :Pkg, :Printf, :Mmap, :Markdown, :Logging, :TOML, :Artifacts, :Downloads,
@@ -1830,6 +1952,29 @@ isolated `KernelScope_*` module) into `Core.Main` using safe non-const bindings
 so `Serialization.deserialize` can resolve `Main.<Mod>.<Type>` transparently.
 Skips built-in/kernel/stdlib/package modules and any name already bound as a `const` in `Core.Main`.
 """
+@inline function _sync_module_entry_to_main!(scope_mod::Module, scope_name::Symbol, sym::Symbol, val)
+    (sym === scope_name || sym in _MAIN_SYNC_EXCLUDED_NAMES || sym in KERNEL_BINDINGS) && return nothing
+    startswith(string(sym), '#') && return nothing
+    _is_completed_process_handle(val) && return nothing
+    val isa Module || return nothing
+    _is_sandbox_module(val) && return nothing
+    (val === scope_mod || val === Base || val === Core || val === Core.Main ||
+     val === Palette || val === Api || val === Pharos ||
+     (_JOOVY_MODULE[] !== nothing && val === _JOOVY_MODULE[]) ||
+     (_ORCEINCORE_MODULE[] !== nothing && val === _ORCEINCORE_MODULE[])) && return nothing
+    _is_user_scope_module(val, scope_mod) || return nothing
+    if latest_isdefined(Core.Main, sym)
+        Base.invokelatest(isconst, Core.Main, sym) && return nothing
+        latest_global(Core.Main, sym) === val && return sym
+    end
+    try
+        Core.eval(Core.Main, Expr(:(=), sym, val))
+        return sym
+    catch
+        return nothing
+    end
+end
+
 function sync_kernel_modules_to_main!(scope_mod::Module)
     mirrored = Symbol[]
     ccall(:jl_generating_output, Cint, ()) != 0 && return mirrored
@@ -1840,27 +1985,8 @@ function sync_kernel_modules_to_main!(scope_mod::Module)
         startswith(string(sym), '#') && continue
         latest_isdefined(scope_mod, sym) || continue
         val = latest_global(scope_mod, sym)
-        _is_completed_process_handle(val) && continue
-        val isa Module || continue
-        _is_sandbox_module(val) && continue
-        (val === scope_mod || val === Base || val === Core || val === Core.Main ||
-         val === Palette || val === Api || val === Pharos ||
-         (_JOOVY_MODULE[] !== nothing && val === _JOOVY_MODULE[])) && continue
-        _is_user_scope_module(val, scope_mod) || continue
-        if latest_isdefined(Core.Main, sym)
-            if Base.invokelatest(isconst, Core.Main, sym)
-                continue
-            end
-            if latest_global(Core.Main, sym) === val
-                push!(mirrored, sym)
-                continue
-            end
-        end
-        try
-            Core.eval(Core.Main, Expr(:(=), sym, val))
-            push!(mirrored, sym)
-        catch
-        end
+        res = _sync_module_entry_to_main!(scope_mod, scope_name, sym, val)
+        res === nothing || push!(mirrored, res)
     end
     return mirrored
 end
@@ -4052,7 +4178,7 @@ function execute(op::InvokeOperator)::OperationReceipt
         state.id,
         Dict{String,Any}("operator" => op.operator_name)
     )
-    push!(state.receipt_log, _logged(receipt))
+    _push_receipt!(state, receipt)
 
     return receipt
 end
@@ -4080,7 +4206,7 @@ function execute(op::GetState)::StructuredResponse
             "created_at" => string(state.created_at),
             "last_accessed" => string(state.last_accessed),
             "variable_count" => length(state.variables),
-            "execution_count" => length(state.execution_history)
+            "execution_count" => _total_executions(state)
         ) : Dict{String,Any}()
 
         return StructuredResponse(
@@ -4183,7 +4309,7 @@ function execute(op::ShellEscape)::OperationReceipt
         Dict{String,Any}("command" => op.command, "working_dir" => op.working_dir,
                          "error_class" => result.data isa AbstractDict ? get(result.data, "error_class", nothing) : nothing)
     )
-    push!(state.receipt_log, _logged(receipt))
+    _push_receipt!(state, receipt)
 
     return receipt
 end
@@ -4245,10 +4371,10 @@ function discover(service::DiscoveryService)::IntrospectionResult
 
     vocabularies = ["CodeExecution", "OperatorInvocation", "StateQuery", "ShellEscape"]
 
-    total_executions = length(state.execution_history)
+    total_executions = _total_executions(state)
     successful = sum(r.success for r in state.execution_history; init=0)
-    failed = total_executions - successful
-    avg_duration = total_executions > 0 ?
+    failed = length(state.execution_history) - successful
+    avg_duration = !isempty(state.execution_history) ?
         mean(r.duration_ms for r in state.execution_history) : 0.0
 
     execution_stats = Dict(
