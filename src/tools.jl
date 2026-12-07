@@ -559,6 +559,20 @@ pharos_impact(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; max_depth
 pharos_impact(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
     _timed_op("pharos.impact", () -> Pharos.impact(g, sym; max_depth, path_prefix, kwargs...))
 
+"""
+    Palette.sniper_tests(root=default; base_ref=nothing, head_ref="HEAD", changed_files=nothing, max_depth=4, max_blast_ratio=0.40, probe_dir=...)
+    Api.sniper_tests(...)
+
+Compute a fail-closed impact-directed verification plan (`mode === :sniper` or `:full`)
+from git diff hunks or explicit `changed_files`.
+"""
+sniper_tests(; graph=nothing, root=nothing, kwargs...) =
+    _timed_op("pharos.sniper_tests", () -> Pharos.sniper_tests(_resolve_query_graph(graph, root); kwargs...))
+sniper_tests(root::AbstractString; kwargs...) =
+    _timed_op("pharos.sniper_tests", () -> Pharos.sniper_tests(String(root); kwargs...))
+sniper_tests(g::Pharos.CodeGraph; kwargs...) =
+    _timed_op("pharos.sniper_tests", () -> Pharos.sniper_tests(g; kwargs...))
+
 find_callers_across(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, path_prefix::AbstractString="", match::Symbol=:exact) =
     _timed_op("pharos.find_callers_across", () -> Pharos.find_callers_across(_resolve_query_graph(graph, root), sym; path_prefix, match))
 find_callers_across(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; path_prefix::AbstractString="", match::Symbol=:exact) =
@@ -692,6 +706,8 @@ Api.pharos_impact(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; max_d
     pharos_impact(g, sym; max_depth, path_prefix, kwargs...)
 Api.pharos_impact(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
     pharos_impact(g, sym; max_depth, path_prefix, kwargs...)
+Api.sniper_tests(root::AbstractString; kwargs...) = sniper_tests(root; kwargs...)
+Api.sniper_tests(g::Pharos.CodeGraph; kwargs...) = sniper_tests(g; kwargs...)
 Api.find_callers_across(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact) =
     find_callers_across(g, sym; path_prefix, match)
 Api.find_callers_across(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; path_prefix::AbstractString="", match::Symbol=:exact) =
@@ -829,6 +845,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :locate => :code, :references => :code, :grep_defs => :code, :audit_structs => :code,
     :find_duplicates => :code, :dupes => :code, :fields => :code, :callgraph => :code,
     :pharos_impact => :code, :format_impact => :code, :find_callers_across => :code,
+    :sniper_tests => :code,
     :check_files => :code, :patch_file => :code, :summary => :code,
     # :perf
     :bench => :perf, :bench_compare => :perf, Symbol("@bench") => :perf,
@@ -913,6 +930,10 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
         "res = Api.pharos_impact(\"fn_name\"; max_depth=3); println(Api.format_impact(res))",
         "timeout_s clamps safely at 86400s; pass all=true to avoid default truncation.",
     ),
+    :sniper_tests => (
+        "plan = Api.sniper_tests(root; base_ref=\"HEAD~1\", head_ref=\"HEAD\")",
+        "Fail-closed impact test selector; escalates to :full on critical files, macro/@eval/struct edits, parse errors, or >40% blast ratio.",
+    ),
     :dupes => (
         "Api.dupes(; root=\"/path/to/repo\", min_copies=2)",
         "Reports both duplicate symbol definitions (including @enum) and identical-file SHA-256 clones.",
@@ -934,8 +955,8 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
         "Use Api.bench_compare for interleaved A/B timing + semantic parity gating.",
     ),
     :bench_compare => (
-        "Api.bench_compare(f_old, f_new, x; samples=21, check_parity=true)",
-        "If f mutates inputs, pass mutate_reset=() -> copyto!(x, x0) so both variants see identical state.",
+        "Api.bench_compare(f_old, f_new, x; samples=21, check_parity=true, rtol=:auto)",
+        "Defaults to exact parity (0.0); pass atol=:auto / rtol=:auto for Float32/Float64 scaling, and mutate_reset=() -> copyto!(x, x0) for in-place kernels.",
     ),
     :alloc_breakdown => (
         "Api.alloc_breakdown(f, x; warmup=1)",
@@ -1071,8 +1092,9 @@ const _LAB_SYNONYMS = Dict{String, Vector{String}}(
     "fork" => ["branch!", "counterfactual_eval", "switch_branch!", "merge_branch!"],
     "grep" => ["grep_defs", "definitions", "callers", "locate", "references"],
     "search" => ["grep_defs", "definitions", "callers", "locate", "references", "lab"],
-    "ast" => ["codegraph", "definitions", "callers", "grep_defs", "fields", "callgraph", "pharos_impact"],
-    "impact" => ["pharos_impact", "format_impact", "callers", "find_callers_across", "callgraph"],
+    "ast" => ["codegraph", "definitions", "callers", "grep_defs", "fields", "callgraph", "pharos_impact", "sniper_tests"],
+    "impact" => ["pharos_impact", "format_impact", "sniper_tests", "callers", "find_callers_across", "callgraph"],
+    "sniper" => ["sniper_tests", "pharos_impact", "check_files", "pkg_test"],
     "duplicate" => ["dupes", "find_duplicates"],
     "bloat" => ["dupes", "find_duplicates", "audit_structs"],
     "edit" => ["patch_file", "check_files"],

@@ -319,6 +319,7 @@ using SHA
             Palette.WORKSPACE_ROOT[] = ws; Palette.STATE_DIR[] = st
             Palette.GLOBAL_STATE[] = Palette.KernelState()
             Palette.execute_turn("1 + 1", 15.0)
+            Palette.execute_turn(raw"""run(`sh -c "true"`); :prewarmed""", 30.0)
             _, out_spawn_a = Palette.execute_turn(raw"""run(`sh -c "(sleep 1; echo W10_LATE_MARKER_A) &"`); :spawned""", 15.0)
             @test !occursin("W10_LATE_MARKER_A", out_spawn_a)
             sleep(2.0)

@@ -32,6 +32,13 @@ function with_fake_broker(f, reply)
 end
 ok(result) = Dict("approved" => true, "result" => Dict("status" => "ok", "result" => result))
 
+const _TEST_SHARDS = parse(Int, get(ENV, "PALETTE_TEST_SHARDS", "1"))
+const _TEST_SHARD_IDX = parse(Int, get(ENV, "PALETTE_TEST_SHARD_INDEX", "1"))
+_TEST_SHARDS >= 1 || throw(ArgumentError("PALETTE_TEST_SHARDS must be >= 1, got $(_TEST_SHARDS)"))
+(1 <= _TEST_SHARD_IDX <= _TEST_SHARDS) ||
+    throw(ArgumentError("PALETTE_TEST_SHARD_INDEX=$(_TEST_SHARD_IDX) out of range 1:$(_TEST_SHARDS)"))
+
+if _TEST_SHARD_IDX == 1
 @testset "RLM from Julia" begin
     R = Palette.Api.rlm
     child = Dict("rlm_child_id" => "c1", "name" => "w", "session_dir" => "/s/c1", "model" => "openai/luna")
@@ -1315,25 +1322,35 @@ end
         rm(repo; recursive=true, force=true)
     end
 end
+end # if _TEST_SHARD_IDX == 1
 
 # The code graph Palette.codegraph() serves, tested on its own.
 isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
-include("pharos.jl")
-include("test_dogfood_wave1.jl")
-include("test_dogfood_wave2.jl")
-include("test_dogfood_wave3.jl")
-include("test_dogfood_wave4.jl")
-include("test_dogfood_wave5.jl")
-include("test_dogfood_wave6.jl")
-include("test_ux_pharos_fixes.jl")
-include("test_darwin_wave1.jl")
-include("test_darwin_wave2.jl")
-include("test_darwin_wave3.jl")
-include("test_darwin_wave4.jl")
-include("test_darwin_wave5.jl")
-include("test_darwin_wave6.jl")
-include("test_darwin_wave7_counterfactual.jl")
-include("test_darwin_wave8a_pharos.jl")
-include("test_darwin_wave9a_pharos.jl")
-include("test_darwin_wave9c_lab.jl")
-include("test_darwin_wave10_v120.jl")
+
+const WAVE_TEST_FILES = (
+    "pharos.jl",
+    "test_dogfood_wave1.jl",
+    "test_dogfood_wave2.jl",
+    "test_dogfood_wave3.jl",
+    "test_dogfood_wave4.jl",
+    "test_dogfood_wave5.jl",
+    "test_dogfood_wave6.jl",
+    "test_ux_pharos_fixes.jl",
+    "test_darwin_wave1.jl",
+    "test_darwin_wave2.jl",
+    "test_darwin_wave3.jl",
+    "test_darwin_wave4.jl",
+    "test_darwin_wave5.jl",
+    "test_darwin_wave6.jl",
+    "test_darwin_wave7_counterfactual.jl",
+    "test_darwin_wave8a_pharos.jl",
+    "test_darwin_wave9a_pharos.jl",
+    "test_darwin_wave9c_lab.jl",
+    "test_darwin_wave10_v120.jl",
+    "test_v112_wave1.jl",
+)
+
+for (idx, tf) in enumerate(WAVE_TEST_FILES)
+    (_TEST_SHARDS == 1 || mod1(idx, _TEST_SHARDS) == _TEST_SHARD_IDX) || continue
+    include(tf)
+end

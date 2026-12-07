@@ -260,30 +260,72 @@ const REFERENCES = Dict{Tuple{Any, Type}, Any}()
 # (f, signature) => Method registered ONLY in Palette.REFERENCE_MT (never global table).
 const REFERENCE_OVERLAY_METHODS = Dict{Tuple{Any, Type}, Method}()
 
-struct _PaletteCodeCache
-    dict::IdDict{Core.MethodInstance, Core.CodeInstance}
-end
-_PaletteCodeCache() = _PaletteCodeCache(IdDict{Core.MethodInstance, Core.CodeInstance}())
+@static if isdefined(Core.Compiler, :InternalCodeCache)
+    struct _ReferenceOverlayInterpreter <: Core.Compiler.AbstractInterpreter
+        mt::Core.MethodTable
+        world::UInt
+        inf_params::Core.Compiler.InferenceParams
+        opt_params::Core.Compiler.OptimizationParams
+        inf_cache::Vector{Core.Compiler.InferenceResult}
+    end
 
-struct _ReferenceOverlayInterpreter <: Core.Compiler.AbstractInterpreter
-    mt::Core.MethodTable
-    world::UInt
-    inf_params::Core.Compiler.InferenceParams
-    opt_params::Core.Compiler.OptimizationParams
-    inf_cache::Vector{Core.Compiler.InferenceResult}
-    code_cache::_PaletteCodeCache
-end
+    function _ReferenceOverlayInterpreter(mt::Core.MethodTable, world::UInt=Base.get_world_counter())
+        CC = Core.Compiler
+        return _ReferenceOverlayInterpreter(
+            mt,
+            world,
+            CC.InferenceParams(),
+            CC.OptimizationParams(),
+            CC.InferenceResult[],
+        )
+    end
+else
+    struct _PaletteCodeCache
+        dict::IdDict{Core.MethodInstance, Core.CodeInstance}
+    end
+    _PaletteCodeCache() = _PaletteCodeCache(IdDict{Core.MethodInstance, Core.CodeInstance}())
 
-function _ReferenceOverlayInterpreter(mt::Core.MethodTable, world::UInt=Base.get_world_counter())
-    CC = Core.Compiler
-    return _ReferenceOverlayInterpreter(
-        mt,
-        world,
-        CC.InferenceParams(),
-        CC.OptimizationParams(),
-        CC.InferenceResult[],
-        _PaletteCodeCache(),
-    )
+    struct _ReferenceOverlayInterpreter <: Core.Compiler.AbstractInterpreter
+        mt::Core.MethodTable
+        world::UInt
+        inf_params::Core.Compiler.InferenceParams
+        opt_params::Core.Compiler.OptimizationParams
+        inf_cache::Vector{Core.Compiler.InferenceResult}
+        code_cache::_PaletteCodeCache
+    end
+
+    function _ReferenceOverlayInterpreter(mt::Core.MethodTable, world::UInt=Base.get_world_counter())
+        CC = Core.Compiler
+        return _ReferenceOverlayInterpreter(
+            mt,
+            world,
+            CC.InferenceParams(),
+            CC.OptimizationParams(),
+            CC.InferenceResult[],
+            _PaletteCodeCache(),
+        )
+    end
+
+    Core.Compiler.code_cache(interp::_ReferenceOverlayInterpreter) =
+        Core.Compiler.WorldView(interp.code_cache, Core.Compiler.WorldRange(interp.world))
+    Core.Compiler.get(
+        wvc::Core.Compiler.WorldView{_PaletteCodeCache},
+        mi::Core.MethodInstance,
+        default,
+    ) = get(wvc.cache.dict, mi, default)
+    Core.Compiler.getindex(
+        wvc::Core.Compiler.WorldView{_PaletteCodeCache},
+        mi::Core.MethodInstance,
+    ) = wvc.cache.dict[mi]
+    Core.Compiler.haskey(
+        wvc::Core.Compiler.WorldView{_PaletteCodeCache},
+        mi::Core.MethodInstance,
+    ) = haskey(wvc.cache.dict, mi)
+    Core.Compiler.setindex!(
+        wvc::Core.Compiler.WorldView{_PaletteCodeCache},
+        ci::Core.CodeInstance,
+        mi::Core.MethodInstance,
+    ) = (wvc.cache.dict[mi] = ci)
 end
 
 Core.Compiler.InferenceParams(interp::_ReferenceOverlayInterpreter) = interp.inf_params
@@ -293,26 +335,6 @@ Core.Compiler.get_inference_cache(interp::_ReferenceOverlayInterpreter) = interp
 Core.Compiler.cache_owner(interp::_ReferenceOverlayInterpreter) = interp.mt
 Core.Compiler.method_table(interp::_ReferenceOverlayInterpreter) =
     Core.Compiler.OverlayMethodTable(interp.world, interp.mt)
-Core.Compiler.code_cache(interp::_ReferenceOverlayInterpreter) =
-    Core.Compiler.WorldView(interp.code_cache, Core.Compiler.WorldRange(interp.world))
-Core.Compiler.get(
-    wvc::Core.Compiler.WorldView{_PaletteCodeCache},
-    mi::Core.MethodInstance,
-    default,
-) = get(wvc.cache.dict, mi, default)
-Core.Compiler.getindex(
-    wvc::Core.Compiler.WorldView{_PaletteCodeCache},
-    mi::Core.MethodInstance,
-) = wvc.cache.dict[mi]
-Core.Compiler.haskey(
-    wvc::Core.Compiler.WorldView{_PaletteCodeCache},
-    mi::Core.MethodInstance,
-) = haskey(wvc.cache.dict, mi)
-Core.Compiler.setindex!(
-    wvc::Core.Compiler.WorldView{_PaletteCodeCache},
-    ci::Core.CodeInstance,
-    mi::Core.MethodInstance,
-) = (wvc.cache.dict[mi] = ci)
 
 function _register_overlay_method!(f, sig::Type{<:Tuple}, impl)
     names = [Symbol("a", i) for i in 1:length(sig.parameters)]
@@ -415,20 +437,28 @@ function _run_in_overlay(mt::Core.MethodTable, f::F, args::Vararg{Any, N}; kw...
     if isempty(kw)
         arg_ts = map(Core.Typeof, args)
         if Base.issingletontype(F)
+            m_direct = try Base.invokelatest(which, f, Tuple{arg_ts...}) catch; nothing end
+            isva = m_direct !== nothing && m_direct.isva
             ir_pairs = try Base.code_ircode(f, Tuple{arg_ts...}; world, interp) catch; () end
             if length(ir_pairs) == 1
                 ir2 = CC.copy(ir_pairs[1][1])
                 ir2.argtypes[1] = Tuple{}
-                oc = Core.OpaqueClosure(ir2)
-                return oc(args...)
+                expected_nargs = isva ? m_direct.nargs : 1 + length(args)
+                tail_ok = !isva || (CC.widenconst(ir2.argtypes[end]) <: Tuple)
+                if length(ir2.argtypes) == expected_nargs && tail_ok
+                    oc = Core.OpaqueClosure(ir2; isva=isva)
+                    return oc(args...)
+                end
             end
         end
         ir_pairs = try Base.code_ircode(_overlay_apply, Tuple{F, arg_ts...}; world, interp) catch; () end
         if length(ir_pairs) == 1
             ir2 = CC.copy(ir_pairs[1][1])
             ir2.argtypes[1] = Tuple{}
-            oc = Core.OpaqueClosure(ir2)
-            return oc(f, args...)
+            if length(ir2.argtypes) == 2 + length(args)
+                oc = Core.OpaqueClosure(ir2)
+                return oc(f, args...)
+            end
         end
         return f(args...)
     else

@@ -1222,6 +1222,7 @@ callgraph(fn_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, d
 pharos_impact(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
     Palette.pharos_impact(sym; graph, root, max_depth, path_prefix, kwargs...)
 format_impact(res) = Palette.format_impact(res)
+sniper_tests(; graph=nothing, root=nothing, kwargs...) = Palette.sniper_tests(; graph, root, kwargs...)
 find_callers_across(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, path_prefix::AbstractString="", match::Symbol=:exact) =
     Palette.find_callers_across(sym; graph, root, path_prefix, match)
 check_files(paths; graph=nothing, root=nothing) =
@@ -1277,7 +1278,7 @@ bench(f::F, args::Vararg{Any, N}; warmup::Int=2, samples::Int=11) where {F, N} =
     Palette.bench(f, args...; warmup, samples)
 bench_compare(f_before::F1, f_after::F2, args::Vararg{Any, N};
               samples::Int=21, warmup::Int=2, check_parity::Bool=true,
-              atol::Real=0.0, rtol::Real=0.0, mutate_reset=nothing) where {F1, F2, N} =
+              atol::Union{Symbol, Real}=0.0, rtol::Union{Symbol, Real}=0.0, mutate_reset=nothing) where {F1, F2, N} =
     Palette.bench_compare(f_before, f_after, args...; samples, warmup, check_parity, atol, rtol, mutate_reset)
 macro bench(ex, opts...)
     return Palette._bench_macro_expand(ex, opts)
@@ -2283,6 +2284,20 @@ end
     end
 end
 
+function _resolve_bench_tol(val::Union{Symbol, Real}, @nospecialize(sample), name::Symbol)::Float64
+    if val === :auto
+        T = sample isa AbstractArray ? eltype(sample) : typeof(sample)
+        FT = T <: Complex ? real(T) : T
+        return FT <: AbstractFloat ? Float64(Base.rtoldefault(FT)) : 0.0
+    elseif val isa Symbol
+        throw(ArgumentError("$(name) symbol must be :auto, got $(repr(val))"))
+    else
+        v = Float64(val)
+        v >= 0.0 || throw(ArgumentError("$(name) must be non-negative, got $(val)"))
+        return v
+    end
+end
+
 """
     bench_compare(f_before, f_after, args...; samples=21, warmup=2,
                   check_parity=true, atol=0.0, rtol=0.0, mutate_reset=nothing)
@@ -2290,17 +2305,21 @@ end
 
 Run an interleaved A/B performance, allocation, and semantic-parity comparison
 between `f_before(args...)` and `f_after(args...)` using typed `_BenchTypeArg`
-barriers. When `mutate_reset !== nothing`, it is invoked before every parity and
-timed execution so in-place mutating kernels can be compared cleanly.
+barriers. Pass `atol=:auto` / `rtol=:auto` for precision-scaled float tolerance
+(`Base.rtoldefault`), or `mutate_reset` before every parity and timed call for mutating kernels.
 """
 function bench_compare(f_before::F1, f_after::F2, args::Vararg{Any, N};
                        samples::Int=21, warmup::Int=2,
-                       check_parity::Bool=true, atol::Real=0.0, rtol::Real=0.0,
+                       check_parity::Bool=true,
+                       atol::Union{Symbol, Real}=0.0,
+                       rtol::Union{Symbol, Real}=0.0,
                        mutate_reset=nothing) where {F1, F2, N}
     samples >= 1 || throw(ArgumentError("samples must be at least 1, got $samples"))
     warmup >= 0 || throw(ArgumentError("warmup must be non-negative, got $warmup"))
-    atol >= 0 || throw(ArgumentError("atol must be non-negative, got $atol"))
-    rtol >= 0 || throw(ArgumentError("rtol must be non-negative, got $rtol"))
+    atol isa Symbol && atol !== :auto && throw(ArgumentError("atol symbol must be :auto, got $(repr(atol))"))
+    rtol isa Symbol && rtol !== :auto && throw(ArgumentError("rtol symbol must be :auto, got $(repr(rtol))"))
+    atol isa Real && atol < 0 && throw(ArgumentError("atol must be non-negative, got $atol"))
+    rtol isa Real && rtol < 0 && throw(ArgumentError("rtol must be non-negative, got $rtol"))
 
     w_before = _wrap_bench_arg(f_before)
     w_after = _wrap_bench_arg(f_after)
@@ -2316,11 +2335,11 @@ function bench_compare(f_before::F1, f_after::F2, args::Vararg{Any, N};
     parity_ok = true
     max_abs_diff = 0.0
     if check_parity
-        f_atol = Float64(atol)
-        f_rtol = Float64(rtol)
         mutate_reset === nothing || mutate_reset()
         ret_b = _bench_call(w_before, wargs)
         snap_ret_b = mutate_reset === nothing ? ret_b : _safe_parity_copy(ret_b)
+        f_atol = _resolve_bench_tol(atol, snap_ret_b, :atol)
+        f_rtol = _resolve_bench_tol(rtol, snap_ret_b, :rtol)
         snap_args_b = mutate_reset === nothing ? () : map(_safe_parity_copy, args)
         mutate_reset === nothing || mutate_reset()
         ret_a = _bench_call(w_after, wargs)
@@ -2330,7 +2349,9 @@ function bench_compare(f_before::F1, f_after::F2, args::Vararg{Any, N};
         if mutate_reset !== nothing
             for i in eachindex(args)
                 args[i] isa Type && continue
-                ok_i, d_i = _parity_compare(snap_args_b[i], args[i], f_atol, f_rtol)
+                a_atol = _resolve_bench_tol(atol, snap_args_b[i], :atol)
+                a_rtol = _resolve_bench_tol(rtol, snap_args_b[i], :rtol)
+                ok_i, d_i = _parity_compare(snap_args_b[i], args[i], a_atol, a_rtol)
                 parity_ok &= ok_i
                 max_abs_diff = _merge_abs_diff(max_abs_diff, d_i)
             end
@@ -3199,16 +3220,57 @@ end
 @inline _is_error_invoke_name(nm::AbstractString)::Bool =
     startswith(nm, "throw") || nm == "error" || nm == "throw" || nm == "rethrow"
 
-function _collect_stmt_alloc!(allocs::Vector{String}, i::Int, st, ty, ea, nargs::Int, EA, prefix::String="")
+function _ir_return_reachable_blocks(ir)::BitVector
+    blocks = ir.cfg.blocks
+    nb = length(blocks)
+    can_ret = falses(nb)
+    queue = Int[]
+    for b in 1:nb
+        rng = blocks[b].stmts
+        isempty(rng) && continue
+        last_st = ir.stmts[last(rng)][:stmt]
+        if last_st isa Core.ReturnNode && isdefined(last_st, :val)
+            can_ret[b] = true
+            push!(queue, b)
+        end
+    end
+    while !isempty(queue)
+        b = pop!(queue)
+        for p in blocks[b].preds
+            if 1 <= p <= nb && !can_ret[p]
+                can_ret[p] = true
+                push!(queue, p)
+            end
+        end
+    end
+    return can_ret
+end
+
+function _ir_stmt_is_cold_block(ir, can_ret::BitVector)::BitVector
+    n = length(ir.stmts)
+    cold = falses(n)
+    blocks = ir.cfg.blocks
+    for b in eachindex(blocks)
+        can_ret[b] && continue
+        for idx in blocks[b].stmts
+            1 <= idx <= n && (cold[idx] = true)
+        end
+    end
+    return cold
+end
+
+function _collect_stmt_alloc!(allocs::Vector{String}, cold_allocs::Vector{String}, is_cold::Bool, i::Int, st, ty, ea, nargs::Int, EA, prefix::String="")
     if st isa Expr && st.head === :call && !isempty(st.args)
         c = st.args[1]
         val = c isa GlobalRef ? (isdefined(c.mod, c.name) ? getfield(c.mod, c.name) : nothing) : c
-        val === Core.memorynew && push!(allocs, "$(prefix)%$(i) memorynew($(ty))")
+        if val === Core.memorynew
+            push!(is_cold ? cold_allocs : allocs, "$(prefix)%$(i) memorynew($(ty))")
+        end
     elseif st isa Expr && st.head === :foreigncall && !isempty(st.args)
         cname = st.args[1]
         cname_str = cname isa QuoteNode ? string(cname.value) : string(cname)
         if occursin(r"^(?:i?jl_alloc_|i?jl_gc_alloc|i?jl_box_|i?jl_new_struct|i?jl_string_to_variable)", cname_str)
-            push!(allocs, "$(prefix)%$(i) foreigncall($(cname_str))::$(ty)")
+            push!(is_cold ? cold_allocs : allocs, "$(prefix)%$(i) foreigncall($(cname_str))::$(ty)")
         end
     elseif st isa Expr && st.head === :new
         esc_info = (ea === nothing || (nargs + i) > length(ea.escapes)) ? nothing : ea.escapes[nargs + i]
@@ -3217,7 +3279,8 @@ function _collect_stmt_alloc!(allocs::Vector{String}, i::Int, st, ty, ea, nargs:
             esc_tag = esc_info === nothing ? "unknown" :
                       (EA.has_return_escape(esc_info) ? "ret" : EA.has_arg_escape(esc_info) ? "arg" :
                        EA.has_thrown_escape(esc_info) ? "throw" : "all")
-            push!(allocs, "$(prefix)%$(i) %new($(ty)) [esc=$(esc_tag)]")
+            dest = (is_cold || esc_tag == "throw") ? cold_allocs : allocs
+            push!(dest, "$(prefix)%$(i) %new($(ty)) [esc=$(esc_tag)]")
         end
     end
     return nothing
@@ -3225,6 +3288,8 @@ end
 
 function _scan_invoke_allocs!(
     allocs::Vector{String},
+    cold_allocs::Vector{String},
+    caller_cold::Bool,
     mi::Core.MethodInstance,
     depth::Int,
     visited::Set{Core.MethodInstance},
@@ -3248,13 +3313,15 @@ function _scan_invoke_allocs!(
     catch
         nothing
     end
+    sub_cold = _ir_stmt_is_cold_block(sub_ir, _ir_return_reachable_blocks(sub_ir))
     stmt_prefix = call_prefix * ": "
     for j in 1:length(sub_ir.stmts)
         sub_st = sub_ir.stmts[j][:stmt]
         _is_ignorable_ir_stmt(sub_st) && continue
         sub_ty = CC.widenconst(sub_ir.stmts[j][:type])
         sub_ty === Union{} && continue
-        _collect_stmt_alloc!(allocs, j, sub_st, sub_ty, sub_ea, sub_nargs, EA, stmt_prefix)
+        is_c = caller_cold || sub_cold[j]
+        _collect_stmt_alloc!(allocs, cold_allocs, is_c, j, sub_st, sub_ty, sub_ea, sub_nargs, EA, stmt_prefix)
         if depth < 3 && sub_st isa Expr && sub_st.head === :invoke && !isempty(sub_st.args) && sub_st.args[1] isa Core.CodeInstance
             sub_ci = sub_st.args[1]::Core.CodeInstance
             sub_mi = sub_ci.def
@@ -3262,7 +3329,7 @@ function _scan_invoke_allocs!(
                 sub_nm = string(sub_mi.def.name)
                 sub_rt = CC.widenconst(sub_ci.rettype)
                 if !_is_error_invoke_name(sub_nm) && sub_rt !== Union{}
-                    _scan_invoke_allocs!(allocs, sub_mi, depth + 1, visited, interp, CC, EA, call_prefix * " -> " * sub_nm)
+                    _scan_invoke_allocs!(allocs, cold_allocs, is_c, sub_mi, depth + 1, visited, interp, CC, EA, call_prefix * " -> " * sub_nm)
                 end
             end
         end
@@ -3317,8 +3384,10 @@ function _analyze_ir_core(f, tt::Type{<:Tuple})
     any_ssas = String[]
     dyn_calls = String[]
     allocs = String[]
+    cold_allocs = String[]
     invokes = String[]
     visited_mis = Set{Core.MethodInstance}()
+    cold_stmts = _ir_stmt_is_cold_block(ir, _ir_return_reachable_blocks(ir))
 
     for i in 1:nstmts
         st = ir.stmts[i][:stmt]
@@ -3331,7 +3400,8 @@ function _analyze_ir_core(f, tt::Type{<:Tuple})
             length(any_ssas) < 6 && push!(any_ssas, "%$(i)::Any = $(first(string(st), 60))")
         end
 
-        _collect_stmt_alloc!(allocs, i, st, ty, ea, nargs, EA)
+        is_cold = cold_stmts[i]
+        _collect_stmt_alloc!(allocs, cold_allocs, is_cold, i, st, ty, ea, nargs, EA)
         if st isa Expr && st.head === :call && !isempty(st.args)
             c = st.args[1]
             val = c isa GlobalRef ? (isdefined(c.mod, c.name) ? getfield(c.mod, c.name) : nothing) : c
@@ -3346,7 +3416,7 @@ function _analyze_ir_core(f, tt::Type{<:Tuple})
                 callee_rt = CC.widenconst(ci.rettype)
                 if !_is_error_invoke_name(nm) && callee_rt !== Union{}
                     length(invokes) < 6 && push!(invokes, "%$(i) $(nm)::$(callee_rt)")
-                    _scan_invoke_allocs!(allocs, mi, 1, visited_mis, interp, CC, EA, "%$(i) invoke $(nm)")
+                    _scan_invoke_allocs!(allocs, cold_allocs, is_cold, mi, 1, visited_mis, interp, CC, EA, "%$(i) invoke $(nm)")
                 end
             end
         end
@@ -3367,6 +3437,7 @@ function _analyze_ir_core(f, tt::Type{<:Tuple})
         any_ssas = any_ssas,
         dynamic_call_sites = dyn_calls,
         alloc_sites = allocs,
+        cold_throw_alloc_sites = cold_allocs,
         non_inlined_invokes = invokes,
     )
 end
@@ -3433,6 +3504,7 @@ function _inspect_ircode_tuple(f, tt::Type{<:Tuple})
             any_ssa_indices = core.any_ssa_indices,
             dynamic_call_sites = core.dynamic_call_sites,
             alloc_sites = core.alloc_sites,
+            cold_throw_alloc_sites = core.cold_throw_alloc_sites,
             non_inlined_invokes = core.non_inlined_invokes,
             n_stmts = core.n_stmts,
         )
@@ -4859,7 +4931,7 @@ export reinclude_module!, reset_bindings!, @alloc_barrier, warntype_summary_call
 export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!, drop_checkpoint!
 export branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!
 export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
-export bench_compare, pharos_impact, format_impact, find_callers_across, dupes, lab
+export bench_compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab
 
 """
     ephemeral_main(code)
