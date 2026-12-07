@@ -68,61 +68,27 @@ end
 # runs) from removing each other's capture file.
 capture_path() = joinpath(tempdir(), "palette-turn-output-$(getpid())")
 
-const _CAPTURE_IO = Ref{Union{Nothing, IOStream}}(nothing)
-const _CAPTURE_PID = Ref{Int}(0)
-
-function _close_capture_stream!()
-    io = _CAPTURE_IO[]
-    _CAPTURE_IO[] = nothing
-    _CAPTURE_PID[] = 0
-    if io !== nothing
-        try
-            isopen(io) && close(io)
-        catch
-        end
-    end
-    rm(capture_path(); force=true)
-    return nothing
-end
-
-function _open_capture_stream!()
-    pid = Int(getpid())
-    io = _CAPTURE_IO[]
-    if io !== nothing && _CAPTURE_PID[] == pid && isopen(io)
-        truncate(io, 0)
-        seekstart(io)
-        return io
-    end
-    if io !== nothing
-        try isopen(io) && close(io) catch end
-        _CAPTURE_IO[] = nothing
-    end
-    path = capture_path()
-    rm(path; force=true)
-    new_io = open(path, "a+")
-    _CAPTURE_IO[] = new_io
-    _CAPTURE_PID[] = pid
-    return new_io
-end
+_close_capture_stream!() = (rm(capture_path(); force=true); nothing)
 
 const _CAPTURE_ACTIVE = Ref{Bool}(false)
 
-# Runs `f` with fd 1 and fd 2 on a fresh (or reused clean) append-only file.
-# If a process is left running after the call, the file is closed & rotated to
-# LATE_FILES so later child output reaches neither this turn nor the next one.
-# When zero child/sandbox processes are running (the 99% case), reuse the open
-# capture stream via ftruncate(0) with zero unlink/open/mv/LATE_FILES churn.
-# Re-entrant/nested calls use an isolated scratch file so they never truncate
-# an active outer capture stream.
+# Runs `f` with fd 1 and fd 2 on a fresh append-only file. At the end of every
+# turn the file is closed and rotated via `keep_for_late_output!` so even an
+# orphaned process that is no longer a child in `sandbox_pids()` cannot lose
+# its late output or bleed unlabelled output into a later turn.
+# Re-entrant/nested calls use an isolated scratch file so they never interfere
+# with an active outer capture stream.
 function capture_output(@nospecialize(f))
     # Boxed so the closures below compile once, not once per caller: the
     # first real turn compiled them again for its own closure type (0.7s).
     fn = Ref{Function}(f)
-    if _CAPTURE_ACTIVE[]
-        npath = "$(capture_path())-nested-$(LATE_SEQ[] += 1)"
-        rm(npath; force=true)
-        file = open(npath, "a+")
-        value = nothing
+    nested = _CAPTURE_ACTIVE[]
+    path = nested ? "$(capture_path())-nested-$(LATE_SEQ[] += 1)" : capture_path()
+    rm(path; force=true)
+    file = open(path, "a+")
+    value = nothing
+    nested || (_CAPTURE_ACTIVE[] = true)
+    try
         try
             redirect_stdout(file) do
                 redirect_stderr(file) do
@@ -135,58 +101,13 @@ function capture_output(@nospecialize(f))
             flush(file)
             close(file)
         end
-        total = filesize(npath)
-        output = total == 0 ? "" : String(open(io -> read(io, min(total, MAX_OUTPUT_BYTES)), npath))
-        if !isempty(sandbox_pids())
-            keep_for_late_output!(npath, total)
-        else
-            rm(npath; force=true)
-        end
-        total > MAX_OUTPUT_BYTES && (output *= "\n[output truncated: $total bytes total]")
-        return value, output
-    end
-
-    _CAPTURE_ACTIVE[] = true
-    try
-        file = _open_capture_stream!()
-        value = nothing
-        completed = false
-        try
-            redirect_stdout(file) do
-                redirect_stderr(file) do
-                    Base._redirect_io_global(FdWriter(1, file), 1)
-                    Base._redirect_io_global(FdWriter(2, file), 2)
-                    value = fn[]()
-                end
-            end
-            completed = true
-        finally
-            if !completed
-                _CAPTURE_IO[] = nothing
-                try isopen(file) && close(file) catch end
-            end
-        end
-        flush(file)
-        seekend(file)
-        total = Int(position(file))
-        output = if total == 0
-            ""
-        else
-            seekstart(file)
-            String(read(file, min(total, MAX_OUTPUT_BYTES)))
-        end
-        if !isempty(sandbox_pids())
-            _CAPTURE_IO[] = nothing
-            close(file)
-            keep_for_late_output!(capture_path(), total)
-        else
-            truncate(file, 0)
-            seekstart(file)
-        end
+        total = filesize(path)
+        output = total == 0 ? "" : String(open(io -> read(io, min(total, MAX_OUTPUT_BYTES)), path))
+        keep_for_late_output!(path, total)
         total > MAX_OUTPUT_BYTES && (output *= "\n[output truncated: $total bytes total]")
         return value, output
     finally
-        _CAPTURE_ACTIVE[] = false
+        nested || (_CAPTURE_ACTIVE[] = false)
     end
 end
 
@@ -1240,37 +1161,68 @@ const _LAST_TURN_REFS = Ref{Set{Symbol}}(Set{Symbol}())
 const _LAST_TURN_PURE_NO_USER = Ref{Bool}(false)
 const _LAST_TURN_BG = Ref{Bool}(true)
 
-const _UNSAFE_SNAPSHOT_BASE_CALLEES = Set([
-    :eval, :include, :reinclude_module!, :reset_bindings!, :invokelatest, :bash,
-    :yield, :sleep, :schedule, :wait, :fetch, :notify, :close, :write, :ccall,
-    :unsafe_load, :unsafe_store!, :unsafe_wrap, :setfield!, :setproperty!,
+# Strict allowlist for snapshot-cache reuse: ONLY expression heads and callees
+# that cannot dispatch to arbitrary user code or mutate unreferenced bindings.
+const _SAFE_SNAPSHOT_EXPR_HEADS = Set([
+    :block, :toplevel, :tuple, :if, :elseif, :&&, :||, :return, :local, :global,
+    :quote, :inert, :meta, :line,
 ])
 
+const _SAFE_SNAPSHOT_PURE_CALLEES = Set([
+    :+, :-, :*, :/, :÷, :%, :^, :(==), :(!=), :(===), :(!==), :(<), :(<=), :(>), :(>=), :!,
+    :abs, :min, :max, :clamp, :round, :floor, :ceil, :sqrt, :mod, :rem, :div, :fld, :cld,
+    :length, :size, :ndims, :typeof, :sizeof, :eltype, :isempty, :isnothing, :ismissing,
+    :varinfo, :kernelinfo, :ls,
+])
+
+const _SAFE_SNAPSHOT_BUILTIN_TYPES = Union{Number, AbstractString, Symbol, Char, Nothing, Missing, AbstractArray, Tuple, NamedTuple, AbstractDict, AbstractSet, Pair}
+
+function _binding_safe_for_pure_call(mod::Module, sym::Symbol)::Bool
+    latest_isdefined(mod, sym) || return true
+    v = latest_global(mod, sym)
+    v isa Base.Generator && return false
+    if v isa _SAFE_SNAPSHOT_BUILTIN_TYPES
+        # Containers may still hold user types, but allowed pure callees (length/size/typeof/etc.)
+        # only inspect container metadata on concrete Base containers, not element methods.
+        T = typeof(v)
+        pm = parentmodule(T)
+        return pm === Base || pm === Core || v isa Tuple || v isa NamedTuple
+    end
+    return false
+end
+
 function _is_call_safe_for_unchanged_groups(@nospecialize(ex), mod::Module)::Bool
-    ex isa Expr || return true
+    if !(ex isa Expr)
+        return true
+    end
     h = ex.head
     h in (:quote, :inert, :meta, :line) && return true
-    h in (:macrocall, :eval, :module, :baremodule, :function, :macro, :struct, :abstract, :primitive,
-          :ccall, :foreigncall, :llvmcall) && return false
-    if h === :call && !isempty(ex.args)
+    if h in _SAFE_SNAPSHOT_EXPR_HEADS
+        return all(a -> _is_call_safe_for_unchanged_groups(a, mod), ex.args)
+    elseif h === :(=)
+        length(ex.args) == 2 && ex.args[1] isa Symbol || return false
+        return _is_call_safe_for_unchanged_groups(ex.args[2], mod)
+    elseif h === :call && !isempty(ex.args)
         c = ex.args[1]
-        ok_callee = if c isa Expr && c.head === :. && length(c.args) == 2 &&
-                       c.args[1] in (:Api, :Pharos) && c.args[2] isa QuoteNode && c.args[2].value isa Symbol
-            !(c.args[2].value in _UNSAFE_SNAPSHOT_BASE_CALLEES) && !endswith(string(c.args[2].value), '!')
-        elseif c isa Symbol
-            !(c in _UNSAFE_SNAPSHOT_BASE_CALLEES) &&
-            !endswith(string(c), '!') &&
+        ok_callee = if c isa Symbol
+            (c in _SAFE_SNAPSHOT_PURE_CALLEES) &&
             (!latest_isdefined(mod, c) || c in (:varinfo, :kernelinfo, :ls)) &&
             (isdefined(Base, c) || c in (:varinfo, :kernelinfo, :ls))
         else
             false
         end
         ok_callee || return false
-    elseif !(h in _SAFE_BINARY_EQUALS_HEADS) && endswith(String(h), '=')
-        lhs = isempty(ex.args) ? nothing : ex.args[1]
-        lhs isa Symbol || return false
+        # Every argument must itself be safe AND any referenced session binding must be a
+        # concrete Base/Core value (never a Generator or user struct with overloaded Base methods).
+        for a in @view ex.args[2:end]
+            _is_call_safe_for_unchanged_groups(a, mod) || return false
+            if a isa Symbol && !_binding_safe_for_pure_call(mod, a)
+                return false
+            end
+        end
+        return true
     end
-    return all(a -> _is_call_safe_for_unchanged_groups(a, mod), ex.args)
+    return false
 end
 
 function _record_turn_snapshot_hint!(call::Int, parsed, mod::Module)

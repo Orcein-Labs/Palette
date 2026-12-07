@@ -19,12 +19,11 @@ using SHA
             wait(proc)
         end
 
-        # Normal turn with 0 children leaves LATE_FILES unchanged
-        n_late_before = length(Palette.LATE_FILES)
+        # Normal turn rotates capture file cleanly into bounded LATE_FILES (preserving orphan late output)
         (r, _, _), out = Palette.execute_turn("println(\"w10_clean\"); 1 + 2", 10.0)
         @test r.result.success && r.result.data == 3
         @test occursin("w10_clean", out)
-        @test length(Palette.LATE_FILES) == n_late_before
+        @test 1 <= length(Palette.LATE_FILES) <= Palette.KEEP_LATE_FILES
 
         # P1-4: Nested capture_output preserves outer buffer intact
         outer_val, outer_out = Palette.capture_output() do
@@ -262,12 +261,14 @@ using SHA
             m1 = Palette.snapshot_state!(c1)
             @test m1 !== nothing
 
-            # Turn 2: pure read-only query hits _GROUP_SNAPSHOT_CACHE cleanly
-            Palette.execute_turn("length(big_vec)", 15.0)
+            # Turn 2: pure unreferenced turn MUST hit _GROUP_SNAPSHOT_CACHE on big_vec
+            hits_before = Palette._GROUP_SNAPSHOT_CACHE_HITS[]
+            Palette.execute_turn("w10_unrelated = 5", 15.0)
             c2 = Palette._total_executions(Palette.get_kernel_state())
             m2 = Palette.snapshot_state!(c2)
             @test m2 !== nothing
             @test m2["call"] == c2
+            @test Palette._GROUP_SNAPSHOT_CACHE_HITS[] > hits_before
 
             # Turn 3: calling mut_helper! MUST invalidate cache and snapshot 200_001 elements!
             Palette.execute_turn("mut_helper!(); length(big_vec)", 15.0)
@@ -288,6 +289,50 @@ using SHA
             rev_mod = Palette.get_kernel_state().eval_module
             rev_vec = Base.invokelatest(getglobal, rev_mod, :big_vec)
             @test length(rev_vec) == 200_002 && rev_vec[end-1] == 999 && rev_vec[end] == 1001
+
+            # HI-Claude Blocker #1 regressions: indirect mutations via generator/for/getproperty/collect MUST NOT hit stale cache!
+            for (label, setup_code, mut_code, expected) in (
+                ("comprehension", "v_ind = [1]; gen_ind = (push!(v_ind, i) for i in 2:2); 0", "[y for y in gen_ind]", [1, 2]),
+                ("for_loop",      "v_ind = [1]; gen_ind = (push!(v_ind, i) for i in 2:2); 0", "for y in gen_ind end", [1, 2]),
+                ("getproperty",   "v_ind = [1]; struct _W10PropMut; end; Base.getproperty(::_W10PropMut, ::Symbol) = (push!(v_ind, 7); 7); s_ind = _W10PropMut(); 0", "s_ind.a", [1, 7]),
+                ("collect_gen",   "v_ind = [1]; gen_ind = (push!(v_ind, i) for i in 2:2); 0", "collect(gen_ind)", [1, 2]),
+            )
+                sub_ws = mktempdir(); sub_st = mktempdir()
+                try
+                    Palette.WORKSPACE_ROOT[] = sub_ws; Palette.STATE_DIR[] = sub_st
+                    Palette.GLOBAL_STATE[] = Palette.KernelState(); Palette._clear_snapshot_caches!()
+                    Palette.execute_turn(setup_code, 15.0)
+                    Palette.snapshot_state!(Palette._total_executions(Palette.get_kernel_state()))
+                    Palette.execute_turn(mut_code, 15.0)
+                    @test !Palette._LAST_TURN_PURE_NO_USER[]
+                    Palette.snapshot_state!(Palette._total_executions(Palette.get_kernel_state()))
+                    Palette.GLOBAL_STATE[] = Palette.KernelState(); Palette.revive_state!()
+                    rev_v = Base.invokelatest(getglobal, Palette.get_kernel_state().eval_module, :v_ind)
+                    @test rev_v == expected
+                finally
+                    rm(sub_ws; recursive=true, force=true)
+                    rm(sub_st; recursive=true, force=true)
+                end
+            end
+
+            # HI-Claude Blocker #2 regressions: orphaned background process late output MUST be preserved & labelled!
+            Palette.WORKSPACE_ROOT[] = ws; Palette.STATE_DIR[] = st
+            Palette.GLOBAL_STATE[] = Palette.KernelState()
+            Palette.execute_turn("1 + 1", 15.0)
+            _, out_spawn_a = Palette.execute_turn(raw"""run(`sh -c "(sleep 1; echo W10_LATE_MARKER_A) &"`); :spawned""", 15.0)
+            @test !occursin("W10_LATE_MARKER_A", out_spawn_a)
+            sleep(2.0)
+            _, out_after_a = Palette.execute_turn("1 + 1", 15.0)
+            @test occursin("background output since the last call", out_after_a)
+            @test occursin("W10_LATE_MARKER_A", out_after_a)
+
+            _, out_spawn_b = Palette.execute_turn(raw"""run(`sh -c "(sleep 1; echo W10_LATE_MARKER_B) &"`); :spawned""", 15.0)
+            @test !occursin("W10_LATE_MARKER_B", out_spawn_b)
+            _, out_during_b = Palette.execute_turn("sleep(2.0); 3 + 3", 15.0)
+            @test !occursin("W10_LATE_MARKER_B", out_during_b)
+            _, out_next_b = Palette.execute_turn("1 + 1", 15.0)
+            @test occursin("background output since the last call", out_next_b)
+            @test occursin("W10_LATE_MARKER_B", out_next_b)
 
             # Lazy @doc rendering
             (r_doc, _, _), _ = Palette.execute_turn("string(@doc sum)", 15.0)

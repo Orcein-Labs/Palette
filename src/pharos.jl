@@ -227,16 +227,17 @@ mutable struct _GitStatMeta
     git_dir::String
     common_dir::String
     git_prefix::String
-    index_stamp::NTuple{2, Float64}
-    ignore_stamps::NTuple{3, NTuple{2, Float64}}
+    index_stamp::NTuple{4, Float64}
+    ignore_stamps::NTuple{3, NTuple{4, Float64}}
     clean_verified::Bool
+    verified_at::Float64
 end
 
 const _GIT_STAT_CACHE = WeakKeyDict{CodeGraph, _GitStatMeta}()
 
-@inline function _path_mtime_size(p::AbstractString)::NTuple{2, Float64}
+@inline function _path_mtime_size(p::AbstractString)::NTuple{4, Float64}
     st = lstat(p)
-    (isfile(st) || isdir(st)) ? (Float64(st.mtime), Float64(st.size)) : (-1.0, -1.0)
+    (isfile(st) || isdir(st)) ? (Float64(st.mtime), Float64(st.ctime), Float64(st.size), Float64(st.inode)) : (-1.0, -1.0, -1.0, -1.0)
 end
 
 function _resolve_git_dirs(root::AbstractString)
@@ -399,7 +400,7 @@ function _git_prefix(root::AbstractString; git_info=nothing)
     end
 end
 
-function _git_ignore_stamps(root::AbstractString, git_info)::NTuple{3, NTuple{2, Float64}}
+function _git_ignore_stamps(root::AbstractString, git_info)::NTuple{3, NTuple{4, Float64}}
     s1 = _path_mtime_size(joinpath(git_info.toplevel, ".gitignore"))
     s2 = _path_mtime_size(joinpath(root, ".pharosignore"))
     s3 = _path_mtime_size(joinpath(git_info.common_dir, "info", "exclude"))
@@ -413,7 +414,7 @@ function _update_git_stat_meta!(g::CodeGraph, clean_verified::Bool; git_info=_re
     end
     idx_stamp = _path_mtime_size(joinpath(git_info.git_dir, "index"))
     ig_stamps = _git_ignore_stamps(g.root, git_info)
-    meta = _GitStatMeta(git_info.git_dir, git_info.common_dir, git_info.git_prefix, idx_stamp, ig_stamps, clean_verified)
+    meta = _GitStatMeta(git_info.git_dir, git_info.common_dir, git_info.git_prefix, idx_stamp, ig_stamps, clean_verified, time())
     _GIT_STAT_CACHE[g] = meta
     return meta
 end
@@ -425,11 +426,11 @@ function _stat_clean_check(g::CodeGraph, meta::_GitStatMeta, t0::Float64; git_in
     haskey(g.dirs, "__overflow__") && return false
     racy_cutoff = t0 - 0.02
     idx_stamp = _path_mtime_size(joinpath(meta.git_dir, "index"))
-    (idx_stamp[1] >= 0.0 && idx_stamp == meta.index_stamp && idx_stamp[1] < racy_cutoff) || return false
+    (idx_stamp[1] >= 0.0 && idx_stamp == meta.index_stamp && idx_stamp[1] < racy_cutoff && idx_stamp[2] < racy_cutoff) || return false
     ig_now = _git_ignore_stamps(g.root, git_info)
     ig_now == meta.ignore_stamps || return false
     for s in ig_now
-        s[1] >= 0.0 && s[1] >= racy_cutoff && return false
+        s[1] >= 0.0 && (s[1] >= racy_cutoff || s[2] >= racy_cutoff) && return false
     end
     for (rel_d, old_mtime) in g.dirs
         abs_d = isempty(rel_d) ? g.root : joinpath(g.root, rel_d)
@@ -442,7 +443,8 @@ function _stat_clean_check(g::CodeGraph, meta::_GitStatMeta, t0::Float64; git_in
         st_f = lstat(joinpath(g.root, rel))
         isfile(st_f) || return false
         stamp = (Float64(st_f.mtime), Float64(st_f.size), Float64(st_f.inode))
-        (stamp == fe.stamp && stamp[1] < racy_cutoff) || return false
+        c = Float64(st_f.ctime)
+        (stamp == fe.stamp && stamp[1] < racy_cutoff && c < racy_cutoff && c <= meta.verified_at) || return false
     end
     return true
 end
@@ -2639,11 +2641,14 @@ function _encode_codegraph(g::CodeGraph)::Vector{UInt8}
     else
         _bin_wu8(body, 0x01)
         _bin_wu8(body, gmeta.clean_verified ? 0x01 : 0x00)
-        _bin_wf64(body, gmeta.index_stamp[1])
-        _bin_wf64(body, gmeta.index_stamp[2])
+        _bin_wf64(body, gmeta.verified_at)
+        for v in gmeta.index_stamp
+            _bin_wf64(body, v)
+        end
         for ig in gmeta.ignore_stamps
-            _bin_wf64(body, ig[1])
-            _bin_wf64(body, ig[2])
+            for v in ig
+                _bin_wf64(body, v)
+            end
         end
     end
 
@@ -2929,10 +2934,11 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
         cv_b = _bin_ru8(c)
         (cv_b == 0x00 || cv_b == 0x01) || return nothing
         gm_clean = cv_b == 0x01
-        gm_idx = (_bin_rf64(c), _bin_rf64(c))
-        ig1 = (_bin_rf64(c), _bin_rf64(c))
-        ig2 = (_bin_rf64(c), _bin_rf64(c))
-        ig3 = (_bin_rf64(c), _bin_rf64(c))
+        gm_verified_at = _bin_rf64(c)
+        gm_idx = (_bin_rf64(c), _bin_rf64(c), _bin_rf64(c), _bin_rf64(c))
+        ig1 = (_bin_rf64(c), _bin_rf64(c), _bin_rf64(c), _bin_rf64(c))
+        ig2 = (_bin_rf64(c), _bin_rf64(c), _bin_rf64(c), _bin_rf64(c))
+        ig3 = (_bin_rf64(c), _bin_rf64(c), _bin_rf64(c), _bin_rf64(c))
         gm_ig = (ig1, ig2, ig3)
         c.ok || return nothing
     elseif has_gm != 0x00
@@ -2944,7 +2950,7 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
     if has_gm == 0x01
         info = _resolve_git_dirs(root)
         if info !== nothing
-            _GIT_STAT_CACHE[g] = _GitStatMeta(info.git_dir, info.common_dir, info.git_prefix, gm_idx, gm_ig, gm_clean)
+            _GIT_STAT_CACHE[g] = _GitStatMeta(info.git_dir, info.common_dir, info.git_prefix, gm_idx, gm_ig, gm_clean, gm_verified_at)
         end
     end
     return g
