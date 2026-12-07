@@ -158,6 +158,7 @@ fn operator_session(
         .arg(root.join("receipts"))
         .args(["--ceiling", "{}"])
         .env("PALETTE_JULIA_BIN", julia)
+        .env("PALETTE_FAST_PRECOMPILE", "1")
         .env("PATH", path)
         .env("JULIA_PROJECT", inherited_project.unwrap_or(project))
         .env("JULIA_DEPOT_PATH", depots)
