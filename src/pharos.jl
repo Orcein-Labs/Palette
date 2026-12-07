@@ -5,7 +5,7 @@ using SHA
 export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
        fields, callgraph, impact, codegraph, format_impact, find_callers_across, dupes,
-       selftest_security, oss_hygiene_scan, Reference, StructFieldInfo, DEFAULT_EXCLUDE
+       selftest_security, oss_hygiene_scan, SniperPlan, sniper_tests, Reference, StructFieldInfo, DEFAULT_EXCLUDE
 
 const INDEX_CACHE_FORMAT = 4
 
@@ -407,14 +407,14 @@ function _git_ignore_stamps(root::AbstractString, git_info)::NTuple{3, NTuple{4,
     return (s1, s2, s3)
 end
 
-function _update_git_stat_meta!(g::CodeGraph, clean_verified::Bool; git_info=_resolve_git_dirs(g.root))
+function _update_git_stat_meta!(g::CodeGraph, clean_verified::Bool; git_info=_resolve_git_dirs(g.root), verified_at::Float64=time())
     if git_info === nothing
         delete!(_GIT_STAT_CACHE, g)
         return nothing
     end
     idx_stamp = _path_mtime_size(joinpath(git_info.git_dir, "index"))
     ig_stamps = _git_ignore_stamps(g.root, git_info)
-    meta = _GitStatMeta(git_info.git_dir, git_info.common_dir, git_info.git_prefix, idx_stamp, ig_stamps, clean_verified, time())
+    meta = _GitStatMeta(git_info.git_dir, git_info.common_dir, git_info.git_prefix, idx_stamp, ig_stamps, clean_verified, verified_at)
     _GIT_STAT_CACHE[g] = meta
     return meta
 end
@@ -440,11 +440,12 @@ function _stat_clean_check(g::CodeGraph, meta::_GitStatMeta, t0::Float64; git_in
         (m == old_mtime && m < racy_cutoff) || return false
     end
     for (rel, fe) in g.files
+        fe.error === nothing || return false
         st_f = lstat(joinpath(g.root, rel))
         isfile(st_f) || return false
         stamp = (Float64(st_f.mtime), Float64(st_f.size), Float64(st_f.inode))
         c = Float64(st_f.ctime)
-        (stamp == fe.stamp && stamp[1] < racy_cutoff && c < racy_cutoff && c <= meta.verified_at) || return false
+        (stamp == fe.stamp && stamp[1] < racy_cutoff && c < racy_cutoff && c < meta.verified_at) || return false
     end
     return true
 end
@@ -859,9 +860,10 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                 raw_lines = split(status_out, '\n'; keepempty=false)
                 status_lines = [l for l in raw_lines if length(l) >= 4 &&
                     !let rp = strip(l[3:end]); startswith(rp, ".palette/") || rp == ".palette" end]
-                if isempty(status_lines) && isempty(g.untracked)
-                    # Repository is 100% clean! Record stat stamps so subsequent refreshes run in 0 forks.
-                    _update_git_stat_meta!(g, true; git_info=git_info)
+                failed_paths = String[rel for (rel, fe) in g.files if fe.error !== nothing]
+                if isempty(status_lines) && isempty(g.untracked) && isempty(failed_paths)
+                    # Repository is 100% clean and error-free! Record stat stamps so subsequent refreshes run in 0 forks.
+                    _update_git_stat_meta!(g, true; git_info=git_info, verified_at=t0)
                     g.last = Dict{String,Any}(
                         "checked" => length(g.files), "hashed" => 0, "reparsed" => 0,
                         "reparsed_paths" => String[], "removed" => 0, "seconds" => time() - t0,
@@ -924,9 +926,15 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                     end
                     g.untracked = current_untracked
 
+                    # Always reparse previously failed entries (even if clean/unchanged on disk)
+                    removed_set = isempty(removed_paths) ? nothing : Set{String}(removed_paths)
+                    for fp in failed_paths
+                        (removed_set === nothing || !(fp in removed_set)) && push!(dirty_paths, fp)
+                    end
+
                     if isempty(dirty_paths) && isempty(removed_paths)
                         # Modified files exist, but none are source files!
-                        _update_git_stat_meta!(g, false; git_info=git_info)
+                        _update_git_stat_meta!(g, false; git_info=git_info, verified_at=t0)
                         g.last = Dict{String,Any}(
                             "checked" => length(g.files), "hashed" => 0, "reparsed" => 0,
                             "reparsed_paths" => String[], "removed" => 0, "seconds" => time() - t0,
@@ -966,7 +974,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                         h = _sha256_hex(text)
 
                         e = get(g.files, rel, nothing)
-                        if e !== nothing && e.sha256 == h
+                        if e !== nothing && e.error === nothing && e.sha256 == h
                             g.files[rel] = _restamp(e, stamp)
                             continue
                         end
@@ -1002,7 +1010,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                     if idx !== nothing && (!isempty(idx_old_entries) || !isempty(idx_new_entries))
                         _patch_inverted_index!(idx, idx_old_entries, idx_new_entries)
                     end
-                    _update_git_stat_meta!(g, false; git_info=git_info)
+                    _update_git_stat_meta!(g, false; git_info=git_info, verified_at=t0)
                     g.last = Dict{String,Any}(
                         "checked" => length(g.files), "hashed" => hashed_count, "reparsed" => length(reparsed_paths),
                         "reparsed_paths" => reparsed_paths, "removed" => removed_count, "seconds" => time() - t0,
@@ -1032,7 +1040,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
         isfile(st) || continue
         stamp = (Float64(st.mtime), Float64(st.size), Float64(st.inode))
         e = get(old, rel, nothing)
-        if e !== nothing && e.stamp == stamp
+        if e !== nothing && e.error === nothing && e.stamp == stamp
             new[rel] = e
             checked += 1
             continue
@@ -1045,7 +1053,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
         end
         hashed += 1
         h = _sha256_hex(text)
-        if e !== nothing && e.sha256 == h
+        if e !== nothing && e.error === nothing && e.sha256 == h
             new[rel] = _restamp(e, stamp)
             continue
         end
@@ -1110,7 +1118,8 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                 push!(current_untracked, np)
             end
             g.untracked = current_untracked
-            _update_git_stat_meta!(g, isempty(status_lines) && isempty(current_untracked); git_info=git_info)
+            has_errors = any(fe -> fe.error !== nothing, values(new))
+            _update_git_stat_meta!(g, isempty(status_lines) && isempty(current_untracked) && !has_errors; git_info=git_info, verified_at=t0)
         else
             untracked = _git_untracked_files(g.root)
             g.untracked = untracked === nothing ? Set{String}() : untracked
@@ -1933,6 +1942,507 @@ function format_impact(res)::String
         end
     end
     return String(take!(io))
+end
+
+# ---------------------------------------------------------------------------
+# Impact-Directed Sniper Verification (Zero Index Schema Change)
+# ---------------------------------------------------------------------------
+
+"""
+    SniperPlan
+
+Impact-directed test selection plan returned by [`Pharos.sniper_tests`](@ref).
+Always fails closed (`mode === :full`) when a change touches critical entrypoints,
+non-Julia runtime files, macros/`eval`/`@overlay`/structs/foreign method extensions,
+unparseable/top-level edits, unmapped source files, or exceeds `max_blast_ratio`.
+"""
+struct SniperPlan
+    mode::Symbol
+    root::String
+    base_ref::String
+    head_ref::String
+    changed_files::Vector{String}
+    changed_symbols::Vector{String}
+    blast_radius_files::Vector{String}
+    selected_julia_tests::Vector{String}
+    selected_rust_targets::Vector{String}
+    all_julia_tests::Vector{String}
+    probes::Vector{String}
+    blast_ratio::Float64
+    escalation_reasons::Vector{String}
+    escalation_checks::Vector{String}
+end
+
+const _SNIPER_E3_RE = r"\b(?:Core\.eval|@eval|@generated|@overlay|include|__init__|ccall|llvmcall)\b|(?:^|\s)export\s+"
+
+function _is_doc_or_ignored_file(rel::String)::Bool
+    low = lowercase(rel)
+    base = basename(low)
+    return endswith(low, ".md") || endswith(low, ".txt") || endswith(low, ".rst") ||
+           base in ("license", "notice", ".gitignore", ".pharosignore", ".gitattributes")
+end
+
+function _read_pkg_entrypoint_rel(root::String)::Union{Nothing, String}
+    proj = joinpath(root, "Project.toml")
+    isfile(proj) || return nothing
+    txt = try read(proj, String) catch; return nothing end
+    m = match(r"(?m)^\s*name\s*=\s*\"([A-Za-z0-9_]+)\"", txt)
+    m === nothing && return nothing
+    return "src/$(m.captures[1]).jl"
+end
+
+function _is_critical_full_file(rel::String, pkg_entrypoint::Union{Nothing, String}=nothing)::Bool
+    base = basename(rel)
+    if base in ("Project.toml", "Manifest.toml", "Cargo.toml", "Cargo.lock", "build.rs")
+        return true
+    end
+    if rel in ("test/runtests.jl", "src/Palette.jl", "src/precompile_workload.jl") ||
+       (pkg_entrypoint !== nothing && rel == pkg_entrypoint)
+        return true
+    end
+    if startswith(rel, "runtime/host/src/") && endswith(rel, ".rs")
+        return true
+    end
+    return !_is_doc_or_ignored_file(rel) && !endswith(rel, ".jl")
+end
+
+function _strip_git_prefix(path::AbstractString, git_prefix::String)::Union{Nothing, String}
+    p = _norm_relpath(String(path))
+    if isempty(git_prefix)
+        return p
+    elseif startswith(p, git_prefix)
+        return p[ncodeunits(git_prefix)+1:end]
+    else
+        return nothing
+    end
+end
+
+function _parse_git_diff_hunks(diff_text::String, git_prefix::String)
+    files = String[]
+    deleted = String[]
+    hunks = Dict{String, Vector{Tuple{Int, Int, Vector{String}}}}()
+    parse_ok = true
+    cur_file = nothing
+    cur_old_path = nothing
+    cur_fallback_b = nothing
+    in_hunk = false
+    cur_start = 1
+    cur_stop = 1
+    cur_lines = String[]
+
+    @inline function _record_file!(rel::Union{Nothing, String})
+        rel === nothing && return nothing
+        !(rel in files) && push!(files, rel)
+        return rel
+    end
+
+    function _flush_section!()
+        if in_hunk && cur_file !== nothing
+            vec = get!(hunks, cur_file) do
+                Tuple{Int, Int, Vector{String}}[]
+            end
+            push!(vec, (cur_start, cur_stop, cur_lines))
+        end
+        in_hunk = false
+        cur_lines = String[]
+    end
+
+    for raw_line in eachsplit(diff_text, '\n'; keepempty=true)
+        if startswith(raw_line, "diff --git ")
+            _flush_section!()
+            if cur_file === nothing && cur_fallback_b !== nothing
+                _record_file!(_strip_git_prefix(cur_fallback_b, git_prefix))
+            end
+            cur_file = nothing
+            cur_old_path = nothing
+            m = match(r"^diff --git a/.+ b/(.+)$", raw_line)
+            cur_fallback_b = m === nothing ? nothing : String(m.captures[1])
+            m === nothing && (parse_ok = false)
+        elseif startswith(raw_line, "--- ") && !in_hunk
+            p = rstrip(raw_line[5:end], '\t')
+            if p != "/dev/null"
+                cur_old_path = startswith(p, "a/") ? String(p[3:end]) : String(p)
+            end
+        elseif startswith(raw_line, "+++ ") && !in_hunk
+            p = rstrip(raw_line[5:end], '\t')
+            if p == "/dev/null"
+                if cur_old_path !== nothing
+                    rel = _record_file!(_strip_git_prefix(cur_old_path, git_prefix))
+                    cur_file = rel
+                    rel !== nothing && !(rel in deleted) && push!(deleted, rel)
+                else
+                    parse_ok = false
+                end
+            else
+                new_p = startswith(p, "b/") ? String(p[3:end]) : String(p)
+                cur_file = _record_file!(_strip_git_prefix(new_p, git_prefix))
+            end
+        elseif startswith(raw_line, "deleted file mode ")
+            if cur_file !== nothing
+                !(cur_file in deleted) && push!(deleted, cur_file)
+            elseif cur_old_path !== nothing
+                rel = _record_file!(_strip_git_prefix(cur_old_path, git_prefix))
+                cur_file = rel
+                rel !== nothing && !(rel in deleted) && push!(deleted, rel)
+            elseif cur_fallback_b !== nothing
+                rel = _record_file!(_strip_git_prefix(cur_fallback_b, git_prefix))
+                cur_file = rel
+                rel !== nothing && !(rel in deleted) && push!(deleted, rel)
+            end
+        elseif startswith(raw_line, "Binary files ") || startswith(raw_line, "GIT binary patch")
+            parse_ok = false
+        elseif startswith(raw_line, "@@ ")
+            _flush_section!()
+            if cur_file === nothing && cur_fallback_b !== nothing
+                cur_file = _record_file!(_strip_git_prefix(cur_fallback_b, git_prefix))
+            end
+            m = match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", raw_line)
+            if m === nothing
+                parse_ok = false
+            else
+                s_new = parse(Int, m.captures[1])
+                c_new = m.captures[2] === nothing ? 1 : parse(Int, m.captures[2])
+                cur_start = max(1, s_new)
+                cur_stop = c_new == 0 ? max(1, s_new) : (s_new + c_new - 1)
+                in_hunk = true
+                cur_lines = String[]
+            end
+        elseif in_hunk && !isempty(raw_line) && (raw_line[1] == '+' || raw_line[1] == '-')
+            push!(cur_lines, raw_line[2:end])
+        end
+    end
+    _flush_section!()
+    if cur_file === nothing && cur_fallback_b !== nothing
+        _record_file!(_strip_git_prefix(cur_fallback_b, git_prefix))
+    end
+    return (ok=parse_ok, files=files, deleted=deleted, hunks=hunks)
+end
+
+function _git_sniper_diff(r::String, base_ref::String, head_ref::String, git_prefix::String, reasons::Vector{String})
+    cmd_anc = head_ref == "WORKTREE" ?
+        `git -C $r merge-base --is-ancestor $base_ref HEAD` :
+        `git -C $r merge-base --is-ancestor $base_ref $head_ref`
+    anc_ok = try success(pipeline(cmd_anc, stdout=devnull, stderr=devnull)) catch; false end
+    if !anc_ok
+        push!(reasons, "E1_base_not_ancestor:$(base_ref)")
+        return (files=String[], deleted=String[], hunks=Dict{String, Vector{Tuple{Int, Int, Vector{String}}}}())
+    end
+    cmd_diff = head_ref == "WORKTREE" ?
+        `git -C $r -c core.quotepath=false diff -U0 --no-renames $base_ref` :
+        `git -C $r -c core.quotepath=false diff -U0 --no-renames $base_ref..$head_ref`
+    diff_out = try
+        read(pipeline(cmd_diff, stderr=devnull), String)
+    catch
+        push!(reasons, "E1_git_diff_failed:$(base_ref)..$(head_ref)")
+        return (files=String[], deleted=String[], hunks=Dict{String, Vector{Tuple{Int, Int, Vector{String}}}}())
+    end
+    parsed = _parse_git_diff_hunks(diff_out, git_prefix)
+    parsed.ok || push!(reasons, "E5_unparseable_diff")
+    files = copy(parsed.files)
+    if head_ref == "WORKTREE"
+        st = _git_status_uall(r)
+        if st !== nothing
+            for line in eachsplit(st, '\n'; keepempty=false)
+                length(line) >= 4 && startswith(line[1:2], "??") || continue
+                rp = _strip_git_prefix(strip(line[3:end]), git_prefix)
+                rp === nothing && continue
+                startswith(rp, ".palette/") && continue
+                !(rp in files) && push!(files, rp)
+            end
+        end
+    end
+    return (files=sort!(unique!(files)), deleted=parsed.deleted, hunks=parsed.hunks)
+end
+
+function _resolve_include_rel(from_file::String, inc::String)::String
+    dir = dirname(from_file)
+    joined = isempty(dir) ? inc : joinpath(dir, inc)
+    parts = String[]
+    for seg in eachsplit(replace(joined, '\\' => '/'), '/'; keepempty=false)
+        seg == "." && continue
+        if seg == ".." && !isempty(parts) && parts[end] != ".."
+            pop!(parts)
+        else
+            push!(parts, String(seg))
+        end
+    end
+    return join(parts, "/")
+end
+
+function _rust_targets_for_files(files::Vector{String})::Vector{String}
+    targets = Set{String}()
+    for rel in files
+        endswith(rel, ".rs") || continue
+        if startswith(rel, "runtime/host/")
+            push!(targets, "cargo test --manifest-path runtime/host/Cargo.toml")
+        elseif occursin("/tests/", "/" * rel)
+            stem = first(splitext(basename(rel)))
+            push!(targets, "cargo test --test " * stem)
+        else
+            stem = first(splitext(basename(rel)))
+            push!(targets, "cargo test --lib " * stem)
+        end
+    end
+    return sort!(collect(targets))
+end
+
+function _check_sniper_def_guards!(d::Definition, reasons::Vector{String})
+    if d.kind in (:macro, :module, :abstract, :primitive)
+        push!(reasons, "E3_definition_kind:$(d.kind):$(d.name)")
+    elseif d.kind === :struct
+        push!(reasons, "E4_struct_layout:$(d.name)")
+    elseif occursin('.', d.name)
+        push!(reasons, "E4_foreign_method_extension:$(d.name)")
+    end
+end
+
+function _map_sniper_hunks!(
+    g::CodeGraph,
+    rel::String,
+    file_hunks::Union{Nothing, Vector{Tuple{Int, Int, Vector{String}}}},
+    changed_syms::Set{String},
+    reasons::Vector{String},
+)
+    fe = get(g.files, rel, nothing)
+    if fe === nothing
+        push!(reasons, "E5_unindexed_file:" * rel)
+        return
+    end
+    if fe.error !== nothing
+        push!(reasons, "E5_parse_error:" * rel)
+        return
+    end
+    if file_hunks !== nothing
+        for (_, _, lines) in file_hunks
+            for ln in lines
+                stripped = lstrip(ln)
+                startswith(stripped, '#') && continue
+                if occursin(_SNIPER_E3_RE, stripped)
+                    push!(reasons, "E3_macro_eval_overlay:" * rel)
+                    break
+                end
+            end
+        end
+    end
+    startswith(rel, "test/") && return
+
+    defs = sort(fe.definitions; by=d -> d.line)
+    if isempty(defs)
+        push!(reasons, "E5_top_level_edit:" * rel)
+        return
+    end
+    if file_hunks === nothing
+        for d in defs
+            push!(changed_syms, d.name)
+            _check_sniper_def_guards!(d, reasons)
+        end
+        return
+    end
+    for (h_start, h_stop, _) in file_hunks
+        if h_start < defs[1].line
+            push!(reasons, "E5_top_level_edit:" * rel)
+            continue
+        end
+        matched_any = false
+        for i in eachindex(defs)
+            d = defs[i]
+            span_end = i < length(defs) ? defs[i + 1].line - 1 : typemax(Int)
+            if !(h_stop < d.line || h_start > span_end)
+                matched_any = true
+                push!(changed_syms, d.name)
+                _check_sniper_def_guards!(d, reasons)
+            end
+        end
+        matched_any || push!(reasons, "E5_top_level_edit:" * rel)
+    end
+end
+
+"""
+    sniper_tests(root=default; base_ref=nothing, head_ref="HEAD", changed_files=nothing,
+                 max_depth=4, max_blast_ratio=0.40, probe_dir=get(ENV, "PALETTE_PROBE_DIR", nothing)) -> SniperPlan
+    sniper_tests(g::CodeGraph; ...) -> SniperPlan
+
+Compute a fail-closed impact-directed verification plan (`mode === :sniper` or `:full`)
+by mapping git diff hunks (or explicit `changed_files`) through `Pharos.impact`,
+`Pharos.references`, and reverse `include` edges to affected `test/**/*.jl` files.
+"""
+function sniper_tests(
+    g::CodeGraph;
+    base_ref::Union{Nothing, AbstractString}=nothing,
+    head_ref::AbstractString="HEAD",
+    changed_files::Union{Nothing, AbstractVector{<:AbstractString}}=nothing,
+    max_depth::Int=4,
+    max_blast_ratio::Real=0.40,
+    probe_dir::Union{Nothing, AbstractString}=get(ENV, "PALETTE_PROBE_DIR", nothing),
+)::SniperPlan
+    max_depth >= 1 || throw(ArgumentError("max_depth must be >= 1, got $(max_depth)"))
+    0.0 < Float64(max_blast_ratio) <= 1.0 ||
+        throw(ArgumentError("max_blast_ratio must lie in (0, 1], got $(max_blast_ratio)"))
+
+    r = g.root
+    h_ref = String(head_ref)
+    b_ref = base_ref === nothing ? "" : String(base_ref)
+    reasons = String[]
+
+    occursin(r"^v\d+\.\d+\.\d+", h_ref) && push!(reasons, "E7_release_tag:" * h_ref)
+
+    git_info = _resolve_git_dirs(r)
+    git_prefix = git_info === nothing ? "" : _git_prefix(r; git_info=git_info)
+
+    diff_hunks = Dict{String, Vector{Tuple{Int, Int, Vector{String}}}}()
+    deleted_files = String[]
+    cfiles = String[]
+    if changed_files !== nothing
+        cfiles = sort!(unique!(String[_norm_relpath(String(p)) for p in changed_files]))
+        if base_ref !== nothing && !isempty(strip(b_ref))
+            dres = _git_sniper_diff(r, b_ref, h_ref, git_prefix, reasons)
+            diff_hunks = dres.hunks
+            deleted_files = dres.deleted
+        end
+    elseif base_ref === nothing || isempty(strip(b_ref))
+        push!(reasons, "E1_missing_base_ref")
+    else
+        dres = _git_sniper_diff(r, b_ref, h_ref, git_prefix, reasons)
+        cfiles = dres.files
+        deleted_files = dres.deleted
+        diff_hunks = dres.hunks
+    end
+
+    for df in deleted_files
+        _is_doc_or_ignored_file(df) || push!(reasons, "E5_deleted_file:" * df)
+    end
+    pkg_entrypoint = _read_pkg_entrypoint_rel(r)
+    for rel in cfiles
+        _is_critical_full_file(rel, pkg_entrypoint) && push!(reasons, "E2_critical_or_non_julia_file:" * rel)
+    end
+
+    all_tests = sort!(String[
+        _norm_relpath(rel) for rel in keys(g.files)
+        if startswith(_norm_relpath(rel), "test/") && endswith(rel, ".jl") && _norm_relpath(rel) != "test/runtests.jl"
+    ])
+
+    changed_syms = Set{String}()
+    direct_tests = Set{String}()
+    non_test_sources = String[]
+    changed_jl = Set{String}()
+
+    for rel in cfiles
+        _is_doc_or_ignored_file(rel) && continue
+        endswith(rel, ".jl") || continue
+        push!(changed_jl, rel)
+        if startswith(rel, "test/") && rel != "test/runtests.jl"
+            push!(direct_tests, rel)
+        elseif !startswith(rel, "test/")
+            push!(non_test_sources, rel)
+        end
+        _map_sniper_hunks!(g, rel, get(diff_hunks, rel, nothing), changed_syms, reasons)
+    end
+
+    blast_files = Set{String}(changed_jl)
+    for sym in sort!(collect(changed_syms))
+        imp = impact(g, sym; max_depth=max_depth, all=true, timeout_s=10.0)
+        imp.timed_out && push!(reasons, "E5_impact_timeout:" * sym)
+        imp.truncated && push!(reasons, "E5_impact_truncated:" * sym)
+        for af in imp.affected_files
+            push!(blast_files, _norm_relpath(af))
+        end
+        for rf in references(g, sym; match=:exact)
+            push!(blast_files, _norm_relpath(rf.file))
+        end
+    end
+
+    # Reverse include closure (e.g., src/sub.jl included by src/Main.jl or test/runner.jl)
+    # Skip test/*.jl -> test/runtests.jl driver edges so sniper stays surgical when only a wave file is impacted.
+    rev_inc = Dict{String, Vector{String}}()
+    for (p, fe) in g.files
+        np = _norm_relpath(p)
+        for inc in fe.includes
+            target = _resolve_include_rel(np, inc)
+            (np == "test/runtests.jl" && startswith(target, "test/")) && continue
+            push!(get!(rev_inc, target, String[]), np)
+        end
+    end
+    q_inc = collect(blast_files)
+    while !isempty(q_inc)
+        cur = pop!(q_inc)
+        for parent in get(rev_inc, cur, String[])
+            if !(parent in blast_files)
+                push!(blast_files, parent)
+                push!(q_inc, parent)
+            end
+        end
+    end
+
+    if "test/runtests.jl" in blast_files
+        push!(reasons, "E5_inline_runtests_impacted")
+    end
+
+    sniper_tests_list = sort!(collect(union(
+        direct_tests,
+        Set{String}(p for p in blast_files if startswith(p, "test/") && endswith(p, ".jl") && p != "test/runtests.jl"),
+    )))
+
+    if !isempty(non_test_sources) && isempty(sniper_tests_list)
+        push!(reasons, "E6_zero_mapped_tests")
+    end
+    blast_ratio = isempty(all_tests) ?
+        (isempty(sniper_tests_list) ? 0.0 : 1.0) :
+        length(sniper_tests_list) / length(all_tests)
+    if !isempty(all_tests) && blast_ratio > Float64(max_blast_ratio)
+        push!(reasons, "E6_blast_ratio_exceeded:$(round(blast_ratio; digits=3))>$(max_blast_ratio)")
+    end
+
+    unique!(reasons)
+    mode = isempty(reasons) ? :sniper : :full
+    selected_julia = mode === :full ? copy(all_tests) : sniper_tests_list
+    rust_targets = _rust_targets_for_files(cfiles)
+    probes = if probe_dir !== nothing && isdir(String(probe_dir))
+        pdir = String(probe_dir)
+        sort!(String[joinpath(pdir, f) for f in readdir(pdir) if endswith(f, ".jl")])
+    else
+        String[]
+    end
+
+    has_e(pref) = any(x -> startswith(x, pref), reasons)
+    checks = String[
+        "E1_base=$(has_e("E1_") ? "escalated" : "pass")",
+        "E2_deps_critical=$(has_e("E2_") ? "escalated" : "pass")",
+        "E3_macro_eval_overlay=$(has_e("E3_") ? "escalated" : "pass")",
+        "E4_struct_or_foreign=$(has_e("E4_") ? "escalated" : "pass")",
+        "E5_parse_toplevel_timeout=$(has_e("E5_") ? "escalated" : "pass")",
+        "E6_blast_ratio=$(has_e("E6_") ? "escalated" : "pass")",
+        "E7_release_tag=$(has_e("E7_") ? "escalated" : "pass")",
+    ]
+
+    return SniperPlan(
+        mode,
+        r,
+        b_ref,
+        h_ref,
+        cfiles,
+        sort!(collect(changed_syms)),
+        sort!(collect(blast_files)),
+        selected_julia,
+        rust_targets,
+        all_tests,
+        probes,
+        blast_ratio,
+        reasons,
+        checks,
+    )
+end
+
+function sniper_tests(
+    root::AbstractString=_default_summary_root();
+    base_ref::Union{Nothing, AbstractString}=nothing,
+    head_ref::AbstractString="HEAD",
+    changed_files::Union{Nothing, AbstractVector{<:AbstractString}}=nothing,
+    max_depth::Int=4,
+    max_blast_ratio::Real=0.40,
+    probe_dir::Union{Nothing, AbstractString}=get(ENV, "PALETTE_PROBE_DIR", nothing),
+)::SniperPlan
+    g = codegraph(String(root); use_cache=true)
+    return sniper_tests(g; base_ref, head_ref, changed_files, max_depth, max_blast_ratio, probe_dir)
 end
 
 """

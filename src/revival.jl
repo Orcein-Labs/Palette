@@ -2130,6 +2130,21 @@ function materialize_revival!(; revival_summary::Union{Nothing, Symbol, Abstract
     return _revive_from_manifest!(m, :eager, eff_summary, t0)
 end
 
+function _remap_stale_palette_project(p::AbstractString)
+    s = String(p)
+    isempty(s) && return s
+    pkg_dir = pkgdir(@__MODULE__)
+    pkg_dir === nothing && return s
+    cur_proj = joinpath(pkg_dir, "Project.toml")
+    isfile(cur_proj) || return s
+    norm_s = replace(s, '\\' => '/')
+    norm_cur = replace(cur_proj, '\\' => '/')
+    if occursin(r"/palette/versions/[^/]+/Project\.toml$", norm_s) && norm_s != norm_cur
+        return cur_proj
+    end
+    return s
+end
+
 function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summary::Symbol=:full, t0::UInt64=time_ns())
     state = get_kernel_state()
     mod = state.eval_module
@@ -2142,9 +2157,11 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summ
     initial_blas = get(INITIAL_ENV[], "PALETTE_BLAS_THREADS", "")
     # The environment turn code set up: where packages load from, and where it works.
     # Only what this kernel can see; the rest is named in the report.
-    empty!(LOAD_PATH); append!(LOAD_PATH, filter(!unseen_path, String.(m["load_path"])))
+    saved_load_path = String[_remap_stale_palette_project(x) for x in String.(m["load_path"])]
+    saved_active_project = _remap_stale_palette_project(String(m["active_project"]))
+    empty!(LOAD_PATH); append!(LOAD_PATH, filter(!unseen_path, saved_load_path))
     isempty(package_environment) || package_environment in LOAD_PATH || push!(LOAD_PATH, package_environment)
-    isempty(m["active_project"]) || unseen_path(m["active_project"]) || (Base.ACTIVE_PROJECT[] = m["active_project"])
+    isempty(saved_active_project) || unseen_path(saved_active_project) || (Base.ACTIVE_PROJECT[] = saved_active_project)
     isdir(m["cwd"]) && cd(m["cwd"])
     for (k, v) in m["env"]; ENV[k] = v; end
     for k in m["env_removed"]; delete!(ENV, k); end
@@ -2703,7 +2720,7 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     isempty(ephem) || push!(lines, short_list("ephemeral (RAM-only, skipped by design)", ephem))
     isempty(dropped_procs) || push!(lines, short_list("auto-dropped completed processes", dropped_procs))
     isempty(bindings) && isempty(dropped_procs) && push!(lines, "  (the previous kernel had no bindings)")
-    unseen = filter(unseen_path, unique!([String(m["active_project"]); String.(m["load_path"])]))
+    unseen = filter(unseen_path, unique!([_remap_stale_palette_project(String(m["active_project"])); [_remap_stale_palette_project(x) for x in String.(m["load_path"])]]))
     isempty(unseen) || push!(lines, "  The saved active project or LOAD_PATH named " * join(("`$p`" for p in unseen), ", ") *
                                     ", which is not visible to this kernel (a new runtime generation or a removed checkout); " *
                                     "the kernel keeps its own project.")
