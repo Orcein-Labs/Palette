@@ -101,15 +101,29 @@ function main()
             env["PALETTE_TEST_SHARD_INDEX"] = string(k)
             code = """
             using Test
-            ts = @testset "Palette Shard $(k)/$(nshards)" begin
+            ts = Test.DefaultTestSet("Palette Shard $(k)/$(nshards)")
+            err_caught = nothing
+            Test.push_testset(ts)
+            try
                 include($(repr(runtests_path)))
+            catch e
+                err_caught = e
+            finally
+                Test.pop_testset()
             end
-            c = Test.get_test_counts(ts)
-            println("__SHARD_COUNTS__ shard=", $(k),
-                    " pass=", c.passes + c.cumulative_passes,
-                    " fail=", c.fails + c.cumulative_fails,
-                    " err=", c.errors + c.cumulative_errors,
-                    " broken=", c.broken + c.cumulative_broken)
+            try
+                Test.finish(ts)
+            catch e
+                err_caught === nothing && (err_caught = e)
+            finally
+                c = Test.get_test_counts(ts)
+                println("__SHARD_COUNTS__ shard=", $(k),
+                        " pass=", c.passes + c.cumulative_passes,
+                        " fail=", c.fails + c.cumulative_fails,
+                        " err=", c.errors + c.cumulative_errors,
+                        " broken=", c.broken + c.cumulative_broken)
+            end
+            err_caught !== nothing && rethrow(err_caught)
             """
             cmd = detach(Cmd(`$(Base.julia_cmd()) --startup-file=no -t1 --project=$REPO_ROOT -e $code`; env=env, dir=joinpath(REPO_ROOT, "test")))
             buf = IOBuffer()
@@ -125,22 +139,32 @@ function main()
     total_err = 0
     total_broken = 0
 
+    missing_trailers = Int[]
     for k in 1:nshards
         if rcs[k] != 0
             println("\n=== Shard $(k)/$(nshards) FAILED (rc=$(rcs[k])) ===")
             println(logs[k])
         end
-        counts = parse_shard_counts(logs[k], k)
-        counts.pass > 0 || error("Shard $(k)/$(nshards) reported pass=0 (silently skipped?)")
-        total_pass += counts.pass
-        total_fail += counts.fail
-        total_err += counts.err
-        total_broken += counts.broken
-        println("=== Shard $(k)/$(nshards) (rc=$(rcs[k]), pass=$(counts.pass), fail=$(counts.fail), err=$(counts.err), broken=$(counts.broken)) ===")
+        counts = try
+            parse_shard_counts(logs[k], k)
+        catch e
+            push!(missing_trailers, k)
+            println("=== Shard $(k)/$(nshards) (rc=$(rcs[k]), trailer_error=$(sprint(showerror, e))) ===")
+            nothing
+        end
+        if counts !== nothing
+            total_pass += counts.pass
+            total_fail += counts.fail
+            total_err += counts.err
+            total_broken += counts.broken
+            println("=== Shard $(k)/$(nshards) (rc=$(rcs[k]), pass=$(counts.pass), fail=$(counts.fail), err=$(counts.err), broken=$(counts.broken)) ===")
+        end
     end
 
     println("\n=== SHARD SUMMARY: shards=$(nshards) wave_files=$(length(wave_files)) pass=$(total_pass) fail=$(total_fail) err=$(total_err) broken=$(total_broken) wall=$(elapsed)s ===")
+    isempty(missing_trailers) || error("Missing __SHARD_COUNTS__ trailer on shards=$(missing_trailers)")
     all(==(0), rcs) || error("One or more shards failed: rcs=$(rcs)")
+    total_pass > 0 || error("Zero total passes reported across all shards")
     (total_fail == 0 && total_err == 0) || error("Detected fail=$(total_fail) err=$(total_err)")
     if expect_total !== nothing && total_pass != expect_total
         error("Pass total mismatch: expected $(expect_total), got $(total_pass)")

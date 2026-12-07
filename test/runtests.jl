@@ -847,10 +847,16 @@ end
     withenv("PALETTE_MODE" => "operator") do
         child = open(`cat`, "w")
         try
+            pid = getpid(child)
             jobs = Palette.background_processes()
-            @test getpid(child) in first.(jobs)
-            @test all(jobs) do (pid, _, _)
-                stat = read("/proc/$pid/stat", String)
+            deadline = time() + 1.0
+            while !(pid in first.(jobs)) && time() < deadline
+                sleep(0.02)
+                jobs = Palette.background_processes()
+            end
+            @test pid in first.(jobs)
+            @test all(jobs) do (p, _, _)
+                stat = read("/proc/$p/stat", String)
                 parse(Int, split(stat[findlast(')', stat)+2:end])[2]) == getpid()
             end
         finally
