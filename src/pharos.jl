@@ -7,7 +7,7 @@ export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs,
        fields, callgraph, impact, codegraph, format_impact, find_callers_across, dupes,
        selftest_security, oss_hygiene_scan, SniperPlan, sniper_tests, Reference, StructFieldInfo, DEFAULT_EXCLUDE
 
-const INDEX_CACHE_FORMAT = 4
+const INDEX_CACHE_FORMAT = 5
 
 const DEFAULT_EXCLUDE = String[".git", "depot", ".local"]
 
@@ -83,7 +83,7 @@ Per-file parsed metadata stored in `CodeGraph.files[relpath]`:
 - `path::String`: relative path from `CodeGraph.root` (using `/` separators).
 - `language::Symbol`: `:julia`, `:python`, `:rust`, or `:wgsl`.
 - `sha256::String`: hex SHA-256 of the indexed file bytes.
-- `stamp::NTuple{3,Float64}`: `(mtime, size, inode)` used to skip unchanged files on `refresh!`.
+- `stamp::NTuple{4,Float64}`: `(mtime, size, inode, ctime)` used to skip unchanged files on `refresh!`.
 - `approximate::Bool`: `false` for AST-parsed files (Julia, Python `ast`), `true` for line/regex scanners.
 - `definitions::Vector{Definition}`: extracted modules, structs, abstract/primitive types, functions, macros, constants.
 - `calls::Vector{Call}`: extracted call sites (`caller`, `callee`, `line`).
@@ -97,7 +97,7 @@ struct FileEntry
     path::String
     language::Symbol
     sha256::String
-    stamp::NTuple{3,Float64}
+    stamp::NTuple{4,Float64}
     approximate::Bool
     definitions::Vector{Definition}
     calls::Vector{Call}
@@ -419,35 +419,58 @@ function _update_git_stat_meta!(g::CodeGraph, clean_verified::Bool; git_info=_re
     return meta
 end
 
-function _stat_clean_check(g::CodeGraph, meta::_GitStatMeta, t0::Float64; git_info)::Bool
-    meta.clean_verified || return false
-    isempty(g.untracked) || return false
-    length(g.files) <= 2_000 || return false
-    haskey(g.dirs, "__overflow__") && return false
+function _stat_clean_check_flagged(g::CodeGraph, meta::Union{Nothing, _GitStatMeta}, t0::Float64; git_info)::Tuple{Bool, Vector{String}}
     racy_cutoff = t0 - 0.02
-    idx_stamp = _path_mtime_size(joinpath(meta.git_dir, "index"))
-    (idx_stamp[1] >= 0.0 && idx_stamp == meta.index_stamp && idx_stamp[1] < racy_cutoff && idx_stamp[2] < racy_cutoff) || return false
-    ig_now = _git_ignore_stamps(g.root, git_info)
-    ig_now == meta.ignore_stamps || return false
-    for s in ig_now
-        s[1] >= 0.0 && (s[1] >= racy_cutoff || s[2] >= racy_cutoff) && return false
+    clean_ok = meta !== nothing && meta.clean_verified && isempty(g.untracked) &&
+               length(g.files) <= 2_000 && !haskey(g.dirs, "__overflow__")
+    if clean_ok
+        idx_stamp = _path_mtime_size(joinpath(meta.git_dir, "index"))
+        clean_ok = (idx_stamp[1] >= 0.0 && idx_stamp == meta.index_stamp &&
+                    idx_stamp[1] < racy_cutoff && idx_stamp[2] < racy_cutoff)
     end
-    for (rel_d, old_mtime) in g.dirs
-        abs_d = isempty(rel_d) ? g.root : joinpath(g.root, rel_d)
-        st_d = lstat(abs_d)
-        isdir(st_d) || return false
-        m = Float64(st_d.mtime)
-        (m == old_mtime && m < racy_cutoff) || return false
+    if clean_ok
+        ig_now = _git_ignore_stamps(g.root, git_info)
+        clean_ok = (ig_now == meta.ignore_stamps) &&
+                   !any(s -> s[1] >= 0.0 && (s[1] >= racy_cutoff || s[2] >= racy_cutoff), ig_now)
     end
-    for (rel, fe) in g.files
-        fe.error === nothing || return false
-        st_f = lstat(joinpath(g.root, rel))
-        isfile(st_f) || return false
-        stamp = (Float64(st_f.mtime), Float64(st_f.size), Float64(st_f.inode))
-        c = Float64(st_f.ctime)
-        (stamp == fe.stamp && stamp[1] < racy_cutoff && c < racy_cutoff && c < meta.verified_at) || return false
+    if clean_ok
+        for (rel_d, old_mtime) in g.dirs
+            abs_d = isempty(rel_d) ? g.root : joinpath(g.root, rel_d)
+            st_d = lstat(abs_d)
+            if !isdir(st_d) || Float64(st_d.mtime) != old_mtime || Float64(st_d.mtime) >= racy_cutoff
+                clean_ok = false
+                break
+            end
+        end
     end
-    return true
+
+    flagged = String[]
+    if length(g.files) <= 2_000
+        verified_at = meta === nothing ? -Inf : meta.verified_at
+        for (rel, fe) in g.files
+            if fe.error !== nothing
+                push!(flagged, rel)
+                continue
+            end
+            st_f = lstat(joinpath(g.root, rel))
+            if !isfile(st_f)
+                push!(flagged, rel)
+                continue
+            end
+            stamp = (Float64(st_f.mtime), Float64(st_f.size), Float64(st_f.inode), Float64(st_f.ctime))
+            c = stamp[4]
+            if !(stamp == fe.stamp && stamp[1] < racy_cutoff && c < racy_cutoff && (meta === nothing || c < verified_at))
+                push!(flagged, rel)
+            end
+        end
+    elseif !clean_ok
+        return (false, flagged)
+    end
+    return (clean_ok && isempty(flagged), flagged)
+end
+
+function _stat_clean_check(g::CodeGraph, meta::_GitStatMeta, t0::Float64; git_info)::Bool
+    return _stat_clean_check_flagged(g, meta, t0; git_info=git_info)[1]
 end
 
 function _git_untracked_files(root::AbstractString)
@@ -749,7 +772,7 @@ function _walk!(out::Vector{String}, dir::String, rel::String,
     return out
 end
 
-_restamp(e::FileEntry, s::NTuple{3,Float64}) =
+_restamp(e::FileEntry, s::NTuple{4,Float64}) =
     FileEntry(e.path, e.language, e.sha256, s, e.approximate, e.definitions, e.calls, e.references, e.includes, e.imports, e.struct_fields, e.error)
 
 "Build a graph over the source files under root (or a single file path, or explicit relative `files`)."
@@ -846,7 +869,9 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
         head = _git_head(g.root; git_info=git_info)
         if !isempty(head) && head == g.git_head
             meta = get(_GIT_STAT_CACHE, g, nothing)
-            if git_info !== nothing && meta !== nothing && _stat_clean_check(g, meta, t0; git_info=git_info)
+            clean_ok, stat_flagged = git_info !== nothing ?
+                _stat_clean_check_flagged(g, meta, t0; git_info=git_info) : (false, String[])
+            if meta !== nothing && clean_ok
                 g.last = Dict{String,Any}(
                     "checked" => length(g.files), "hashed" => 0, "reparsed" => 0,
                     "reparsed_paths" => String[], "removed" => 0, "seconds" => time() - t0,
@@ -861,7 +886,9 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                 status_lines = [l for l in raw_lines if length(l) >= 4 &&
                     !let rp = strip(l[3:end]); startswith(rp, ".palette/") || rp == ".palette" end]
                 failed_paths = String[rel for (rel, fe) in g.files if fe.error !== nothing]
-                if isempty(status_lines) && isempty(g.untracked) && isempty(failed_paths)
+                must_reparse = isempty(stat_flagged) ? failed_paths :
+                    (isempty(failed_paths) ? stat_flagged : unique!(vcat(failed_paths, stat_flagged)))
+                if isempty(status_lines) && isempty(g.untracked) && isempty(must_reparse)
                     # Repository is 100% clean and error-free! Record stat stamps so subsequent refreshes run in 0 forks.
                     _update_git_stat_meta!(g, true; git_info=git_info, verified_at=t0)
                     g.last = Dict{String,Any}(
@@ -926,9 +953,9 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                     end
                     g.untracked = current_untracked
 
-                    # Always reparse previously failed entries (even if clean/unchanged on disk)
+                    # Always reparse previously failed or stat-flagged entries (even if git status missed same-second ctime)
                     removed_set = isempty(removed_paths) ? nothing : Set{String}(removed_paths)
-                    for fp in failed_paths
+                    for fp in must_reparse
                         (removed_set === nothing || !(fp in removed_set)) && push!(dirty_paths, fp)
                     end
 
@@ -959,7 +986,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
 
                     # Reparse dirty paths
                     reparsed_paths = String[]
-                    py_pending = Tuple{String,String,String,NTuple{3,Float64},String}[]
+                    py_pending = Tuple{String,String,String,NTuple{4,Float64},String}[]
                     hashed_count = 0
 
                     for rel in unique(dirty_paths)
@@ -968,7 +995,7 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                         abs = joinpath(g.root, rel)
                         st = lstat(abs)
                         isfile(st) || continue
-                        stamp = (Float64(st.mtime), Float64(st.size), Float64(st.inode))
+                        stamp = (Float64(st.mtime), Float64(st.size), Float64(st.inode), Float64(st.ctime))
                         text = try read(abs, String) catch e; _rethrow_fatal(e); continue end
                         hashed_count += 1
                         h = _sha256_hex(text)
@@ -1031,14 +1058,14 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
     checked = 0
     hashed = 0
     reparsed = String[]
-    pending = Tuple{String,String,String,NTuple{3,Float64},String}[]
+    pending = Tuple{String,String,String,NTuple{4,Float64},String}[]
     for rel in rels
         lang = _language(rel)
         lang === nothing && continue
         abs = joinpath(g.root, rel)
         st = lstat(abs)
         isfile(st) || continue
-        stamp = (Float64(st.mtime), Float64(st.size), Float64(st.inode))
+        stamp = (Float64(st.mtime), Float64(st.size), Float64(st.inode), Float64(st.ctime))
         e = get(old, rel, nothing)
         if e !== nothing && e.error === nothing && e.stamp == stamp
             new[rel] = e
@@ -1977,6 +2004,7 @@ const _SNIPER_E3_RE = r"\b(?:Core\.eval|@eval|@generated|@overlay|include|__init
 
 function _is_doc_or_ignored_file(rel::String)::Bool
     low = lowercase(rel)
+    (startswith(low, "src/") || startswith(low, "test/")) && return false
     base = basename(low)
     return endswith(low, ".md") || endswith(low, ".txt") || endswith(low, ".rst") ||
            base in ("license", "notice", ".gitignore", ".pharosignore", ".gitattributes")
@@ -2020,7 +2048,7 @@ end
 function _parse_git_diff_hunks(diff_text::String, git_prefix::String)
     files = String[]
     deleted = String[]
-    hunks = Dict{String, Vector{Tuple{Int, Int, Vector{String}}}}()
+    hunks = Dict{String, Vector{Tuple{Int, Int, Int, Vector{String}}}}()
     parse_ok = true
     cur_file = nothing
     cur_old_path = nothing
@@ -2028,6 +2056,7 @@ function _parse_git_diff_hunks(diff_text::String, git_prefix::String)
     in_hunk = false
     cur_start = 1
     cur_stop = 1
+    cur_cnew = 1
     cur_lines = String[]
 
     @inline function _record_file!(rel::Union{Nothing, String})
@@ -2039,9 +2068,9 @@ function _parse_git_diff_hunks(diff_text::String, git_prefix::String)
     function _flush_section!()
         if in_hunk && cur_file !== nothing
             vec = get!(hunks, cur_file) do
-                Tuple{Int, Int, Vector{String}}[]
+                Tuple{Int, Int, Int, Vector{String}}[]
             end
-            push!(vec, (cur_start, cur_stop, cur_lines))
+            push!(vec, (cur_start, cur_stop, cur_cnew, cur_lines))
         end
         in_hunk = false
         cur_lines = String[]
@@ -2104,11 +2133,12 @@ function _parse_git_diff_hunks(diff_text::String, git_prefix::String)
                 c_new = m.captures[2] === nothing ? 1 : parse(Int, m.captures[2])
                 cur_start = max(1, s_new)
                 cur_stop = c_new == 0 ? max(1, s_new) : (s_new + c_new - 1)
+                cur_cnew = c_new
                 in_hunk = true
                 cur_lines = String[]
             end
         elseif in_hunk && !isempty(raw_line) && (raw_line[1] == '+' || raw_line[1] == '-')
-            push!(cur_lines, raw_line[2:end])
+            push!(cur_lines, String(raw_line))
         end
     end
     _flush_section!()
@@ -2118,6 +2148,38 @@ function _parse_git_diff_hunks(diff_text::String, git_prefix::String)
     return (ok=parse_ok, files=files, deleted=deleted, hunks=hunks)
 end
 
+function _git_rev_parse(r::String, ref::String)::String
+    try
+        return String(strip(read(pipeline(`git -C $r rev-parse --verify --quiet $ref`, stderr=devnull), String)))
+    catch
+        return ""
+    end
+end
+
+function _git_dirty_paths(r::String, git_prefix::String)::Union{Nothing, Set{String}}
+    st = _git_status_uall(r)
+    st === nothing && return nothing
+    dirty = Set{String}()
+    for line in eachsplit(st, '\n'; keepempty=false)
+        length(line) >= 4 || continue
+        code = line[1:2]
+        raw_part = strip(line[3:end])
+        if startswith(code, "R") && occursin(" -> ", raw_part)
+            parts = split(raw_part, " -> ")
+            for part in parts[1:min(2, length(parts))]
+                rp = _rel_from_git_status(part, git_prefix)
+                np = rp === nothing ? nothing : _clean_relpath_under_root(r, rp)
+                np !== nothing && !(startswith(np, ".palette/") || np == ".palette") && push!(dirty, _norm_relpath(np))
+            end
+        else
+            rp = _rel_from_git_status(raw_part, git_prefix)
+            np = rp === nothing ? nothing : _clean_relpath_under_root(r, rp)
+            np !== nothing && !(startswith(np, ".palette/") || np == ".palette") && push!(dirty, _norm_relpath(np))
+        end
+    end
+    return dirty
+end
+
 function _git_sniper_diff(r::String, base_ref::String, head_ref::String, git_prefix::String, reasons::Vector{String})
     cmd_anc = head_ref == "WORKTREE" ?
         `git -C $r merge-base --is-ancestor $base_ref HEAD` :
@@ -2125,7 +2187,7 @@ function _git_sniper_diff(r::String, base_ref::String, head_ref::String, git_pre
     anc_ok = try success(pipeline(cmd_anc, stdout=devnull, stderr=devnull)) catch; false end
     if !anc_ok
         push!(reasons, "E1_base_not_ancestor:$(base_ref)")
-        return (files=String[], deleted=String[], hunks=Dict{String, Vector{Tuple{Int, Int, Vector{String}}}}())
+        return (files=String[], deleted=String[], hunks=Dict{String, Vector{Tuple{Int, Int, Int, Vector{String}}}}())
     end
     cmd_diff = head_ref == "WORKTREE" ?
         `git -C $r -c core.quotepath=false diff -U0 --no-renames $base_ref` :
@@ -2134,7 +2196,7 @@ function _git_sniper_diff(r::String, base_ref::String, head_ref::String, git_pre
         read(pipeline(cmd_diff, stderr=devnull), String)
     catch
         push!(reasons, "E1_git_diff_failed:$(base_ref)..$(head_ref)")
-        return (files=String[], deleted=String[], hunks=Dict{String, Vector{Tuple{Int, Int, Vector{String}}}}())
+        return (files=String[], deleted=String[], hunks=Dict{String, Vector{Tuple{Int, Int, Int, Vector{String}}}}())
     end
     parsed = _parse_git_diff_hunks(diff_out, git_prefix)
     parsed.ok || push!(reasons, "E5_unparseable_diff")
@@ -2196,10 +2258,154 @@ function _check_sniper_def_guards!(d::Definition, reasons::Vector{String})
     end
 end
 
+function _strip_julia_def_decorators(s::AbstractString)::String
+    cur = String(strip(s))
+    while (m = match(r"^(?:Base\.)?@(?:inline|noinline|generated|kwdef|propagate_inbounds|inbounds|fastmath)\b\s*(.*)$", cur)) !== nothing
+        cur = String(strip(m.captures[1]))
+    end
+    return cur
+end
+
+function _call_lhs_target_name(lhs)::Tuple{Bool, Union{Nothing, String}}
+    cur = lhs
+    while cur isa Expr && (cur.head === :where || cur.head === :(::))
+        length(cur.args) >= 1 || return (false, nothing)
+        cur = cur.args[1]
+    end
+    (cur isa Expr && cur.head === :call && !isempty(cur.args)) || return (false, nothing)
+    fn = cur.args[1]
+    if fn isa Symbol && Base.isidentifier(fn)
+        return (true, String(fn))
+    elseif fn isa Expr && fn.head === :.
+        parts = String[]
+        while fn isa Expr && fn.head === :. && length(fn.args) == 2
+            rhs = fn.args[2]
+            sym = rhs isa QuoteNode ? rhs.value : rhs
+            (sym isa Symbol && Base.isidentifier(sym)) || return (true, nothing)
+            pushfirst!(parts, String(sym))
+            fn = fn.args[1]
+        end
+        (fn isa Symbol && Base.isidentifier(fn)) || return (true, nothing)
+        pushfirst!(parts, String(fn))
+        return (true, join(parts, "."))
+    end
+    return (true, nothing)
+end
+
+function _extract_deleted_defs!(
+    rem_lines::Vector{String},
+    rel::String,
+    changed_syms::Set{String},
+    reasons::Vector{String},
+)::Tuple{Bool, Bool}
+    had_def = false
+    saw_first_stmt = false
+    started_with_def = false
+    for raw_ln in rem_lines
+        s = String(strip(raw_ln))
+        (isempty(s) || startswith(s, '#')) && continue
+        s_core = _strip_julia_def_decorators(s)
+        isempty(s_core) && continue
+        is_def_ln = false
+        if (m = match(r"^(?:mutable\s+)?struct\s+([A-Za-z_][A-Za-z0-9_!.]*)", s_core)) !== nothing
+            nm = String(m.captures[1])
+            push!(changed_syms, nm)
+            push!(reasons, "E4_struct_layout:" * nm)
+            is_def_ln = true
+        elseif occursin(r"^(?:mutable\s+)?struct\b", s_core)
+            push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+            is_def_ln = true
+        elseif (m = match(r"^macro\s+([A-Za-z_][A-Za-z0-9_!.]*)", s_core)) !== nothing
+            nm = String(m.captures[1])
+            push!(changed_syms, nm)
+            push!(reasons, "E3_definition_kind:macro:" * nm)
+            is_def_ln = true
+        elseif occursin(r"^macro\b", s_core)
+            push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+            is_def_ln = true
+        elseif (m = match(r"^(?:bare)?module\s+([A-Za-z_][A-Za-z0-9_!.]*)", s_core)) !== nothing
+            nm = String(m.captures[1])
+            push!(changed_syms, nm)
+            push!(reasons, "E3_definition_kind:module:" * nm)
+            is_def_ln = true
+        elseif occursin(r"^(?:bare)?module\b", s_core)
+            push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+            is_def_ln = true
+        elseif (m = match(r"^(abstract|primitive)\s+type\s+([A-Za-z_][A-Za-z0-9_!.]*)", s_core)) !== nothing
+            nm = String(m.captures[2])
+            push!(changed_syms, nm)
+            push!(reasons, "E3_definition_kind:$(m.captures[1]):" * nm)
+            is_def_ln = true
+        elseif occursin(r"^(?:abstract|primitive)\s+type\b", s_core)
+            push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+            is_def_ln = true
+        elseif (m = match(r"^function\s+([A-Za-z_][A-Za-z0-9_!.]*)\s*(?:\{[^}]*\})?\s*(?:\(|$|#)", s_core)) !== nothing
+            nm = String(m.captures[1])
+            push!(changed_syms, nm)
+            occursin('.', nm) && push!(reasons, "E4_foreign_method_extension:" * nm)
+            is_def_ln = true
+        elseif occursin(r"^function\b", s_core)
+            push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+            is_def_ln = true
+        elseif (m = match(r"^const\s+(?:global\s+)?([A-Za-z_][A-Za-z0-9_!]*)\s*=", s_core)) !== nothing
+            push!(changed_syms, String(m.captures[1]))
+            is_def_ln = true
+        elseif occursin(r"^const\b", s_core)
+            push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+            is_def_ln = true
+        elseif (m = match(r"^@(?:Base\.)?enum\s+([A-Za-z_][A-Za-z0-9_!]*)(.*)$", s_core)) !== nothing
+            push!(changed_syms, String(m.captures[1]))
+            rest_enum = String(strip(split(m.captures[2], '#'; limit=2)[1]))
+            for tok in eachsplit(rest_enum)
+                t = String(tok)
+                occursin(r"^[A-Za-z_][A-Za-z0-9_!]*$", t) && push!(changed_syms, t)
+            end
+            is_def_ln = true
+        elseif occursin(r"^@(?:Base\.)?enum\b", s_core)
+            push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+            is_def_ln = true
+        else
+            ex = try Meta.parse(s_core; raise=false) catch; nothing end
+            if ex isa Expr && ex.head === :(=) && length(ex.args) >= 1
+                is_call_lhs, nm = _call_lhs_target_name(ex.args[1])
+                if is_call_lhs
+                    is_def_ln = true
+                    if nm !== nothing
+                        push!(changed_syms, nm)
+                        occursin('.', nm) && push!(reasons, "E4_foreign_method_extension:" * nm)
+                    else
+                        push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+                    end
+                end
+            elseif ex isa Expr && ex.head === :incomplete &&
+                   occursin(r"^[A-Za-z_][A-Za-z0-9_!.]*\s*\([^=]*\)\s*(?:::\s*[^=]+)?(?:\s+where\s+.+?)?\s*=(?!=)", s_core)
+                m = match(r"^([A-Za-z_][A-Za-z0-9_!.]*)", s_core)
+                is_def_ln = true
+                if m !== nothing
+                    nm = String(m.captures[1])
+                    push!(changed_syms, nm)
+                    occursin('.', nm) && push!(reasons, "E4_foreign_method_extension:" * nm)
+                else
+                    push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+                end
+            elseif occursin(r"^\(::[^)]+\)\s*\(", s_core)
+                is_def_ln = true
+                push!(reasons, "E5_deleted_definition_unresolved:" * rel)
+            end
+        end
+        if !saw_first_stmt
+            saw_first_stmt = true
+            started_with_def = is_def_ln
+        end
+        is_def_ln && (had_def = true)
+    end
+    return (had_def, started_with_def)
+end
+
 function _map_sniper_hunks!(
     g::CodeGraph,
     rel::String,
-    file_hunks::Union{Nothing, Vector{Tuple{Int, Int, Vector{String}}}},
+    file_hunks::Union{Nothing, Vector{Tuple{Int, Int, Int, Vector{String}}}},
     changed_syms::Set{String},
     reasons::Vector{String},
 )
@@ -2213,9 +2419,10 @@ function _map_sniper_hunks!(
         return
     end
     if file_hunks !== nothing
-        for (_, _, lines) in file_hunks
+        for (_, _, _, lines) in file_hunks
             for ln in lines
-                stripped = lstrip(ln)
+                raw_body = (startswith(ln, '+') || startswith(ln, '-')) ? ln[2:end] : ln
+                stripped = lstrip(raw_body)
                 startswith(stripped, '#') && continue
                 if occursin(_SNIPER_E3_RE, stripped)
                     push!(reasons, "E3_macro_eval_overlay:" * rel)
@@ -2227,19 +2434,25 @@ function _map_sniper_hunks!(
     startswith(rel, "test/") && return
 
     defs = sort(fe.definitions; by=d -> d.line)
-    if isempty(defs)
-        push!(reasons, "E5_top_level_edit:" * rel)
-        return
-    end
     if file_hunks === nothing
+        if isempty(defs)
+            push!(reasons, "E5_top_level_edit:" * rel)
+            return
+        end
         for d in defs
             push!(changed_syms, d.name)
             _check_sniper_def_guards!(d, reasons)
         end
         return
     end
-    for (h_start, h_stop, _) in file_hunks
-        if h_start < defs[1].line
+    for (h_start, h_stop, c_new, lines) in file_hunks
+        rem_lines = String[ln[2:end] for ln in lines if startswith(ln, '-')]
+        had_del_def, started_del_def = isempty(rem_lines) ? (false, false) :
+            _extract_deleted_defs!(rem_lines, rel, changed_syms, reasons)
+        if c_new == 0 && had_del_def && started_del_def
+            continue
+        end
+        if isempty(defs) || h_start < defs[1].line
             push!(reasons, "E5_top_level_edit:" * rel)
             continue
         end
@@ -2289,15 +2502,21 @@ function sniper_tests(
     git_info = _resolve_git_dirs(r)
     git_prefix = git_info === nothing ? "" : _git_prefix(r; git_info=git_info)
 
-    diff_hunks = Dict{String, Vector{Tuple{Int, Int, Vector{String}}}}()
+    diff_hunks = Dict{String, Vector{Tuple{Int, Int, Int, Vector{String}}}}()
     deleted_files = String[]
     cfiles = String[]
+    diff_files = String[]
     if changed_files !== nothing
         cfiles = sort!(unique!(String[_norm_relpath(String(p)) for p in changed_files]))
         if base_ref !== nothing && !isempty(strip(b_ref))
             dres = _git_sniper_diff(r, b_ref, h_ref, git_prefix, reasons)
             diff_hunks = dres.hunks
             deleted_files = dres.deleted
+            diff_files = dres.files
+            cset = Set{String}(cfiles)
+            for df in dres.files
+                df in cset || push!(reasons, "E5_changed_files_incomplete:" * df)
+            end
         end
     elseif base_ref === nothing || isempty(strip(b_ref))
         push!(reasons, "E1_missing_base_ref")
@@ -2306,6 +2525,24 @@ function sniper_tests(
         cfiles = dres.files
         deleted_files = dres.deleted
         diff_hunks = dres.hunks
+        diff_files = dres.files
+    end
+
+    if base_ref !== nothing && !isempty(strip(b_ref)) && h_ref != "WORKTREE"
+        head_sha = _git_rev_parse(r, "HEAD")
+        href_sha = _git_rev_parse(r, h_ref)
+        if isempty(head_sha) || isempty(href_sha) || head_sha != href_sha
+            push!(reasons, "E5_head_ref_mismatch:" * h_ref)
+        end
+        dirty_wt = _git_dirty_paths(r, git_prefix)
+        if dirty_wt === nothing
+            push!(reasons, "E5_dirty_worktree_for_head_ref")
+        else
+            for rel in sort!(collect(dirty_wt))
+                _is_doc_or_ignored_file(rel) && continue
+                push!(reasons, "E5_dirty_worktree_for_head_ref:" * rel)
+            end
+        end
     end
 
     for df in deleted_files
@@ -2382,7 +2619,7 @@ function sniper_tests(
         Set{String}(p for p in blast_files if startswith(p, "test/") && endswith(p, ".jl") && p != "test/runtests.jl"),
     )))
 
-    if !isempty(non_test_sources) && isempty(sniper_tests_list)
+    if (!isempty(non_test_sources) || any(f -> !_is_doc_or_ignored_file(f), cfiles)) && isempty(sniper_tests_list)
         push!(reasons, "E6_zero_mapped_tests")
     end
     blast_ratio = isempty(all_tests) ?
@@ -2648,7 +2885,7 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
   path::String                      Relative path from `g.root` (forward slashes)
   language::Symbol                  :julia | :python | :rust | :wgsl
   sha256::String                    Hex SHA-256 of indexed file contents
-  stamp::NTuple{3,Float64}          (mtime, size, inode) skip-stamp
+  stamp::NTuple{4,Float64}          (mtime, size, inode, ctime) skip-stamp
   approximate::Bool                 false for AST-parsed (Julia, Python ast); true for line/regex scanners
   definitions::Vector{Definition}   Definition(name, kind, line)
   calls::Vector{Call}               Call(caller, callee, line)
@@ -2985,7 +3222,7 @@ function _can_write_cache_path(cpath::AbstractString)::Bool
     end
 end
 
-const _INDEX_MAGIC = (0x50, 0x48, 0x41, 0x52, 0x4f, 0x53, 0x00, 0x04)
+const _INDEX_MAGIC = (0x50, 0x48, 0x41, 0x52, 0x4f, 0x53, 0x00, UInt8(INDEX_CACHE_FORMAT))
 
 mutable struct _BinCursor
     data::Vector{UInt8}
@@ -3083,6 +3320,7 @@ function _encode_codegraph(g::CodeGraph)::Vector{UInt8}
         _bin_wf64(body, fe.stamp[1])
         _bin_wf64(body, fe.stamp[2])
         _bin_wf64(body, fe.stamp[3])
+        _bin_wf64(body, fe.stamp[4])
         _bin_wu8(body, fe.approximate ? 0x01 : 0x00)
 
         _bin_wu32(body, length(fe.definitions))
@@ -3371,6 +3609,7 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
         s1 = _bin_rf64(c)
         s2 = _bin_rf64(c)
         s3 = _bin_rf64(c)
+        s4 = _bin_rf64(c)
         approx = _bin_ru8(c) != 0x00
         c.ok || return nothing
 
@@ -3432,14 +3671,14 @@ function _decode_codegraph(data::Vector{UInt8}; expected_root::Union{Nothing, Ab
         end
         c.ok || return nothing
 
-        files[key] = FileEntry(fpath, lang, sha, (s1, s2, s3), approx, defs, calls, refs, incs, imps, sfs, err)
+        files[key] = FileEntry(fpath, lang, sha, (s1, s2, s3, s4), approx, defs, calls, refs, incs, imps, sfs, err)
     end
 
     has_gm = _bin_ru8(c)
     c.ok || return nothing
     gm_clean = false
-    gm_idx = (-1.0, -1.0)
-    gm_ig = ((-1.0, -1.0), (-1.0, -1.0), (-1.0, -1.0))
+    gm_idx = (-1.0, -1.0, -1.0, -1.0)
+    gm_ig = ((-1.0, -1.0, -1.0, -1.0), (-1.0, -1.0, -1.0, -1.0), (-1.0, -1.0, -1.0, -1.0))
     if has_gm == 0x01
         cv_b = _bin_ru8(c)
         (cv_b == 0x00 || cv_b == 0x01) || return nothing
@@ -3753,7 +3992,7 @@ mutable struct JState
     error::Union{Nothing,String}
 end
 
-function _julia_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float64})
+function _julia_entry(rel::String, text::String, h::String, stamp::NTuple{4,Float64})
     st = JState(Definition[], Call[], Reference[], String[], String[], StructFieldInfo[], nothing)
     try
         _jscan!(st, Meta.parseall(text; filename=rel), 1, "")
@@ -4541,14 +4780,14 @@ function _python_extract(abs_paths::Vector{String})
     return recs
 end
 
-_python_entry(rel::String, (defs, refs, imports, err), h::String, stamp::NTuple{3,Float64}) =
+_python_entry(rel::String, (defs, refs, imports, err), h::String, stamp::NTuple{4,Float64}) =
     FileEntry(rel, :python, h, stamp, false, defs, Call[], refs, String[], imports, StructFieldInfo[], err[])
 
 const _PY_DEF = r"^\s*(async\s+)?def\s+(\w+)"
 const _PY_CLASS = r"^\s*class\s+(\w+)"
 const _PY_IMPORT = r"^\s*(?:from|import)\s+([\w.]+)"
 
-function _python_regex_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float64})
+function _python_regex_entry(rel::String, text::String, h::String, stamp::NTuple{4,Float64})
     defs = Definition[]
     imports = String[]
     for (i, line) in enumerate(split(text, '\n'))
@@ -4740,7 +4979,7 @@ const _RS_KIND = Dict("fn" => :fn, "struct" => :struct, "union" => :struct, "enu
 
 const _DOT_FIELD_SCAN = r"(?<![0-9.])([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b"
 
-function _rust_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float64})
+function _rust_entry(rel::String, text::String, h::String, stamp::NTuple{4,Float64})
     defs = Definition[]
     refs = Reference[]
     imports = String[]
@@ -4791,7 +5030,7 @@ const _WGSL_KIND = Dict(
     "alias" => :alias,
 )
 
-function _wgsl_entry(rel::String, text::String, h::String, stamp::NTuple{3,Float64})
+function _wgsl_entry(rel::String, text::String, h::String, stamp::NTuple{4,Float64})
     defs = Definition[]
     refs = Reference[]
     cleaned = _strip_c_comments(text; support_strings=false)
