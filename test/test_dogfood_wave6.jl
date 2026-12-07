@@ -356,7 +356,12 @@ using Palette
                 @test collect(keys(g.files)) == ["core.jl"]
                 @test isempty(g.untracked)
 
-                # Clean warm refresh ignores sibling junk_runs/
+                # Clean warm refresh ignores sibling junk_runs/ (wait past Pharos's 20ms racy-ctime window)
+                newest_ts = max(Float64(lstat(joinpath(sub, "core.jl")).mtime),
+                                Float64(lstat(joinpath(sub, "core.jl")).ctime))
+                while time() - newest_ts <= 0.03
+                    sleep(0.02)
+                end
                 Pharos.refresh!(g)
                 @test g.last["strategy"] === :git_clean
 

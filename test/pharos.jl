@@ -301,7 +301,12 @@ _calls(e) = [(c.caller, c.callee) for c in e.calls]
             @test length(g.files) == 2
             @test g.last["strategy"] == :full
 
-            # 1. Zero change warm refresh
+            # 1. Zero change warm refresh (wait past Pharos's 20ms racy-ctime window)
+            newest_ts = maximum(max(Float64(lstat(joinpath(d, rel)).mtime),
+                                    Float64(lstat(joinpath(d, rel)).ctime)) for rel in keys(g.files))
+            while time() - newest_ts <= 0.03
+                sleep(0.02)
+            end
             refresh!(g)
             @test g.last["strategy"] == :git_clean
             @test g.last["reparsed"] == 0
