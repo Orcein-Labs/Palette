@@ -1689,6 +1689,7 @@ mutable struct _GroupSnapshotCacheEntry
 end
 
 const _GROUP_SNAPSHOT_CACHE = Dict{Tuple{String, String}, _GroupSnapshotCacheEntry}()
+const _GROUP_SNAPSHOT_CACHE_HITS = Ref{Int}(0)
 
 function _classify_snapshot_group_budget(nbytes::Int, inline_limit::Int, sidecar_limit::Int,
                                          total::Int, sidecar_total::Int)
@@ -1709,6 +1710,7 @@ end
 
 function _clear_snapshot_caches!()
     empty!(_GROUP_SNAPSHOT_CACHE)
+    _GROUP_SNAPSHOT_CACHE_HITS[] = 0
     _ENV_IDENTITY_VAL[] = nothing
     _ENV_IDENTITY_KEY[] = ("", "", (-1.0, -1.0), -1)
     return nothing
@@ -1896,6 +1898,7 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
                 continue
             end
             if use_sidecar == cached.use_sidecar
+                _GROUP_SNAPSHOT_CACHE_HITS[] += 1
                 if use_sidecar
                     sidecar_total += nbytes
                 else

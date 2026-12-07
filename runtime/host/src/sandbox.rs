@@ -202,6 +202,9 @@ pub fn package_installer_argv(
         }
     }
     reject_symlink_tree(&sources, "package store sources", true)?;
+    if !base_depot.exists() {
+        let _ = fs::create_dir_all(base_depot);
+    }
     let base = fs::canonicalize(base_depot).map_err(|e| format!("resolving Julia base depot: {e}"))?;
     if depot == store || environment == store || !depot.starts_with(&store) || !environment.starts_with(&store) {
         return Err("package depot and environment must be inside the durable package store".into());
