@@ -99,8 +99,9 @@ using SHA
         end
     end
 
-    @testset "W10-3: Pharos Zero-Fork Git Clean + Empty-Dir Invalidation + v4 Fail-Closed Decode" begin
-        @test Pharos.INDEX_CACHE_FORMAT == 4
+    @testset "W10-3: Pharos Zero-Fork Git Clean + Empty-Dir Invalidation + v5 Fail-Closed Decode" begin
+        @test Pharos.INDEX_CACHE_FORMAT == 5
+        @test Pharos.INDEX_CACHE_FORMAT == Int(Pharos._INDEX_MAGIC[end])
         repo = mktempdir()
         try
             mkpath(joinpath(repo, "src"))
@@ -147,10 +148,12 @@ using SHA
             @test reloaded !== nothing
             @test length(reloaded.files) == length(g.files)
 
-            # Corrupt magic (v3) -> fails closed
-            bad_magic = copy(raw)
-            bad_magic[8] = 0x03
-            @test Pharos._decode_codegraph(bad_magic; expected_root=repo) === nothing
+            # Corrupt / legacy magic (v3, v4) -> fails closed
+            for leg_ver in (0x03, 0x04)
+                bad_magic = copy(raw)
+                bad_magic[8] = leg_ver
+                @test Pharos._decode_codegraph(bad_magic; expected_root=repo) === nothing
+            end
 
             # Truncated payload -> fails closed
             @test Pharos._decode_codegraph(raw[1:min(end, 32)]; expected_root=repo) === nothing

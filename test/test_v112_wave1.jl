@@ -111,6 +111,29 @@ end
             meta_tie = Pharos._GIT_STAT_CACHE[g]
             @test meta_tie.verified_at == max_c
             @test !Pharos._stat_clean_check(g, meta_tie, time(); git_info=Pharos._resolve_git_dirs(repo))
+
+            # 3. Deterministic HI-Claude repro: same-size rewrite + `touch -r ref` (`ctime` changed, `mtime`/`size`/dir untouched)
+            a_p = joinpath(repo, "src", "a.jl")
+            ref_p = tempname()
+            write(a_p, "foo(x) = 1\n")
+            run(`git -C $repo add src/a.jl`)
+            run(`git -C $repo commit -q -m "add a.jl"`)
+            g_a = Pharos.CodeGraph(repo)
+            sleep(0.05)
+            Pharos.refresh!(g_a)
+            sleep(0.05)
+            Pharos.refresh!(g_a)
+            @test g_a.last["strategy"] === :git_clean
+            @test [d.name for d in g_a.files["src/a.jl"].definitions] == ["foo"]
+
+            run(`cp -p $a_p $ref_p`)
+            write(a_p, "bar(x) = 1\n")
+            run(`touch -r $ref_p $a_p`)
+            rm(ref_p; force=true)
+            Pharos.refresh!(g_a)
+            g_fresh = Pharos.CodeGraph(repo)
+            @test [d.name for d in g_a.files["src/a.jl"].definitions] ==
+                  [d.name for d in g_fresh.files["src/a.jl"].definitions] == ["bar"]
         finally
             rm(repo; recursive=true, force=true)
         end
@@ -242,6 +265,64 @@ end
             run(`git -C $repo commit -am "edit macro" -q`)
             p_mac = Pharos.sniper_tests(repo; base_ref=b4, head_ref="HEAD")
             @test p_mac.mode === :full && any(r -> startswith(r, "E3_definition_kind:macro"), p_mac.escalation_reasons)
+
+            # 7. Blocker #2: Deleted definition in pure deletion hunk MUST resolve deleted symbol & impacted test!
+            write(joinpath(repo, "src", "del_mod.jl"), "keep_a(x) = x + 1\ngone_b(x) = x + 2\nkeep_c(x) = x + 3\n")
+            write(joinpath(repo, "test", "test_ka.jl"), "using Test\n@test keep_a(1) == 2\n")
+            write(joinpath(repo, "test", "test_gb.jl"), "using Test\n@test gone_b(1) == 3\n")
+            write(joinpath(repo, "test", "test_kc.jl"), "using Test\n@test keep_c(1) == 4\n")
+            write(joinpath(repo, "test", "runtests.jl"),
+                  "include(\"test_a.jl\")\ninclude(\"test_b.jl\")\ninclude(\"test_c.jl\")\ninclude(\"test_d.jl\")\ninclude(\"test_ka.jl\")\ninclude(\"test_gb.jl\")\ninclude(\"test_kc.jl\")\n")
+            run(`git -C $repo add src/del_mod.jl test/test_ka.jl test/test_gb.jl test/test_kc.jl test/runtests.jl`)
+            run(`git -C $repo commit -m "add keep_a gone_b keep_c" -q`)
+            b_del = strip(read(`git -C $repo rev-parse HEAD`, String))
+            write(joinpath(repo, "src", "del_mod.jl"), "keep_a(x) = x + 1\nkeep_c(x) = x + 3\n")
+            run(`git -C $repo commit -am "delete gone_b" -q`)
+            p_del = Pharos.sniper_tests(repo; base_ref=b_del, head_ref="HEAD")
+            @test p_del.mode === :full || ("test/test_gb.jl" in p_del.selected_julia_tests)
+            @test "gone_b" in p_del.changed_symbols
+
+            # Unresolvable deleted definition (callable functor `(::SLayout)(x) = x`) -> fail-closed E5_deleted_definition_unresolved
+            write(joinpath(repo, "src", "del_mod.jl"), "keep_a(x) = x + 1\n(::SLayout)(x) = x\nkeep_c(x) = x + 3\n")
+            run(`git -C $repo commit -am "add functor" -q`)
+            b_fun = strip(read(`git -C $repo rev-parse HEAD`, String))
+            write(joinpath(repo, "src", "del_mod.jl"), "keep_a(x) = x + 1\nkeep_c(x) = x + 3\n")
+            run(`git -C $repo commit -am "delete functor" -q`)
+            p_unres = Pharos.sniper_tests(repo; base_ref=b_fun, head_ref="HEAD")
+            @test p_unres.mode === :full
+            @test any(r -> startswith(r, "E5_deleted_definition_unresolved"), p_unres.escalation_reasons)
+
+            # 8. Blocker #3: Dirty worktree prepending lines MUST NOT mis-map HEAD hunks (fail-closed E5_dirty_worktree_for_head_ref)
+            b_kc = strip(read(`git -C $repo rev-parse HEAD`, String))
+            write(joinpath(repo, "src", "del_mod.jl"), "keep_a(x) = x + 1\nkeep_c(x) = x + 4\n")
+            run(`git -C $repo commit -am "edit keep_c" -q`)
+            # Also test head_ref != HEAD mismatch
+            p_href = Pharos.sniper_tests(repo; base_ref=b_del, head_ref=b_kc)
+            @test p_href.mode === :full && any(r -> startswith(r, "E5_head_ref_mismatch"), p_href.escalation_reasons)
+            # Dirty uncommitted prepend shifting line numbers
+            write(joinpath(repo, "src", "del_mod.jl"), "pad1(x) = x\npad2(x) = x\nkeep_a(x) = x + 1\nkeep_c(x) = x + 4\n")
+            p_dirty = Pharos.sniper_tests(repo; base_ref=b_kc, head_ref="HEAD")
+            @test p_dirty.mode === :full
+            @test any(r -> startswith(r, "E5_dirty_worktree_for_head_ref"), p_dirty.escalation_reasons)
+            run(`git -C $repo checkout -- src/del_mod.jl`)
+            # Dirty non-diffed test/caller file MUST ALSO escalate fail-closed to :full!
+            write(joinpath(repo, "test", "test_kc.jl"), "using Test\n@test keep_c(1) == 5\n")
+            p_dirty_test = Pharos.sniper_tests(repo; base_ref=b_kc, head_ref="HEAD")
+            @test p_dirty_test.mode === :full && "E5_dirty_worktree_for_head_ref:test/test_kc.jl" in p_dirty_test.escalation_reasons
+            run(`git -C $repo checkout -- test/test_kc.jl`)
+
+            # 9. Non-Blocker #4: Incomplete changed_files alongside base_ref -> E5_changed_files_incomplete
+            p_inc = Pharos.sniper_tests(repo; base_ref=b_kc, head_ref="HEAD", changed_files=["src/mod_a.jl"])
+            @test p_inc.mode === :full
+            @test any(r -> startswith(r, "E5_changed_files_incomplete"), p_inc.escalation_reasons)
+
+            # 10. Non-Blocker #5: .txt/.md inside test/ or src/ MUST NOT ignore; root README.md stays doc-only :sniper
+            p_txt_test = Pharos.sniper_tests(repo; changed_files=["test/fixtures/sample.txt"])
+            @test p_txt_test.mode === :full
+            p_md_src = Pharos.sniper_tests(repo; changed_files=["src/prompt.md"])
+            @test p_md_src.mode === :full
+            p_readme = Pharos.sniper_tests(repo; changed_files=["README.md"])
+            @test p_readme.mode === :sniper && isempty(p_readme.selected_julia_tests)
 
             # Api.lab discovery
             lab_s = Api.lab("sniper")
