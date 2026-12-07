@@ -1,6 +1,6 @@
 name = "Palette"
 uuid = "9bc630f3-7552-4c63-bf52-3e59549be914"
-version = "1.1.0"
+version = "1.1.1"
 authors = ["Matt C"]
 
 [deps]
@@ -15,14 +15,17 @@ UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
 [weakdeps]
 Joovy = "f0a2e3b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b"
+OrceinCore = "a7e4c1d0-9b3f-4e2a-8c6d-1f5a90b2e4c7"
 
 [extensions]
 PaletteJoovyExt = "Joovy"
+PaletteOrceinCoreExt = "OrceinCore"
 
 [compat]
 Dates = "1"
 JSON = "0.21, 1"
 Joovy = "0.4.1"
+OrceinCore = "0.1"
 PrecompileTools = "1"
 SHA = "0.7, 1"
 Serialization = "1"

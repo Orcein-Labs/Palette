@@ -116,10 +116,40 @@ function stale_type_notice(mod, types_before)
     isempty(lines) || println(join(lines, "\n"))
 end
 
-function observed_statement(mod, ex, run; source=nothing)
+const _SAFE_BINARY_EQUALS_HEADS = (:(==), :(!=), :(===), :(!==), :(<=), :(>=), :(=>), :(.==), :(.!=), :(.<=), :(.>=))
+const _MUTATING_EVAL_CALLEES = (:eval, :include, :reinclude_module!, :reset_bindings!, :invokelatest)
+
+function _has_global_mutation_form(@nospecialize(ex), mod::Union{Nothing, Module}=nothing)::Bool
+    ex isa Expr || return false
+    h = ex.head
+    h in (:quote, :inert, :meta, :line) && return false
+    h in (:function, :macro, :struct, :abstract, :primitive, :module, :baremodule,
+          :using, :import, :export, :global, :const, :toplevel, :(=), :(.=), :macrocall,
+          :ccall, :foreigncall) && return true
+    if !(h in _SAFE_BINARY_EQUALS_HEADS) && endswith(String(h), '=')
+        return true
+    end
+    if h === :call && !isempty(ex.args)
+        c = ex.args[1]
+        safe_callee = if c isa Expr && c.head === :. && length(c.args) == 2 &&
+                         c.args[1] in (:Api, :Pharos) && c.args[2] isa QuoteNode && c.args[2].value isa Symbol
+            !(c.args[2].value in _MUTATING_EVAL_CALLEES) && !endswith(string(c.args[2].value), '!')
+        elseif c isa Symbol
+            !(c in _MUTATING_EVAL_CALLEES) &&
+            !endswith(string(c), '!') &&
+            (mod === nothing ? isdefined(Base, c) : (!latest_isdefined(mod, c) && isdefined(Base, c)))
+        else
+            false
+        end
+        safe_callee || return true
+    end
+    return any(a -> _has_global_mutation_form(a, mod), ex.args)
+end
+
+function _observed_statement(mod, ex, run; source=nothing, before_ids::Union{Nothing, Dict{Symbol, UInt}}=nothing)
     call = next_call()
     types_before = current_types(mod, ex)
-    before = binding_ids(mod)
+    before = before_ids === nothing ? binding_ids(mod) : before_ids
     inherited = Dict{String, Any}()
     artifacts = Dict{String, Any}[]
     for name in symbol_references(ex)
@@ -139,11 +169,14 @@ function observed_statement(mod, ex, run; source=nothing)
     task_local_storage(:palette_source_reads, source_reads)
     task_local_storage(:palette_artifact_reads, reads)
     task_local_storage(:palette_current_stmt, ex)
+    w0 = Base.get_world_counter()
+    after = before
+    value = nothing
     try
         value = run()
         isempty(types_before) || try stale_type_notice(mod, types_before) catch end
-        return value
     finally
+        w1 = Base.get_world_counter()
         task_local_storage(:palette_current_stmt, outer_stmt)
         task_local_storage(:palette_source_reads, outer_sources)
         outer_sources === nothing || append!(outer_sources, source_reads)
@@ -151,19 +184,33 @@ function observed_statement(mod, ex, run; source=nothing)
         task_local_storage(:palette_artifact_reads, outer)
         outer === nothing || append!(outer, reads)
         append!(artifacts, reads)
-        after = Base.invokelatest(binding_ids, mod)
-        assigned = assigned_symbols(ex)
-        for (name, id) in after
-            (get(before, name, nothing) != id || name in assigned) || continue
-            old = get(BINDING_ORIGINS, name, Dict())
-            # A nested include already observed this binding in its source context.
-            get(old, "observed_call", nothing) == call && !(name in assigned) && source === nothing && continue
-            BINDING_SEEN[name] = (id, call)
-            BINDING_ORIGINS[name] = Dict{String, Any}("epoch" => TASK_EPOCH[], "source_digest" => bytes2hex(sha256(string(ex))),
-                "observed_call" => call, "sources" => deepcopy(inherited), "artifacts" => unique(deepcopy(artifacts)))
+        skip_after = source === nothing && w1 == w0 && !_has_global_mutation_form(ex, mod) &&
+                     isempty(source_reads) && isempty(reads)
+        if !skip_after
+            after = Base.invokelatest(binding_ids, mod)
+            assigned = assigned_symbols(ex)
+            src_digest = nothing
+            inh_copy = nothing
+            art_copy = nothing
+            for (name, id) in after
+                (get(before, name, nothing) != id || name in assigned) || continue
+                old = get(BINDING_ORIGINS, name, Dict())
+                # A nested include already observed this binding in its source context.
+                get(old, "observed_call", nothing) == call && !(name in assigned) && source === nothing && continue
+                src_digest === nothing && (src_digest = bytes2hex(sha256(string(ex))))
+                inh_copy === nothing && (inh_copy = deepcopy(inherited))
+                art_copy === nothing && (art_copy = unique(deepcopy(artifacts)))
+                BINDING_SEEN[name] = (id, call)
+                BINDING_ORIGINS[name] = Dict{String, Any}("epoch" => TASK_EPOCH[], "source_digest" => src_digest,
+                    "observed_call" => call, "sources" => inh_copy, "artifacts" => art_copy)
+            end
         end
     end
+    return value, after
 end
+
+observed_statement(mod, ex, run; source=nothing) =
+    _observed_statement(mod, ex, run; source=source, before_ids=nothing)[1]
 
 function eval_observed(mod, parsed)
     value = nothing
@@ -180,12 +227,13 @@ function eval_observed(mod, parsed)
     # Local declarations and returns belong to one evaluation scope.
     scoped(parsed) && return observed_statement(mod, parsed, () -> Core.eval(mod, softscope(context_rewrite(parsed))))
     flatten(parsed)
+    prev_ids = binding_ids(mod)
     for st in statements
         if st isa LineNumberNode
             line = st
             continue
         end
-        value = observed_statement(mod, st, () -> Core.eval(mod, Expr(:toplevel, line, softscope(context_rewrite(st)))))
+        value, prev_ids = _observed_statement(mod, st, () -> Core.eval(mod, Expr(:toplevel, line, softscope(context_rewrite(st)))); before_ids=prev_ids)
     end
     return value
 end

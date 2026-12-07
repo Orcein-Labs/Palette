@@ -99,11 +99,10 @@ Palette.SINK_READ[] = filesize(Palette.SINK_PATH[])
 empty!(Base.Multimedia.displays)
 pushdisplay(Palette.TurnDisplay())
 
-# Without the REPL loaded, `@doc sum` returns a raw DocStr instead of the
-# rendered docstring. Ensure @stdlib stays reachable even when invoked from a
-# stripped Pkg.test() JULIA_LOAD_PATH environment.
+# Loaded lazily on demand in Palette (`_ensure_repl_loaded!`) when turn code
+# evaluates `@doc` or returns a `DocStr`/`Binding`, saving ~25-45 MiB RSS per
+# idle worker while preserving `@doc` rendering on demand.
 "@stdlib" in LOAD_PATH || push!(LOAD_PATH, "@stdlib")
-import REPL
 
 
 function respond(resp::Dict{String,Any})

@@ -18,7 +18,7 @@
 //! Mode is `operator` by default; `--mode operator|sandbox` overrides
 //! `PALETTE_MODE` for this session.
 
-use crate::session::{PaletteSession, SessionError, SessionMode, SessionOptions, Turn};
+use crate::session::{LineEvent, PaletteSession, SessionError, SessionMode, SessionOptions, Turn};
 use crate::util;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -245,7 +245,7 @@ fn payload(v: Option<&Value>) -> Option<Value> {
 /// Blocks SIGTERM, SIGHUP and SIGINT in every thread and waits for them on one,
 /// so Ctrl-C tears the session down like any other stop request, and a
 /// signal never lands mid-write; returns the flag it sets and the signal seen.
-fn signal_thread(wake: Sender<Incoming>) -> (Arc<AtomicBool>, Arc<AtomicI32>) {
+fn signal_thread(wake: Sender<Incoming>, line_stop: Arc<Mutex<Option<Sender<LineEvent>>>>) -> (Arc<AtomicBool>, Arc<AtomicI32>) {
     let stop = Arc::new(AtomicBool::new(false));
     let signum = Arc::new(AtomicI32::new(0));
     unsafe {
@@ -261,6 +261,9 @@ fn signal_thread(wake: Sender<Incoming>) -> (Arc<AtomicBool>, Arc<AtomicI32>) {
             if libc::sigwait(&set, &mut sig) == 0 {
                 signum2.store(sig, Ordering::SeqCst);
                 stop2.store(true, Ordering::SeqCst);
+                if let Some(tx) = line_stop.lock().unwrap().as_ref() {
+                    let _ = tx.send(LineEvent::Stop);
+                }
                 let _ = wake.send(Incoming::End);
             }
         });
@@ -294,7 +297,8 @@ pub fn main(argv: &[String]) -> i32 {
         }
     }
     let (tx, rx) = mpsc::channel::<Incoming>();
-    let (stop, signum) = signal_thread(tx.clone());
+    let line_stop: Arc<Mutex<Option<Sender<LineEvent>>>> = Arc::new(Mutex::new(None));
+    let (stop, signum) = signal_thread(tx.clone(), line_stop.clone());
 
     let ceiling_file = crate::sandbox::ceiling_file(&args.ceiling);
     let ceiling: Value = {
@@ -329,7 +333,7 @@ pub fn main(argv: &[String]) -> i32 {
 
     let turn_timeout = args.turn_timeout;
     let max_turn_timeout = args.max_turn_timeout.unwrap_or(turn_timeout);
-    let session = PaletteSession::start(SessionOptions {
+    let session = PaletteSession::start_with_stop_notify(SessionOptions {
         mode: args.mode,
         depot_mode: args.depot_mode,
         blas_threads: args.blas_threads,
@@ -347,7 +351,7 @@ pub fn main(argv: &[String]) -> i32 {
         task_workspace_dir: args.workspace_dir.clone(),
         startup_timeout: args.startup_timeout,
         state_dir,
-    }, stop.clone());
+    }, stop.clone(), Some(line_stop.clone()));
     let mut session = match session {
         Ok(s) => s,
         Err(SessionError::Dead(e))
@@ -373,8 +377,9 @@ pub fn main(argv: &[String]) -> i32 {
         std::thread::spawn(move || {
             let stdin = std::io::stdin();
             let mut lock = stdin.lock();
+            let mut buf = Vec::new();
             loop {
-                let mut buf = Vec::new();
+                buf.clear();
                 match lock.read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}

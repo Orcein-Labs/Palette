@@ -215,11 +215,16 @@ end
             per_query_s = ((time_ns() - t0) / 1e9) / 200
             @test per_query_s < 0.001
 
-            # Mutate + delete files and verify refresh! invalidates & rebuilds index
+            # Mutate + delete files and verify refresh! incrementally patches index with exact parity
             write(joinpath(repo, "src", "m001.jl"), "added_after_index() = 7\ncaller_w5() = added_after_index()\n")
             rm(joinpath(repo, "src", "sub", "m100.jl"))
             Pharos.refresh!(g)
-            @test g.index === nothing
+            @test g.index !== nothing
+            fresh_idx = Pharos._build_inverted_index(g.files)
+            @test g.index.defs_exact == fresh_idx.defs_exact
+            @test g.index.defs_lower == fresh_idx.defs_lower
+            @test g.index.calls_exact == fresh_idx.calls_exact
+            @test g.index.refs_exact == fresh_idx.refs_exact
             @test length(Pharos.definitions(g, "added_after_index")) == 1
             @test length(Pharos.callers(g, "added_after_index")) == 1
             @test isempty(Pharos.definitions(g, "solve_step_100"))

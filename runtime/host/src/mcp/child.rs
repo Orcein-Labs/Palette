@@ -45,10 +45,20 @@ pub(crate) fn no_get(value: &Value) -> Fault {
 }
 
 /// A JSON-RPC frame, one line on stdout.
-pub(crate) fn emit(frame: &Value) {
+pub(crate) fn emit_with_buf(frame: &Value, buf: &mut Vec<u8>) {
+    buf.clear();
+    if serde_json::to_writer(&mut *buf, frame).is_err() {
+        return;
+    }
+    buf.push(b'\n');
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{frame}");
+    let _ = out.write_all(buf);
     let _ = out.flush();
+}
+
+pub(crate) fn emit(frame: &Value) {
+    let mut buf = Vec::with_capacity(512);
+    emit_with_buf(frame, &mut buf);
 }
 
 pub(crate) fn text_result(event: &Value, is_error: bool) -> Value {
@@ -540,6 +550,7 @@ struct Adapter {
     kernel_costs: Option<Map<String, Value>>,
     refresh_pending: Option<Map<String, Value>>,
     fast_stopped: bool,
+    raw_result_envelope: bool,
 }
 
 pub(crate) fn env(key: &str) -> Option<String> {
@@ -693,6 +704,7 @@ impl Adapter {
             kernel_costs: None,
             refresh_pending: None,
             fast_stopped: false,
+            raw_result_envelope: env("PALETTE_ROUTER_RAW_RESULT").as_deref() == Some("1"),
         })
     }
 
@@ -1300,6 +1312,9 @@ impl Adapter {
             _ => return Err(Fault::value("expected a Palette tool and valid arguments")),
         };
         let is_error = event.get("success") == Some(&json!(false));
+        if self.raw_result_envelope {
+            return Ok(json!({"palette_raw_event": event, "isError": is_error}));
+        }
         Ok(text_result(&event, is_error))
     }
 
@@ -1337,6 +1352,9 @@ impl Adapter {
                 let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
                 if !params.is_object() {
                     return Err(fail(no_get(&params)));
+                }
+                if params.pointer("/capabilities/palette_raw_result") == Some(&json!(true)) {
+                    self.raw_result_envelope = true;
                 }
                 let info = params.get("clientInfo").filter(|v| patch::truthy(v)).cloned().unwrap_or_else(|| json!({}));
                 if !info.is_object() {
@@ -1388,6 +1406,7 @@ pub(crate) fn main() -> i32 {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut buf = Vec::new();
+    let mut write_buf = Vec::with_capacity(4096);
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
@@ -1396,13 +1415,13 @@ pub(crate) fn main() -> i32 {
         }
         let raw = String::from_utf8_lossy(&buf);
         match adapter.handle(&raw, &mut caller) {
-            Ok(Some(frame)) => emit(&frame),
+            Ok(Some(frame)) => emit_with_buf(&frame, &mut write_buf),
             Ok(None) => {
                 if adapter.fast_stopped {
                     return 0;
                 }
             }
-            Err((mid, e)) => emit(&json!({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": e.message}})),
+            Err((mid, e)) => emit_with_buf(&json!({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": e.message}}), &mut write_buf),
         }
     }
     adapter.stop();

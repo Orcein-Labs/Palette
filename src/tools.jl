@@ -578,6 +578,11 @@ audit_structs(; graph=nothing, root=nothing, path_prefix::AbstractString="") =
 find_duplicates(; graph=nothing, root=nothing, kwargs...) =
     _timed_op("pharos.find_duplicates", () -> Pharos.find_duplicates(_resolve_query_graph(graph, root); kwargs...))
 
+oss_hygiene_scan(; root=nothing, exclude=Pharos.DEFAULT_EXCLUDE) =
+    _timed_op("pharos.oss_hygiene_scan", () -> Pharos.oss_hygiene_scan(something(root, default_codegraph_root()); exclude=exclude))
+oss_hygiene_scan(root::AbstractString; exclude=Pharos.DEFAULT_EXCLUDE) =
+    _timed_op("pharos.oss_hygiene_scan", () -> Pharos.oss_hygiene_scan(root; exclude=exclude))
+
 """
     Palette.check_files(paths; graph=nothing, root=nothing)
 
@@ -836,7 +841,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     # :branch
     :branch! => :branch, :branches => :branch, :active_branch => :branch,
     :switch_branch! => :branch, :diff_branch => :branch, :counterfactual_eval => :branch,
-    :merge_branch! => :branch, :drop_branch! => :branch,
+    :merge_branch! => :branch, :drop_branch! => :branch, :omniscient => :branch,
     :checkpoint => :branch, :checkpoints => :branch, :forget_checkpoint => :branch,
     :checkpoint! => :branch, :diff_checkpoint => :branch, :restore_checkpoint! => :branch,
     :drop_checkpoint! => :branch,
@@ -847,6 +852,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :sandbox_modules => :oracle, :reinclude_module! => :oracle, :reload_methods! => :oracle,
     :reset_bindings! => :oracle, :ephemeral! => :oracle, :unephemeral! => :oracle,
     :ephemerals => :oracle, Symbol("@ephemeral") => :oracle, :stress => :oracle,
+    :physics_warp => :oracle, :orceincore_available => :oracle,
     # :lab
     :lab => :lab, :help => :lab, :version => :lab, :pin => :lab, :unpin => :lab,
     :pinned => :lab, :bind_mmap => :lab, :map_budgeted => :lab,
@@ -1027,9 +1033,27 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
         "Api.version()",
         "Reports loaded Palette version/HEAD and warns if workspace Palette/src has server-vs-source skew.",
     ),
+    :orceincore_available => (
+        "Api.orceincore_available() || @warn \"Run `using OrceinCore` to enable Stage-6 extensions\"",
+        "Returns false with zero overhead until `using OrceinCore` loads PaletteOrceinCoreExt.",
+    ),
+    :omniscient => (
+        "Api.omniscient(tape, step_fn, ctx, n_steps; rng=nothing)  # or @omniscient / Api.omniscient(:when_first, ...)",
+        "Optional weakdep hook: requires `using OrceinCore`; returns a clean load hint when OrceinCore is unloaded.",
+    ),
+    :physics_warp => (
+        "Api.physics_warp(:rounding_microscope, f, args...)  # or @physics_warp :nan_birth_cert f(x)",
+        "Optional weakdep hook: requires `using OrceinCore`; returns a clean load hint when OrceinCore is unloaded.",
+    ),
 )
 
 const _LAB_SYNONYMS = Dict{String, Vector{String}}(
+    "orcein" => ["orceincore_available", "omniscient", "physics_warp"],
+    "omniscient" => ["omniscient", "orceincore_available", "branch!", "counterfactual_eval"],
+    "warp" => ["physics_warp", "orceincore_available", "reference!"],
+    "nan" => ["physics_warp"],
+    "interval" => ["physics_warp"],
+    "blame" => ["omniscient", "branch!"],
     "alloc" => ["alloc", "heap", "gc", "bytes", "zero", "alloc_breakdown", "alloc_barrier", "certify_kernel"],
     "gc" => ["alloc", "heap", "bytes", "alloc_breakdown", "xray", "costs"],
     "heap" => ["alloc", "alloc_breakdown", "certify_kernel", "safe_summarysize"],
