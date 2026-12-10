@@ -150,6 +150,101 @@ function physics_warp(args...; kwargs...)
     return Base.invokelatest(fn, args...; kwargs...)
 end
 
+const _NEURALLSP_MISSING_MSG = "Load NeuralLSP (using NeuralLSP) to enable automatic NeuralLSP diagnostics"
+const _NEURALLSP_MODULE = Ref{Union{Nothing, Module}}(nothing)
+const _NEURALLSP_BINDER = Ref{Union{Nothing, Function}}(nothing)
+const _NEURALLSP_LINT_ON_REFRESH = Ref{Union{Nothing, Function}}(nothing)
+const _NEURALLSP_LINT_HOOK_SUMMARY = Ref{Union{Nothing, Function}}(nothing)
+const _NEURALLSP_LINT_FILE = Ref{Union{Nothing, Function}}(nothing)
+const _NEURALLSP_LINT_PROJECT = Ref{Union{Nothing, Function}}(nothing)
+
+"""
+    neurallsp_available() -> Bool
+    Api.neurallsp_available() -> Bool
+
+Return `true` when the optional weak dependency `NeuralLSP` (`PaletteNeuralLSPExt`)
+is loaded in the current Julia session, or `false` when unloaded.
+"""
+neurallsp_available()::Bool = _NEURALLSP_BINDER[] !== nothing
+
+function _register_neurallsp_extension!(
+    nlsp_mod::Module,
+    binder::Function;
+    lint_on_refresh_fn::Union{Nothing, Function} = nothing,
+    lint_refresh_summary_fn::Union{Nothing, Function} = nothing,
+    lint_file_fn::Union{Nothing, Function} = nothing,
+    lint_project_fn::Union{Nothing, Function} = nothing,
+)
+    _NEURALLSP_MODULE[] = nlsp_mod
+    _NEURALLSP_BINDER[] = binder
+    _NEURALLSP_LINT_ON_REFRESH[] = lint_on_refresh_fn
+    _NEURALLSP_LINT_HOOK_SUMMARY[] = lint_refresh_summary_fn
+    _NEURALLSP_LINT_FILE[] = lint_file_fn
+    _NEURALLSP_LINT_PROJECT[] = lint_project_fn
+    if isdefined(@__MODULE__, :Pharos) && isdefined(Pharos, :_REFRESH_LINT_HOOK)
+        Pharos._REFRESH_LINT_HOOK[] = lint_refresh_summary_fn
+    end
+    if isdefined(@__MODULE__, :GLOBAL_STATE) && GLOBAL_STATE[] !== nothing
+        try
+            bind_neurallsp!(GLOBAL_STATE[].eval_module)
+        catch err
+            (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+        end
+    end
+    return nothing
+end
+
+"""
+    bind_neurallsp!(mod)
+
+Bind available `NeuralLSP` helpers (`NeuralLSP`, `lint_on_refresh`, `lint_file`,
+`lint_project`) onto session module `mod` when `PaletteNeuralLSPExt` is loaded.
+No-op when `NeuralLSP` is not loaded, and idempotent across repeated calls.
+"""
+function bind_neurallsp!(mod::Module)
+    binder = _NEURALLSP_BINDER[]
+    binder === nothing && return nothing
+    Base.invokelatest(binder, mod)
+    return nothing
+end
+
+"""
+    lint_on_refresh(paths::AbstractVector{<:AbstractString}; target="pharos_refresh")
+    Api.lint_on_refresh(paths; target="pharos_refresh")
+
+Run `NeuralLSP.lint_on_refresh` on the given `.jl` paths when `PaletteNeuralLSPExt`
+is loaded. Returns a clean load hint when `NeuralLSP` is unloaded.
+"""
+function lint_on_refresh(paths::AbstractVector{<:AbstractString}; target::AbstractString="pharos_refresh")
+    fn = _NEURALLSP_LINT_ON_REFRESH[]
+    fn === nothing && return _NEURALLSP_MISSING_MSG
+    return Base.invokelatest(fn, paths; target)
+end
+
+"""
+    lint_file(path::AbstractString)
+    Api.lint_file(path)
+
+Run `NeuralLSP.lint_file` when `PaletteNeuralLSPExt` is loaded.
+"""
+function lint_file(path::AbstractString)
+    fn = _NEURALLSP_LINT_FILE[]
+    fn === nothing && return _NEURALLSP_MISSING_MSG
+    return Base.invokelatest(fn, String(path))
+end
+
+"""
+    lint_project(root=default_codegraph_root())
+    Api.lint_project(root)
+
+Run `NeuralLSP.lint_project` when `PaletteNeuralLSPExt` is loaded.
+"""
+function lint_project(root::AbstractString=default_codegraph_root())
+    fn = _NEURALLSP_LINT_PROJECT[]
+    fn === nothing && return _NEURALLSP_MISSING_MSG
+    return Base.invokelatest(fn, String(root))
+end
+
 #==============================================================================
 PHASE 2: Operator Types & Vocabulary (leaf types first)
 ==============================================================================#
@@ -366,6 +461,7 @@ mutable struct KernelState
         Core.eval(state.eval_module, :(ls(path::AbstractString=".") = readdir(path)))
         bind_joovy!(state.eval_module)
         bind_orceincore!(state.eval_module)
+        bind_neurallsp!(state.eval_module)
         if ccall(:jl_generating_output, Cint, ()) == 0
             scope_sym = nameof(state.eval_module)
             if startswith(string(scope_sym), "KernelScope_") &&
@@ -1341,6 +1437,11 @@ stress(cmd::AbstractString; kwargs...) = Palette.stress(cmd; kwargs...)
 orceincore_available() = Palette.orceincore_available()
 omniscient(args...; kwargs...) = Palette.omniscient(args...; kwargs...)
 physics_warp(args...; kwargs...) = Palette.physics_warp(args...; kwargs...)
+neurallsp_available() = Palette.neurallsp_available()
+lint_on_refresh(paths::AbstractVector{<:AbstractString}; target::AbstractString="pharos_refresh") =
+    Palette.lint_on_refresh(paths; target)
+lint_file(path::AbstractString) = Palette.lint_file(path)
+lint_project(root::AbstractString=Palette.default_codegraph_root()) = Palette.lint_project(root)
 end
 
 # Bindings the kernel creates in every session module. They are not the
@@ -1355,6 +1456,7 @@ const KERNEL_BINDINGS = (:eval, :include, :bash, Symbol("@sh_str"), Symbol("@eph
                          :when_first, :fork_from, :causal_blame, :causal_blame_branches,
                          :compile_physics_warp, :physics_warp,
                          Symbol("@omniscient"), Symbol("@why"), Symbol("@physics_warp"),
+                         :NeuralLSP, :lint_on_refresh, :lint_file, :lint_project,
                          :ans, :PAYLOAD, :Main)
 
 """
@@ -1927,7 +2029,7 @@ function enable_shared_depot!(path::AbstractString=joinpath(homedir(), ".julia")
 end
 
 const _MAIN_SYNC_EXCLUDED_NAMES = Set{Symbol}((
-    :Base, :Core, :Main, :Palette, :Api, :Pharos, :Joovy, :OrceinCore,
+    :Base, :Core, :Main, :Palette, :Api, :Pharos, :Joovy, :OrceinCore, :NeuralLSP,
     :UUIDs, :Dates, :JSON, :SHA, :Sockets, :Serialization, :Test,
     :Statistics, :PrecompileTools, :REPL, :InteractiveUtils, :LinearAlgebra, :Random,
     :Pkg, :Printf, :Mmap, :Markdown, :Logging, :TOML, :Artifacts, :Downloads,

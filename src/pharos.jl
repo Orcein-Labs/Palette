@@ -809,11 +809,51 @@ function CodeGraph(
 end
 
 const _LAST_GRAPH = Ref{Union{Nothing, CodeGraph}}(nothing)
+const _REFRESH_LINT_HOOK = Ref{Union{Nothing, Function}}(nothing)
+
+function _run_refresh_lint_hook!(g::CodeGraph)
+    hook = _REFRESH_LINT_HOOK[]
+    hook === nothing && return nothing
+    reparsed = get(g.last, "reparsed_paths", String[])
+    isempty(reparsed) && return nothing
+    jl_paths = String[]
+    for rel in reparsed
+        endswith(rel, ".jl") || continue
+        ap = joinpath(g.root, rel)
+        isfile(ap) && push!(jl_paths, ap)
+    end
+    isempty(jl_paths) && return nothing
+    t0 = time_ns()
+    try
+        summary = Base.invokelatest(hook, jl_paths; target=g.root)
+        elapsed_ms = round((time_ns() - t0) / 1.0e6; digits=3)
+        if summary !== nothing
+            g.last["neurallsp"] = merge(summary, (elapsed_ms = elapsed_ms,))
+        end
+    catch err
+        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+        g.last["neurallsp"] = (
+            ok = true,
+            error_count = 0,
+            warning_count = 0,
+            hint_count = 0,
+            files = jl_paths,
+            diagnostics = NamedTuple[],
+            terminal = "",
+            report = nothing,
+            elapsed_ms = round((time_ns() - t0) / 1.0e6; digits=3),
+            hook_error = sprint(showerror, err),
+        )
+    end
+    return get(g.last, "neurallsp", nothing)
+end
 
 "Re-scan changed files. Unchanged stamps are skipped, touched files are re-hashed, and only changed bytes are parsed."
 function refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothing)
     _LAST_GRAPH[] = g
-    return _refresh!(g; files, full, exclude)
+    _refresh!(g; files, full, exclude)
+    _run_refresh_lint_hook!(g)
+    return g
 end
 
 "Refresh the active or last CodeGraph (or build one for the active workspace root)."
