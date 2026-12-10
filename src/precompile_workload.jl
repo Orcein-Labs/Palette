@@ -10,6 +10,7 @@
 # and the kernel state is discarded afterwards.
 baremodule WorkloadScope
 using Base
+_wl_ref_target(x::Int) = x + 1
 end
 # @compile_workload also keeps what the workload compiles in other packages'
 # methods, such as JSON's parser and Base's show methods for common results.
@@ -147,6 +148,15 @@ end
                 bench_compare(x -> x + 1, x -> x + 1, 1; warmup=0, samples=2)
                 inspect_ircode(+, (Int, Int))
                 inspect_effects(+, (Int, Int))
+                let w_ref = Base.get_world_counter(),
+                    interp_ref = _ReferenceOverlayInterpreter(REFERENCE_MT, w_ref)
+                    try
+                        Base.code_ircode(WorkloadScope._wl_ref_target, Tuple{Int}; world=w_ref, interp=interp_ref)
+                        Base.code_ircode(_overlay_apply, Tuple{typeof(WorkloadScope._wl_ref_target), Int}; world=w_ref, interp=interp_ref)
+                        Base.code_ircode(_overlay_kwapply, Tuple{@NamedTuple{a::Int}, typeof(WorkloadScope._wl_ref_target), Int}; world=w_ref, interp=interp_ref)
+                    catch
+                    end
+                end
                 branch!(:_wl_b; mod=WorkloadScope)
                 branches(; mod=WorkloadScope)
                 diff_branch(:_wl_b, :main; mod=WorkloadScope)

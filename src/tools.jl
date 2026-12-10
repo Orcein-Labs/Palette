@@ -413,8 +413,19 @@ function _cite_codegraph!(g::Pharos.CodeGraph, key::AbstractString)
     if costs !== nothing
         cited = get!(Vector{Dict{String, Any}}, costs, "codegraph")
         filter!(c -> c["root"] != key_str, cited)
-        push!(cited, Dict{String, Any}("root" => key_str, "digest" => Pharos.digest(g), "files" => length(g.files),
-                                       "reparsed_paths" => copy(g.last["reparsed_paths"]), "seconds" => g.last["seconds"]))
+        entry = Dict{String, Any}("root" => key_str, "digest" => Pharos.digest(g), "files" => length(g.files),
+                                       "reparsed_paths" => copy(g.last["reparsed_paths"]), "seconds" => g.last["seconds"])
+        if haskey(g.last, "neurallsp")
+            nl = g.last["neurallsp"]
+            entry["neurallsp"] = Dict{String, Any}(
+                "ok" => nl.ok,
+                "error_count" => nl.error_count,
+                "warning_count" => nl.warning_count,
+                "hint_count" => nl.hint_count,
+                "elapsed_ms" => nl.elapsed_ms,
+            )
+        end
+        push!(cited, entry)
     end
     return g
 end
@@ -770,7 +781,7 @@ Palette Session & Code Tools:
 """,
     :jobs => """
 Palette Async Detached Background Jobs & Subprocess Isolation:
-  Api.sandbox_eval(code; check_bounds=:yes, max_threads=1, nthreads=1, timeout_s=30.0, project=nothing, env=Dict())
+  Api.sandbox_eval(code; check_bounds=:auto, max_threads=1, nthreads=1, timeout_s=30.0, project=nothing, env=Dict())
   Api.pkg_test(pkg_dir; offline=true, max_threads=1, timeout_s=600)
   Api.spawn_job(code_or_file; name="", project=nothing, nthreads=1, blas_threads=1)
   Api.spawn_job(cmd::Cmd; name="", cwd=pwd(), env=nothing)
@@ -847,6 +858,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :pharos_impact => :code, :format_impact => :code, :find_callers_across => :code,
     :sniper_tests => :code,
     :check_files => :code, :patch_file => :code, :summary => :code,
+    :neurallsp_available => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
     # :perf
     :bench => :perf, :bench_compare => :perf, Symbol("@bench") => :perf,
     Symbol("@alloc_barrier") => :perf, :alloc_breakdown => :perf,
@@ -1065,6 +1077,22 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
     :physics_warp => (
         "Api.physics_warp(:rounding_microscope, f, args...)  # or @physics_warp :nan_birth_cert f(x)",
         "Optional weakdep hook: requires `using OrceinCore`; returns a clean load hint when OrceinCore is unloaded.",
+    ),
+    :neurallsp_available => (
+        "Api.neurallsp_available() || @warn \"Run `using NeuralLSP` to enable automatic refresh diagnostics\"",
+        "Returns false with zero overhead until `using NeuralLSP` loads PaletteNeuralLSPExt.",
+    ),
+    :lint_on_refresh => (
+        "Api.lint_on_refresh([\"src/foo.jl\"]; target=\"pharos_refresh\")",
+        "Optional weakdep hook: automatically triggered on Pharos.refresh! & Api.patch_file when NeuralLSP is loaded.",
+    ),
+    :lint_file => (
+        "Api.lint_file(\"src/foo.jl\")",
+        "Optional weakdep hook: runs NeuralLSP.lint_file when NeuralLSP is loaded.",
+    ),
+    :lint_project => (
+        "Api.lint_project(\"path/to/repo\")",
+        "Optional weakdep hook: runs NeuralLSP.lint_project when NeuralLSP is loaded.",
     ),
 )
 

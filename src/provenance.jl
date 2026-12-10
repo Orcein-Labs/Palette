@@ -9,6 +9,7 @@ end
 function named_statement_sources(ex)
     files = Dict{String, Any}()
     for tok in _statement_path_tokens(ex)
+        (!occursin('\n', tok) && !occursin('\0', tok) && ncodeunits(tok) <= 255) || continue
         path = abspath(WORKSPACE_ROOT[], tok)
         startswith(path, WORKSPACE_ROOT[] * "/") && isfile(path) || continue
         evidence = source_evidence(path)

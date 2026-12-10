@@ -375,9 +375,24 @@ and `@noinline` calls inside other functions — with **zero global method-table
 and **100% thread isolation**. Functions owned by Core, Base or Palette are refused.
 Registrations are not saved across a kernel revival.
 """
-function reference!(f, sig::Type{<:Tuple}, impl)
+function _validate_reference_target(f)
     f isa Function || error("reference! takes a function, not a $(typeof(f))")
-    kernel_owned(parentmodule(f)) && error("$(f) belongs to $(Base.moduleroot(parentmodule(f))): the kernel runs on it, so it cannot be replaced")
+    mod = parentmodule(f)
+    kernel_owned(mod) && error("$(f) belongs to $(Base.moduleroot(mod)): the kernel runs on it, so it cannot be replaced")
+    mod_name = String(nameof(mod))
+    startswith(mod_name, "Isolated_") &&
+        error("reference! does not support ephemeral eval_isolated functions ($(mod_name).$(nameof(f))); define a named top-level function in a persistent module or session scope")
+    ft = typeof(f)
+    Base.issingletontype(ft) ||
+        error("reference! does not support stateful closures or non-singleton callables ($(ft)); define a named top-level function without captured locals")
+    fname = String(nameof(f))
+    occursin('#', fname) &&
+        error("reference! does not support anonymous call-scoped functions ($(fname) :: $(ft)); define a named function instead")
+    return nothing
+end
+
+function reference!(f, sig::Type{<:Tuple}, impl)
+    _validate_reference_target(f)
     sig isa DataType && !any(T -> T isa Core.TypeofVararg, sig.parameters) ||
         error("reference! needs a fixed-arity signature such as Tuple{Vector{Float64}}, not $sig")
     hasmethod(impl, sig) || error("the reference implementation has no method for $sig")
@@ -451,12 +466,16 @@ function _run_in_overlay(mt::Core.MethodTable, f::F, args::Vararg{Any, N}; kw...
                 end
             end
         end
+        m_apply = try Base.invokelatest(which, _overlay_apply, Tuple{F, arg_ts...}) catch; nothing end
+        isva_apply = m_apply !== nothing && m_apply.isva
         ir_pairs = try Base.code_ircode(_overlay_apply, Tuple{F, arg_ts...}; world, interp) catch; () end
         if length(ir_pairs) == 1
             ir2 = CC.copy(ir_pairs[1][1])
             ir2.argtypes[1] = Tuple{}
-            if length(ir2.argtypes) == 2 + length(args)
-                oc = Core.OpaqueClosure(ir2)
+            expected_nargs = isva_apply ? m_apply.nargs : 2 + length(args)
+            tail_ok = !isva_apply || (CC.widenconst(ir2.argtypes[end]) <: Tuple)
+            if length(ir2.argtypes) == expected_nargs && tail_ok
+                oc = Core.OpaqueClosure(ir2; isva=isva_apply)
                 return oc(f, args...)
             end
         end

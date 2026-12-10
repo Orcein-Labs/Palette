@@ -15,16 +15,19 @@ UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
 [weakdeps]
 Joovy = "f0a2e3b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b"
+NeuralLSP = "e7b3c9d1-4a2f-4e8b-9c10-2d6f8a1e3b5c"
 OrceinCore = "a7e4c1d0-9b3f-4e2a-8c6d-1f5a90b2e4c7"
 
 [extensions]
 PaletteJoovyExt = "Joovy"
+PaletteNeuralLSPExt = "NeuralLSP"
 PaletteOrceinCoreExt = "OrceinCore"
 
 [compat]
 Dates = "1"
 JSON = "0.21, 1"
 Joovy = "0.4.1"
+NeuralLSP = "0.1"
 OrceinCore = "0.1"
 PrecompileTools = "1"
 SHA = "0.7, 1"

@@ -332,7 +332,8 @@ function spawn_job(code_or_file::AbstractString;
 
     raw = String(code_or_file)
     job_id = "job-$(Dates.format(Dates.now(), "yyyymmdd_HHMMSS"))-$(bytes2hex(rand(UInt8, 4)))"
-    is_script_path = file || (!occursin('\n', raw) && endswith(strip(raw), ".jl") && isfile(strip(raw)))
+    raw_s = strip(raw)
+    is_script_path = file || (!occursin('\n', raw) && ncodeunits(raw_s) <= 255 && endswith(raw_s, ".jl") && isfile(raw_s))
     script_path = if is_script_path
         p = abspath(expanduser(strip(raw)))
         isfile(p) || throw(ArgumentError("spawn_job: Julia script file does not exist: $p"))
@@ -761,6 +762,7 @@ function patch_file(path::AbstractString,
         after_sha = bytes2hex(sha256(new_content))
         preview = _compact_diff_preview(old_content, new_content)
         reparsed = String[]
+        nlsp_res = nothing
 
         if !dry_run && new_content != old_content
             fmode = try
@@ -784,8 +786,25 @@ function patch_file(path::AbstractString,
                         rel = norm_ap[ncodeunits(prefix)+1:end]
                         Pharos.refresh!(g; files=String[rel])
                         append!(reparsed, get(g.last, "reparsed_paths", String[]))
+                        nlsp_res = get(g.last, "neurallsp", nothing)
                     end
                 end
+            end
+            if nlsp_res === nothing && endswith(ap, ".jl")
+                hook = _NEURALLSP_LINT_HOOK_SUMMARY[]
+                if hook !== nothing
+                    t_lint0 = time_ns()
+                    nlsp_res = try
+                        s = Base.invokelatest(hook, String[ap]; target=ap)
+                        s === nothing ? nothing : merge(s, (elapsed_ms = round((time_ns() - t_lint0) / 1.0e6; digits=3),))
+                    catch err
+                        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+                        nothing
+                    end
+                end
+            end
+            if nlsp_res !== nothing && (!nlsp_res.ok || nlsp_res.warning_count > 0 || nlsp_res.error_count > 0) && !isempty(nlsp_res.terminal)
+                println(nlsp_res.terminal)
             end
         end
 
@@ -800,6 +819,7 @@ function patch_file(path::AbstractString,
             bytes_delta = ncodeunits(new_content) - ncodeunits(old_content),
             reparsed_paths = reparsed,
             diff_preview = preview,
+            neurallsp = nlsp_res,
         )
     end)
 end
@@ -944,7 +964,7 @@ function _tail_summary(out_s::AbstractString, err_s::AbstractString; max_lines::
 end
 
 """
-    Palette.sandbox_eval(code::AbstractString; check_bounds=:yes, nthreads=1, max_threads=nothing, timeout_s=30.0, project=nothing, env=Dict{String, String}())
+    Palette.sandbox_eval(code::AbstractString; check_bounds=:auto, nthreads=1, max_threads=nothing, timeout_s=30.0, project=nothing, env=Dict{String, String}())
         -> NamedTuple{(:ok, :exit_code, :timed_out, :stdout, :stderr, :wall_ms), Tuple{Bool, Int, Bool, String, String, Float64}}
 
 Evaluate Julia `code` in a fresh, disposable `julia --startup-file=no --threads=<threads> --check-bounds=<check_bounds>`
@@ -952,13 +972,14 @@ subprocess so destructive global mutations (e.g. `Base` type piracy), package lo
 crashes, or runaway hangs cannot contaminate the parent Julia session. Forces
 `JULIA_NUM_THREADS=<threads>` and `OPENBLAS_NUM_THREADS=1` (both overridable via `env`),
 kills the child process group cleanly on `timeout_s` without leaving zombies, and captures
-`stdout`, `stderr`, `exit_code`, and `wall_ms`.
+`stdout`, `stderr`, `exit_code`, and `wall_ms`. Defaults to `check_bounds=:auto` so shared
+precompile caches are not invalidated.
 """
 function sandbox_eval(
     code::AbstractString;
     nthreads::Integer = 1,
     max_threads::Union{Nothing, Integer} = nothing,
-    check_bounds::Union{Symbol, AbstractString} = :yes,
+    check_bounds::Union{Symbol, AbstractString} = :auto,
     timeout_s::Real = 30.0,
     project::Union{Nothing, AbstractString} = nothing,
     env::AbstractDict = Dict{String, String}(),

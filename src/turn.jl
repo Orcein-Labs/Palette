@@ -759,7 +759,9 @@ file_stamp(path) = (st = stat(path); (st.mtime, Int(st.size)))
 function note_file!(path::AbstractString, call::Int)
     root = WORKSPACE_ROOT[]
     isempty(root) && return
-    full = abspath(root, path)
+    s = String(path)
+    (!occursin('\n', s) && !occursin('\0', s) && ncodeunits(s) <= 255) || return
+    full = abspath(root, s)
     startswith(full, root * "/") && isfile(full) || return
     (haskey(USED_FILES, full) || length(USED_FILES) < MAX_USED_FILES) || return
     USED_FILES[full] = (file_stamp(full), call)
@@ -779,7 +781,7 @@ end
 function _statement_path_tokens(ex)
     tokens = String[]
     seen = Set{String}()
-    add!(s::AbstractString) = (tok = String(s); isempty(tok) || length(tok) > 4096 || tok in seen || (push!(seen, tok); push!(tokens, tok)))
+    add!(s::AbstractString) = (tok = String(s); isempty(tok) || occursin('\n', tok) || occursin('\0', tok) || ncodeunits(tok) > 255 || tok in seen || (push!(seen, tok); push!(tokens, tok)))
     for lit in string_literals!(String[], ex)
         add!(lit)
         for qm in eachmatch(r"'([^'\n]+)'|\"([^\"\n]+)\"", lit)
