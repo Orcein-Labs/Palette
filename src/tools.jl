@@ -856,7 +856,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :locate => :code, :references => :code, :grep_defs => :code, :audit_structs => :code,
     :find_duplicates => :code, :dupes => :code, :fields => :code, :callgraph => :code,
     :pharos_impact => :code, :format_impact => :code, :find_callers_across => :code,
-    :sniper_tests => :code,
+    :sniper_tests => :code, :workspace_git_board => :code,
     :check_files => :code, :patch_file => :code, :summary => :code,
     :neurallsp_available => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
     # :perf
@@ -961,6 +961,10 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
     :check_files => (
         "Api.check_files([\"src/a.jl\", \"src/b.jl\"])",
         "Parses Julia syntax via Meta.parseall and incrementally refreshes those files in Pharos.",
+    ),
+    :workspace_git_board => (
+        "board = Api.workspace_git_board([root1, root2])",
+        "Reports git/worktree status, branch, HEAD, dirty counts, and ahead/behind across roots.",
     ),
     :bench => (
         "Api.bench(f, x, y; warmup=2, samples=11)",

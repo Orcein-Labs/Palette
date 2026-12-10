@@ -140,12 +140,22 @@ end
                 Api.dupes(; graph=g_api2)
                 Api.pharos_impact("f_wl"; graph=g_api2, max_depth=2)
                 sprint(show, MIME"text/plain"(), g_api2)
+                Pharos.refresh!(g_api2)
+                patch_file(joinpath(p_repo, "a.jl"), "f_wl(s::S) = s.x + 1", "f_wl(s::S) = s.x + 2"; graph=g_api2)
+                Api.audit_structs(g_api2)
+                Api.sniper_tests(p_repo; changed_files=["a.jl"])
+                Api.workspace_git_board(p_repo)
                 Pharos.selftest_security(p_tmp)
                 Api.lab()
                 Api.lab(:code)
                 Api.lab("grep")
                 Api.lab(:definitions)
                 bench_compare(x -> x + 1, x -> x + 1, 1; warmup=0, samples=2)
+                Api.certify_kernel(WorkloadScope._wl_ref_target, (Int,), 1; allow_any=false, allow_alloc=false, allow_mut=false)
+                try
+                    Api.sandbox_eval("1 + 1"; timeout_s=15.0)
+                catch
+                end
                 inspect_ircode(+, (Int, Int))
                 inspect_effects(+, (Int, Int))
                 let w_ref = Base.get_world_counter(),
