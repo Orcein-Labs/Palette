@@ -1558,3 +1558,67 @@ function lab(query::Union{Nothing, Symbol, AbstractString, Function, Module}=not
         return _lab_search(String(query), entries; limit)
     end
 end
+
+"""
+    Api.workspace_git_board(roots::AbstractVector{<:AbstractString}) -> Vector{NamedTuple}
+    Api.workspace_git_board(root::AbstractString=default_codegraph_root()) -> Vector{NamedTuple}
+
+Inspect git repository/worktree status across one or more workspace roots, handling
+both standard `.git` directories and `git worktree` `.git` pointer files.
+Returns `(root, is_git, is_worktree, branch, head, dirty, modified, untracked, ahead, behind)`.
+"""
+function workspace_git_board(roots::AbstractVector{<:AbstractString})
+    RowT = NamedTuple{
+        (:root, :is_git, :is_worktree, :branch, :head, :dirty, :modified, :untracked, :ahead, :behind),
+        Tuple{String, Bool, Bool, String, String, Bool, Int, Int, Int, Int},
+    }
+    return _timed_op("palette.workspace_git_board", () -> begin
+        out = RowT[]
+        for raw_r in roots
+            root = abspath(String(raw_r))
+            dotgit = joinpath(root, ".git")
+            is_wt = isfile(dotgit)
+            has_git = is_wt || isdir(dotgit) || Pharos._has_git_worktree(root)
+            if !isdir(root) || !has_git || Sys.which("git") === nothing
+                push!(out, (root=root, is_git=false, is_worktree=false, branch="", head="",
+                            dirty=false, modified=0, untracked=0, ahead=0, behind=0))
+                continue
+            end
+            status_txt = try
+                read(pipeline(`git -C $root status --porcelain=v2 --branch`, stderr=devnull), String)
+            catch
+                ""
+            end
+            branch = ""
+            head = ""
+            ahead = 0
+            behind = 0
+            modified = 0
+            untracked = 0
+            for ln in eachsplit(status_txt, '\n'; keepempty=false)
+                if startswith(ln, "# branch.oid ")
+                    oid = strip(SubString(ln, 14))
+                    head = oid == "(initial)" ? "" : String(first(oid, min(12, ncodeunits(oid))))
+                elseif startswith(ln, "# branch.head ")
+                    branch = String(strip(SubString(ln, 15)))
+                elseif startswith(ln, "# branch.ab ")
+                    ab = split(strip(SubString(ln, 13)))
+                    if length(ab) >= 2
+                        ahead = something(tryparse(Int, replace(ab[1], "+" => "")), 0)
+                        behind = something(tryparse(Int, replace(ab[2], "-" => "")), 0)
+                    end
+                elseif startswith(ln, "? ")
+                    untracked += 1
+                elseif !startswith(ln, "# ")
+                    modified += 1
+                end
+            end
+            push!(out, (root=root, is_git=true, is_worktree=is_wt, branch=branch, head=head,
+                        dirty=(modified + untracked) > 0, modified=modified, untracked=untracked,
+                        ahead=ahead, behind=behind))
+        end
+        return out
+    end)
+end
+
+workspace_git_board(root::AbstractString=default_codegraph_root()) = workspace_git_board(String[String(root)])

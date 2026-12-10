@@ -1323,6 +1323,8 @@ find_callers_across(sym::Union{AbstractString, Symbol}; graph=nothing, root=noth
     Palette.find_callers_across(sym; graph, root, path_prefix, match)
 check_files(paths; graph=nothing, root=nothing) =
     Palette.check_files(paths; graph, root)
+workspace_git_board(roots::AbstractVector{<:AbstractString}) = Palette.workspace_git_board(roots)
+workspace_git_board(root::AbstractString=Palette.default_codegraph_root()) = Palette.workspace_git_board(root)
 help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing) = Palette.help(topic)
 lab(query::Union{Nothing, Symbol, AbstractString, Function, Module}=nothing; limit::Int=8) = Palette.lab(query; limit)
 bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, dims::Tuple{Vararg{Integer}}; offset::Integer=0) where {T} =

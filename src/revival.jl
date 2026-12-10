@@ -1782,9 +1782,17 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
             continue
         end
         if _is_snapshot_skipped_type(v)
-            b["class"] = "runtime"
-            b["reason"] = "rebuildable index cache ($(short_type(v))); skipped by snapshot"
-            b["recipe"] = recipe(name, setcall)
+            if isdefined(@__MODULE__, :Pharos) && v isa Pharos.CodeGraph
+                b["class"] = "codegraph"
+                b["codegraph"] = Dict{String, Any}(
+                    "root" => String(v.root),
+                    "digest" => String(Pharos.digest(v)),
+                )
+            else
+                b["class"] = "runtime"
+                b["reason"] = "rebuildable index cache ($(short_type(v))); skipped by snapshot"
+                b["recipe"] = recipe(name, setcall)
+            end
             b["files"] = [[p, evidence["stamp"]] for (p, evidence) in binding_sources(b["origin"], setcall)]
             push!(bindings, b)
             continue
@@ -2566,6 +2574,34 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
         end
     end
 
+    # Rehydrate Pharos.CodeGraph bindings sub-second from persisted (root, digest) metadata + disk cache.
+    cg_rehydrated = Dict{String, Bool}()
+    for (n, b) in bindings
+        b["class"] == "codegraph" || continue
+        spec = get(b, "codegraph", nothing)
+        if !(spec isa AbstractDict)
+            b["class"] = "runtime"
+            b["reason"] = "CodeGraph revival metadata is missing"
+            continue
+        end
+        cg_root = String(get(spec, "root", ""))
+        saved_digest = String(get(spec, "digest", ""))
+        if !isdir(cg_root) || !isdefined(@__MODULE__, :Pharos)
+            b["class"] = "runtime"
+            b["reason"] = "CodeGraph root is unavailable: $cg_root"
+            continue
+        end
+        try
+            g, _ = _load_codegraph!(cg_root; use_cache=true)
+            Core.eval(mod, Expr(b["const"] ? :const : :global, Expr(:(=), Symbol(n), QuoteNode(g))))
+            values[n] = g
+            cg_rehydrated[n] = !isempty(saved_digest) && String(Pharos.digest(g)) != saved_digest
+        catch err
+            b["class"] = "runtime"
+            b["reason"] = "CodeGraph rehydration for $cg_root failed: $(first(sprint(showerror, err), 160))"
+        end
+    end
+
     # Check each binding against what the old kernel had: definitions first,
     # because data that refers to a definition is only as exact as it is.
     inexact = changed_packages
@@ -2616,6 +2652,14 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
         elseif cls == "pin" && haskey(values, n)
             push!(exact, fmt_binding(b))
             push!(same, n)
+        elseif cls == "codegraph" && haskey(cg_rehydrated, n)
+            if cg_rehydrated[n]
+                push!(stale, "$(fmt_binding(b)): CodeGraph files changed since snapshot (rehydrated from disk cache)")
+                push!(same, n)
+            else
+                push!(rebuilt, "$(fmt_binding(b)) (CodeGraph rehydrated)")
+                push!(same, n)
+            end
         elseif cls == "data" && haskey(values, n)
             origin = get(b, "origin", Dict{String, Any}())
             sources = binding_sources(origin, b["call"])

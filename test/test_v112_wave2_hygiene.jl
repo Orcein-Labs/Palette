@@ -170,4 +170,79 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
             @test r_ext.ok === true
         end
     end
+
+    @testset "CodeGraph (root, digest) Revival Rehydration & Api.workspace_git_board" begin
+        # 1. Pharos.CodeGraph binding persists (root, digest) and rehydrates without landing in `lost`
+        r_cg = Api.sandbox_eval("""
+        using Test, Palette
+        const Pharos = Palette.Pharos
+
+        repo = mktempdir()
+        state = mktempdir()
+        old_ws = Palette.WORKSPACE_ROOT[]
+        old_state = Palette.STATE_DIR[]
+        try
+            write(joinpath(repo, "mod.jl"), "foo(x) = x + 1\\n")
+            Palette.WORKSPACE_ROOT[] = repo
+            Palette.STATE_DIR[] = state
+            g0 = Palette.codegraph(repo)
+            expected_digest = Pharos.digest(g0)
+
+            mod = Palette.get_kernel_state().eval_module
+            Core.eval(mod, :(g_live = \$g0))
+            m = Palette.snapshot_state!(1)
+            cg_entries = filter(b -> b["name"] == "g_live", m["bindings"])
+            @test length(cg_entries) == 1
+            b_entry = cg_entries[1]
+            @test b_entry["class"] == "codegraph"
+            @test b_entry["codegraph"]["root"] == String(g0.root)
+            @test b_entry["codegraph"]["digest"] == String(expected_digest)
+
+            # Clear live cache & binding, then revive from persisted state manifest
+            Palette._evict_codegraphs!()
+            Core.eval(mod, :(g_live = nothing))
+            Palette.revive_state!(; mode=:eager, revival_summary=:full)
+            rev = Palette.Api.revival()
+            @test isempty(rev["lost"])
+            @test any(s -> occursin("g_live", s), rev["rebuilt"])
+            mod_after = Palette.get_kernel_state().eval_module
+            g_revived = Base.invokelatest(getfield, mod_after, :g_live)
+            @test g_revived isa Pharos.CodeGraph
+            @test g_revived.root == g0.root
+            @test Pharos.digest(g_revived) == expected_digest
+        finally
+            Palette._evict_codegraphs!()
+            Palette.WORKSPACE_ROOT[] = old_ws
+            Palette.STATE_DIR[] = old_state
+            rm(repo; recursive=true, force=true)
+            rm(state; recursive=true, force=true)
+        end
+        """; project=dirname(@__DIR__), timeout_s=120.0)
+        @test r_cg.ok === true
+
+        # 2. Api.workspace_git_board handles .git dirs, worktree .git files, and non-git dirs
+        palette_wt = dirname(@__DIR__)
+        non_git = mktempdir()
+        try
+            # Worktree (.git file) + main repo (.git dir, if present) + non-git dir
+            roots = String[palette_wt, non_git]
+            main_git = "/mnt/d/Code Projects/Orcein Stack/OrceinMath"
+            isdir(joinpath(main_git, ".git")) && push!(roots, main_git)
+            board = Api.workspace_git_board(roots)
+            @test length(board) == length(roots)
+            @test board[1].is_git === true
+            @test board[1].is_worktree === true
+            @test !isempty(board[1].branch)
+            @test !isempty(board[1].head)
+            @test board[2].is_git === false
+            @test board[2].is_worktree === false
+            if length(board) == 3
+                @test board[3].is_git === true
+                @test board[3].is_worktree === false
+                @test !isempty(board[3].branch)
+            end
+        finally
+            rm(non_git; recursive=true, force=true)
+        end
+    end
 end
