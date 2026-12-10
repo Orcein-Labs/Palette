@@ -773,6 +773,13 @@ function string_literals!(out::Vector{String}, ex)
     if ex isa String
         push!(out, ex)
     elseif ex isa Expr
+        if ex.head === :call && !isempty(ex.args)
+            c = ex.args[1]
+            if c === :include_string ||
+               (c isa Expr && c.head === :. && length(c.args) == 2 && c.args[2] == QuoteNode(:include_string))
+                return out
+            end
+        end
         foreach(a -> string_literals!(out, a), ex.args)
     end
     return out

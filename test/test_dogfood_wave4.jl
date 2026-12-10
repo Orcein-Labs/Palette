@@ -90,19 +90,20 @@ using Palette
             b_map = Dict(b["name"] => b for b in manifest["bindings"])
             @test b_map["big_weights"]["class"] == "ephemeral"
             @test b_map["pair_a"]["class"] == "ephemeral"
-            @test b_map["g_cache"]["class"] == "runtime"
-            @test occursin("index cache", b_map["g_cache"]["reason"])
+            @test b_map["g_cache"]["class"] == "codegraph"
+            @test haskey(b_map["g_cache"], "codegraph") && haskey(b_map["g_cache"]["codegraph"], "root")
             @test b_map["deep_chain"]["class"] == "runtime"
             @test occursin("depth", b_map["deep_chain"]["reason"])
             @test b_map["kept_scalar"]["class"] == "data"
 
-            # Revival restores kept_scalar cleanly; ephemeral bindings do NOT appear in `lost`!
+            # Revival restores kept_scalar & g_cache cleanly; ephemeral bindings do NOT appear in `lost`!
             Palette.reset_kernel_state()
             report = Palette.revive_state!()
             @test occursin("kept_scalar", report)
             @test occursin("ephemeral (RAM-only", report)
             obs = Palette.Api.revival()
             @test !any(s -> startswith(s, "big_weights "), obs["lost"])
+            @test !any(s -> startswith(s, "g_cache "), obs["lost"])
             mod = Palette.get_kernel_state().eval_module
             @test Base.invokelatest(getglobal, mod, :kept_scalar) == 42
 

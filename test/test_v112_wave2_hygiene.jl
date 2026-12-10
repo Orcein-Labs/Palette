@@ -34,11 +34,14 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
             @test t2[1].result.data.ok === true
             @test strip(t2[1].result.data.stdout) == "43"
 
-            # Direct note_file! and _statement_path_tokens guard >255B and multiline tokens
+            # Direct note_file! and _statement_path_tokens guard >255B, multiline, and include_string inline source
             @test Palette.note_file!(repeat("a", 300), 1) === nothing
             @test Palette.note_file!("line1\nline2.jl", 1) === nothing
-            toks = Palette._statement_path_tokens(Meta.parseall(repr(repeat("z", 300))))
-            @test isempty(toks)
+            @test isempty(Palette._statement_path_tokens(Meta.parseall(repr(repeat("z", 300)))))
+            @test isempty(Palette._statement_path_tokens(Meta.parseall("Base.include_string(@__MODULE__, \"src/turn.jl\")")))
+            t_inc, _ = Palette.execute_turn("Base.include_string(@__MODULE__, \"_w2_inc_val = 77; # " * repeat("q", 320) * "\")", 30.0)
+            @test t_inc[1].result.success === true
+            @test t_inc[1].result.data == 77
         finally
             Palette.WORKSPACE_ROOT[] = old_ws
             Palette.GLOBAL_STATE[] = old_state
