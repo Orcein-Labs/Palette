@@ -224,27 +224,36 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
         @test r_cg.ok === true
 
         # 2. Api.workspace_git_board handles .git dirs, worktree .git files, and non-git dirs
-        palette_wt = dirname(@__DIR__)
+        tmp_base = mktempdir()
         non_git = mktempdir()
         try
-            # Worktree (.git file) + main repo (.git dir, if present) + non-git dir
-            roots = String[palette_wt, non_git]
-            main_git = "/mnt/d/Code Projects/Orcein Stack/OrceinMath"
-            isdir(joinpath(main_git, ".git")) && push!(roots, main_git)
+            main_repo = joinpath(tmp_base, "main_repo")
+            wt_dir = joinpath(tmp_base, "wt_feature")
+            mkdir(main_repo)
+            run(Cmd(`git init -b main`; dir=main_repo))
+            run(Cmd(`git config user.email "test@example.com"`; dir=main_repo))
+            run(Cmd(`git config user.name "Test"`; dir=main_repo))
+            write(joinpath(main_repo, "README.md"), "hygiene test\n")
+            run(Cmd(`git add README.md`; dir=main_repo))
+            run(Cmd(`git commit -q -m "init"`; dir=main_repo))
+            run(Cmd(`git worktree add -q -b darwin/test-wt $wt_dir`; dir=main_repo))
+
+            # Worktree (.git file) + main repo (.git dir) + non-git dir
+            roots = String[wt_dir, non_git, main_repo]
             board = Api.workspace_git_board(roots)
-            @test length(board) == length(roots)
+            @test length(board) == 3
             @test board[1].is_git === true
             @test board[1].is_worktree === true
-            @test !isempty(board[1].branch)
+            @test board[1].branch == "darwin/test-wt"
             @test !isempty(board[1].head)
             @test board[2].is_git === false
             @test board[2].is_worktree === false
-            if length(board) == 3
-                @test board[3].is_git === true
-                @test board[3].is_worktree === false
-                @test !isempty(board[3].branch)
-            end
+            @test board[3].is_git === true
+            @test board[3].is_worktree === false
+            @test board[3].branch == "main"
+            @test !isempty(board[3].head)
         finally
+            rm(tmp_base; recursive=true, force=true)
             rm(non_git; recursive=true, force=true)
         end
     end

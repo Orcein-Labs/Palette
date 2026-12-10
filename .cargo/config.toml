@@ -2,3 +2,12 @@
 # (runtime/xtask). They are not part of the host or the bundles.
 [alias]
 xtask = "run --quiet --locked --manifest-path runtime/xtask/Cargo.toml --"
+
+# Reproducible path remapping across worktrees and Cargo registries for v1.1.4+
+[build]
+rustflags = [
+    "--remap-path-scope=all",
+    "--remap-path-prefix=/home/mattc/.cargo=/cargo",
+    "--remap-path-prefix=/mnt/d/scratch/worktrees/palette-darwin=/palette",
+    "--remap-path-prefix=/mnt/d/Code Projects/Palette=/palette",
+]
