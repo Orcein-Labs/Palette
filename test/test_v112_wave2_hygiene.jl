@@ -317,7 +317,7 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
                 write(io, UInt8['G', 'G', 'U', 'F'])
                 write(io, htol(UInt32(3)))    # version 3
                 write(io, htol(UInt64(12)))   # n_tensors
-                write(io, htol(UInt64(7)))    # n_kv
+                write(io, htol(UInt64(8)))    # n_kv
                 write_kv_str(io, "general.architecture", "qwen3moe")
                 write_kv_str(io, "general.name", "Synthetic-Test")
                 write_kv_u32(io, "qwen3moe.block_count", 40)
@@ -337,6 +337,10 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
                 write_gguf_str(io, "tokenizer.ggml.add_bos_token")
                 write(io, htol(UInt32(7)))
                 write(io, UInt8(1))
+                # High-bit UInt64 sentinel (> typemax(Int64), no InexactError)
+                write_gguf_str(io, "general.high_u64")
+                write(io, htol(UInt32(10)))
+                write(io, htol(typemax(UInt64)))
                 # Fake trailing tensor section (should never be read)
                 write(io, zeros(UInt8, 4096))
             end
@@ -344,13 +348,15 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
             @test Api.gguf_kv(gguf_path, "general.architecture") == "qwen3moe"
             @test Api.gguf_kv(gguf_path, "qwen3moe.block_count") == 40
             @test Api.gguf_kv(gguf_path, "tokenizer.ggml.add_bos_token") === true
+            @test Api.gguf_kv(gguf_path, "general.high_u64") === typemax(UInt64)
             @test Api.gguf_kv(gguf_path, "tokenizer.ggml.tokens") == Any["<bos>", "<eos>", "hello"]
             @test Api.gguf_kv(gguf_path, "nonexistent.key"; default=:missing_sentinel) === :missing_sentinel
 
             sm = Api.gguf_summary(gguf_path)
             @test sm.version == 3
             @test sm.n_tensors == 12
-            @test sm.n_kv == 7
+            @test sm.n_kv == 8
+            @test sm.kv["general.high_u64"] === typemax(UInt64)
             @test sm.architecture == "qwen3moe"
             @test sm.name == "Synthetic-Test"
             @test sm.block_count == 40

@@ -1613,6 +1613,16 @@ function parse_complete(code::AbstractString; filename="none")
     return parsed
 end
 
+function _try_parseall(code::AbstractString; filename::AbstractString="none")
+    return try
+        ex = Meta.parseall(code; filename)
+        check_parse_errors(ex)
+        ex
+    catch
+        nothing
+    end
+end
+
 """
     softscope(ex)
 

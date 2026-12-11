@@ -254,7 +254,8 @@ function include_observed(mod, path::AbstractString)
         if evidence !== nothing
             after = Base.invokelatest(binding_ids, mod)
             defs = try file_definitions(full; eval_mod=mod) catch; Tuple{String, Any}[] end
-            statements = try top_statements(Meta.parseall(read(full, String))) catch; Any[] end
+            parsed_src = try _try_parseall(read(full, String)) catch; nothing end
+            statements = parsed_src === nothing ? Any[] : top_statements(parsed_src)
             declared = Set(Symbol(n) for (_, st) in defs for n in statement_names(st))
             union!(declared, reduce(union, (assigned_symbols(st) for st in statements); init=Set{Symbol}()))
             for (name, id) in after

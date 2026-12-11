@@ -124,7 +124,8 @@ end
 function included_files(path::String, depth::Int=0)
     (depth > 8 || !isfile(path)) && return String[]
     out = [path]
-    ex = try Meta.parseall(read(path, String); filename=path) catch; return out end
+    ex = try _try_parseall(read(path, String); filename=path) catch; nothing end
+    ex === nothing && return out
     for st in top_statements(ex)
         definition_kind(st) == "include" && append!(out, included_files(abspath(dirname(path), st.args[2]), depth + 1))
     end

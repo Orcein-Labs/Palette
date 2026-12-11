@@ -1683,7 +1683,10 @@ function _gguf_read_scalar(io::IO, vtype::UInt32)
     vtype == UInt32(5)  && return Int(ltoh(read(io, Int32)))
     vtype == UInt32(6)  && return ltoh(read(io, Float32))
     vtype == UInt32(7)  && return (read(io, UInt8) != 0x00)
-    vtype == UInt32(10) && return Int(ltoh(read(io, UInt64)))
+    vtype == UInt32(10) && begin
+        u = ltoh(read(io, UInt64))
+        return u <= UInt64(typemax(Int)) ? Int(u) : u
+    end
     vtype == UInt32(11) && return Int(ltoh(read(io, Int64)))
     vtype == UInt32(12) && return ltoh(read(io, Float64))
     throw(ArgumentError("Unsupported GGUF scalar type tag: $(vtype)"))
