@@ -58,11 +58,8 @@ function interpolated_undefined_name(err::AbstractString, code::AbstractString)
     m = match(r"UndefVarError: `([^`]+)`", err)
     m === nothing && return nothing
     name = Symbol(m[1])
-    ex = try
-        Meta.parseall(code)
-    catch
-        return nothing
-    end
+    ex = _try_parseall(code)
+    ex === nothing && return nothing
     found = Ref(false)
     walk(x) = x isa Expr && (x.head === :string && any(a -> a === name || (a isa Expr && name in collect_symbols(a)), x.args) ?
                              (found[] = true) : foreach(walk, x.args))

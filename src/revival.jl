@@ -592,7 +592,7 @@ function _extract_pin_recipe(fn::Function, name::Symbol)
     # When fn was defined on disk (e.g. include(...) or test files), prefer that file;
     # otherwise (in-turn "call N" code) check the active statement AST first.
     if !isempty(target_file) && isfile(target_file)
-        parsed = try Meta.parseall(read(target_file, String); filename=target_file) catch; nothing end
+        parsed = try _try_parseall(read(target_file, String); filename=target_file) catch; nothing end
         parsed === nothing || (lam = _find_pin_lambda(parsed, name, target_line))
     end
     if lam === nothing
@@ -603,7 +603,7 @@ function _extract_pin_recipe(fn::Function, name::Symbol)
         cnum = tryparse(Int, target_file[6:end])
         rec = cnum === nothing ? nothing : _history_entry(state, cnum)
         if rec !== nothing
-            parsed = try Meta.parseall(rec.code; filename=target_file) catch; nothing end
+            parsed = _try_parseall(rec.code; filename=target_file)
             parsed === nothing || (lam = _find_pin_lambda(parsed, name, target_line))
         end
     end
@@ -1548,11 +1548,8 @@ function recipe(name::String, call::Int)
     rec === nothing && return ""
     code = rec.code
     isempty(code) && return ""
-    ex = try
-        Meta.parseall(code)
-    catch
-        return first(replace(code, r"\s+" => " "), MAX_RECIPE_CHARS)
-    end
+    ex = _try_parseall(code)
+    ex === nothing && return first(replace(code, r"\s+" => " "), MAX_RECIPE_CHARS)
     for st in top_statements(ex)
         st isa Expr && st.head in (:(=), :const, :global) || continue
         lhs = st.head === :(=) ? st.args[1] : st.args[1]
@@ -1638,11 +1635,8 @@ end
 
 # The names a call's top level assigns or defines.
 function top_level_names(code::String)
-    ex = try
-        Meta.parseall(code)
-    catch
-        return String[]
-    end
+    ex = _try_parseall(code)
+    ex === nothing && return String[]
     names = String[]
     for st in top_statements(ex)
         append!(names, defined_names(st))

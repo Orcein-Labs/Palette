@@ -813,12 +813,9 @@ function note_files_named!(code::String, call::Int; parsed=nothing)
     ex = if parsed !== nothing
         parsed
     else
-        try
-            Meta.parseall(code)
-        catch
-            return
-        end
+        _try_parseall(code)
     end
+    ex === nothing && return
     for tok in _statement_path_tokens(ex)
         note_file!(tok, call)
     end
