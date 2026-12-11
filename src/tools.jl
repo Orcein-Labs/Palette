@@ -857,6 +857,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :find_duplicates => :code, :dupes => :code, :fields => :code, :callgraph => :code,
     :pharos_impact => :code, :format_impact => :code, :find_callers_across => :code,
     :sniper_tests => :code, :workspace_git_board => :code,
+    :gguf_kv => :code, :gguf_summary => :code,
     :check_files => :code, :patch_file => :code, :summary => :code,
     :neurallsp_available => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
     # :perf
@@ -965,6 +966,14 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
     :workspace_git_board => (
         "board = Api.workspace_git_board([root1, root2])",
         "Reports git/worktree status, branch, HEAD, dirty counts, and ahead/behind across roots.",
+    ),
+    :gguf_kv => (
+        "tpl = Api.gguf_kv(\"/path/to/model.gguf\", \"tokenizer.chat_template\")",
+        "Streams only the GGUF header without loading tensors; returns `default` when key is absent.",
+    ),
+    :gguf_summary => (
+        "info = Api.gguf_summary(\"/path/to/model.gguf\")",
+        "Streams GGUF magic/version/KV metadata in milliseconds without allocating vocab arrays or reading tensors.",
     ),
     :bench => (
         "Api.bench(f, x, y; warmup=2, samples=11)",
@@ -1626,3 +1635,239 @@ function workspace_git_board(roots::AbstractVector{<:AbstractString})
 end
 
 workspace_git_board(root::AbstractString=default_codegraph_root()) = workspace_git_board(String[String(root)])
+
+# ------------------------------------------------------------------------------
+# Streaming Header-Only GGUF Introspection (Zero Tensor Reads)
+# ------------------------------------------------------------------------------
+
+const _GGUF_MAGIC = UInt8['G', 'G', 'U', 'F']
+const _GGUF_SCALAR_BYTES = Dict{UInt32, Int}(
+    UInt32(0)  => 1, # UINT8
+    UInt32(1)  => 1, # INT8
+    UInt32(2)  => 2, # UINT16
+    UInt32(3)  => 2, # INT16
+    UInt32(4)  => 4, # UINT32
+    UInt32(5)  => 4, # INT32
+    UInt32(6)  => 4, # FLOAT32
+    UInt32(7)  => 1, # BOOL
+    UInt32(10) => 8, # UINT64
+    UInt32(11) => 8, # INT64
+    UInt32(12) => 8, # FLOAT64
+)
+
+@inline function _gguf_read_count(io::IO, ver::Int)::Int
+    return ver == 1 ? Int(ltoh(read(io, UInt32))) : Int(ltoh(read(io, UInt64)))
+end
+
+function _gguf_read_str(io::IO, ver::Int)::String
+    len = _gguf_read_count(io, ver)
+    (0 <= len <= 64_000_000) || throw(ArgumentError("Invalid GGUF string length: $(len)"))
+    buf = read(io, len)
+    length(buf) == len || throw(EOFError())
+    return String(buf)
+end
+
+function _gguf_skip_str!(io::IO, ver::Int)
+    len = _gguf_read_count(io, ver)
+    (0 <= len <= 64_000_000) || throw(ArgumentError("Invalid GGUF string length: $(len)"))
+    skip(io, len)
+    return nothing
+end
+
+function _gguf_read_scalar(io::IO, vtype::UInt32)
+    vtype == UInt32(0)  && return ltoh(read(io, UInt8))
+    vtype == UInt32(1)  && return ltoh(read(io, Int8))
+    vtype == UInt32(2)  && return Int(ltoh(read(io, UInt16)))
+    vtype == UInt32(3)  && return Int(ltoh(read(io, Int16)))
+    vtype == UInt32(4)  && return Int(ltoh(read(io, UInt32)))
+    vtype == UInt32(5)  && return Int(ltoh(read(io, Int32)))
+    vtype == UInt32(6)  && return ltoh(read(io, Float32))
+    vtype == UInt32(7)  && return (read(io, UInt8) != 0x00)
+    vtype == UInt32(10) && return Int(ltoh(read(io, UInt64)))
+    vtype == UInt32(11) && return Int(ltoh(read(io, Int64)))
+    vtype == UInt32(12) && return ltoh(read(io, Float64))
+    throw(ArgumentError("Unsupported GGUF scalar type tag: $(vtype)"))
+end
+
+function _gguf_read_value(io::IO, vtype::UInt32, ver::Int)
+    if vtype == UInt32(8)
+        return _gguf_read_str(io, ver)
+    elseif vtype == UInt32(9)
+        et = ltoh(read(io, UInt32))
+        len = _gguf_read_count(io, ver)
+        (0 <= len <= 64_000_000) || throw(ArgumentError("Invalid GGUF array length: $(len)"))
+        return Any[_gguf_read_value(io, et, ver) for _ in 1:len]
+    else
+        return _gguf_read_scalar(io, vtype)
+    end
+end
+
+function _gguf_skip_value!(io::IO, vtype::UInt32, ver::Int)
+    if vtype == UInt32(8)
+        _gguf_skip_str!(io, ver)
+    elseif vtype == UInt32(9)
+        et = ltoh(read(io, UInt32))
+        len = _gguf_read_count(io, ver)
+        (0 <= len <= 64_000_000) || throw(ArgumentError("Invalid GGUF array length: $(len)"))
+        sz = get(_GGUF_SCALAR_BYTES, et, 0)
+        if sz > 0
+            skip(io, len * sz)
+        elseif et == UInt32(8)
+            for _ in 1:len
+                _gguf_skip_str!(io, ver)
+            end
+        else
+            for _ in 1:len
+                _gguf_skip_value!(io, et, ver)
+            end
+        end
+    else
+        sz = get(_GGUF_SCALAR_BYTES, vtype, 0)
+        sz > 0 || throw(ArgumentError("Unsupported GGUF value type tag: $(vtype)"))
+        skip(io, sz)
+    end
+    return nothing
+end
+
+function _gguf_open_header(io::IO, path::AbstractString)
+    magic = read(io, 4)
+    magic == _GGUF_MAGIC || throw(ArgumentError("Not a GGUF file (bad magic): $(path)"))
+    ver = Int(ltoh(read(io, UInt32)))
+    (1 <= ver <= 3) || throw(ArgumentError("Unsupported GGUF version $(ver) in $(path)"))
+    n_tensors = _gguf_read_count(io, ver)
+    n_kv = _gguf_read_count(io, ver)
+    (0 <= n_kv <= 1_000_000 && 0 <= n_tensors <= 1_000_000) ||
+        throw(ArgumentError("Suspicious GGUF header counts (n_tensors=$(n_tensors), n_kv=$(n_kv)) in $(path)"))
+    return (ver, n_tensors, n_kv)
+end
+
+function _gguf_kv_impl(p::String, target::String, default)
+    io = open(p, "r")
+    try
+        ver, _, n_kv = _gguf_open_header(io, p)
+        for _ in 1:n_kv
+            k = _gguf_read_str(io, ver)
+            vtype = ltoh(read(io, UInt32))
+            if k == target
+                return _gguf_read_value(io, vtype, ver)
+            end
+            _gguf_skip_value!(io, vtype, ver)
+        end
+        return default
+    finally
+        close(io)
+    end
+end
+
+"""
+    Api.gguf_kv(path::AbstractString, key::AbstractString; default=nothing)
+
+Stream only the GGUF header KV metadata of `path` until `key` is found, without reading any
+tensor payloads or allocating non-matching arrays. Returns `default` if `key` is not present.
+"""
+function gguf_kv(path::AbstractString, key::AbstractString; default=nothing)
+    p = String(path)
+    isfile(p) || throw(ArgumentError("GGUF file not found: $(p)"))
+    target = String(key)
+    return _timed_op("palette.gguf_kv", () -> _gguf_kv_impl(p, target, default))
+end
+
+function _gguf_summary_impl(p::String, max_str_len::Int)
+    io = open(p, "r")
+    try
+        ver, n_tensors, n_kv = _gguf_open_header(io, p)
+        keys = String[]
+        sizehint!(keys, n_kv)
+        kv = Dict{String, Any}()
+        chat_template = nothing
+        tokens_len = nothing
+        for _ in 1:n_kv
+            k = _gguf_read_str(io, ver)
+            push!(keys, k)
+            vtype = ltoh(read(io, UInt32))
+            if vtype == UInt32(8)
+                slen = _gguf_read_count(io, ver)
+                (0 <= slen <= 64_000_000) || throw(ArgumentError("Invalid GGUF string length: $(slen)"))
+                if k == "tokenizer.chat_template" || slen <= max_str_len
+                    buf = read(io, slen)
+                    length(buf) == slen || throw(EOFError())
+                    s = String(buf)
+                    if k == "tokenizer.chat_template"
+                        chat_template = s
+                    end
+                    kv[k] = slen <= max_str_len ? s : (kind = :string, length = slen)
+                else
+                    skip(io, slen)
+                    kv[k] = (kind = :string, length = slen)
+                end
+            elseif vtype == UInt32(9)
+                et = ltoh(read(io, UInt32))
+                alen = _gguf_read_count(io, ver)
+                (0 <= alen <= 64_000_000) || throw(ArgumentError("Invalid GGUF array length: $(alen)"))
+                if k == "tokenizer.ggml.tokens"
+                    tokens_len = alen
+                end
+                sz = get(_GGUF_SCALAR_BYTES, et, 0)
+                if sz > 0
+                    skip(io, alen * sz)
+                elseif et == UInt32(8)
+                    for _ in 1:alen
+                        _gguf_skip_str!(io, ver)
+                    end
+                else
+                    for _ in 1:alen
+                        _gguf_skip_value!(io, et, ver)
+                    end
+                end
+                kv[k] = (kind = :array, elem_type = Int(et), length = alen)
+            else
+                kv[k] = _gguf_read_scalar(io, vtype)
+            end
+        end
+        arch_raw = get(kv, "general.architecture", nothing)
+        arch = arch_raw isa String ? arch_raw : nothing
+        vocab_raw = arch === nothing ? nothing : get(kv, "$(arch).vocab_size", nothing)
+        vocab_sz = vocab_raw !== nothing ? vocab_raw : tokens_len
+        return (
+            path = p,
+            file_bytes = Int(filesize(p)),
+            version = ver,
+            n_tensors = n_tensors,
+            n_kv = n_kv,
+            architecture = arch,
+            name = get(kv, "general.name", nothing),
+            file_type = get(kv, "general.file_type", nothing),
+            quantization_version = get(kv, "general.quantization_version", nothing),
+            block_count = arch === nothing ? nothing : get(kv, "$(arch).block_count", nothing),
+            context_length = arch === nothing ? nothing : get(kv, "$(arch).context_length", nothing),
+            embedding_length = arch === nothing ? nothing : get(kv, "$(arch).embedding_length", nothing),
+            feed_forward_length = arch === nothing ? nothing : get(kv, "$(arch).feed_forward_length", nothing),
+            head_count = arch === nothing ? nothing : get(kv, "$(arch).attention.head_count", nothing),
+            head_count_kv = arch === nothing ? nothing : get(kv, "$(arch).attention.head_count_kv", nothing),
+            vocab_size = vocab_sz,
+            tokenizer_model = get(kv, "tokenizer.ggml.model", nothing),
+            bos_token_id = get(kv, "tokenizer.ggml.bos_token_id", nothing),
+            eos_token_id = get(kv, "tokenizer.ggml.eos_token_id", nothing),
+            has_chat_template = chat_template !== nothing,
+            chat_template = chat_template,
+            keys = keys,
+            kv = kv,
+        )
+    finally
+        close(io)
+    end
+end
+
+"""
+    Api.gguf_summary(path::AbstractString; max_str_len::Int=4096) -> NamedTuple
+
+Stream GGUF magic, version, tensor/KV counts, architecture hyperparameters, and
+`tokenizer.chat_template` from `path` in milliseconds without reading tensor data or
+materializing large vocab/merge arrays (`vocab_size` is derived from `tokenizer.ggml.tokens`
+length when `<arch>.vocab_size` is omitted).
+"""
+function gguf_summary(path::AbstractString; max_str_len::Int=4096)
+    p = abspath(String(path))
+    isfile(p) || throw(ArgumentError("GGUF file not found: $(p)"))
+    return _timed_op("palette.gguf_summary", () -> _gguf_summary_impl(p, max_str_len))
+end

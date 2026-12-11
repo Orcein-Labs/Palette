@@ -1173,11 +1173,21 @@ include("rlm.jl")
 
 function package_environment(name::AbstractString)
     occursin(r"^[A-Za-z][A-Za-z0-9_]*$", name) || throw(ArgumentError("expected a package name"))
+    warnings = String[]
     project = Base.active_project()
-    deps = project === nothing ? Dict() : get(Base.parsed_toml(project), "deps", Dict())
+    deps = if project === nothing || !isfile(project)
+        Dict{String, Any}()
+    else
+        try
+            get(Base.parsed_toml(project), "deps", Dict{String, Any}())
+        catch err
+            push!(warnings, "malformed active Project.toml ($(project)): $(sprint(showerror, err))")
+            Dict{String, Any}()
+        end
+    end
     visible = try Base.find_package(String(name)) catch; nothing end
     root = isempty(WORKSPACE_ROOT[]) ? pwd() : WORKSPACE_ROOT[]
-    candidates = [root, joinpath(root, name), joinpath(root, "packages", name)]
+    candidates = [root, joinpath(root, name), joinpath(root, name * ".jl"), joinpath(root, "packages", name), joinpath(root, "packages", name * ".jl")]
     for entry in first(sort!(readdir(root)), 64)
         isdir(joinpath(root, entry)) && push!(candidates, joinpath(root, entry))
     end
@@ -1185,7 +1195,12 @@ function package_environment(name::AbstractString)
     for path in unique(candidates)
         file = joinpath(path, "Project.toml")
         isfile(file) || continue
-        toml = try Base.parsed_toml(file) catch; continue end
+        toml = try
+            Base.parsed_toml(file)
+        catch err
+            push!(warnings, "malformed Project.toml ($(file)): $(sprint(showerror, err))")
+            continue
+        end
         get(toml, "name", nothing) == name && push!(local_paths, path)
     end
     cached = any(depot -> isdir(joinpath(depot, "packages", name)), Base.DEPOT_PATH)
@@ -1199,6 +1214,7 @@ function package_environment(name::AbstractString)
     return Dict{String, Any}("name" => String(name), "status" => status, "project" => project,
         "visible_source" => visible, "local_paths" => local_paths, "declared_dependency" => haskey(deps, name),
         "cached_files" => cached, "offline" => get(ENV, "JULIA_PKG_OFFLINE", "") == "true",
+        "warnings" => warnings,
         "action" => action, "limits" => "Checks active project visibility, named workspace paths, first 64 top-level workspace entries and depot package directories. No network lookup or environment mutation.")
 end
 
@@ -1325,6 +1341,8 @@ check_files(paths; graph=nothing, root=nothing) =
     Palette.check_files(paths; graph, root)
 workspace_git_board(roots::AbstractVector{<:AbstractString}) = Palette.workspace_git_board(roots)
 workspace_git_board(root::AbstractString=Palette.default_codegraph_root()) = Palette.workspace_git_board(root)
+gguf_kv(path::AbstractString, key::AbstractString; default=nothing) = Palette.gguf_kv(path, key; default)
+gguf_summary(path::AbstractString; max_str_len::Int=4096) = Palette.gguf_summary(path; max_str_len)
 help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing) = Palette.help(topic)
 lab(query::Union{Nothing, Symbol, AbstractString, Function, Module}=nothing; limit::Int=8) = Palette.lab(query; limit)
 bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, dims::Tuple{Vararg{Integer}}; offset::Integer=0) where {T} =
@@ -5035,7 +5053,7 @@ export reinclude_module!, reset_bindings!, @alloc_barrier, warntype_summary_call
 export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!, drop_checkpoint!
 export branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!
 export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
-export bench_compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab
+export bench_compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab, workspace_git_board, gguf_kv, gguf_summary
 
 """
     ephemeral_main(code)

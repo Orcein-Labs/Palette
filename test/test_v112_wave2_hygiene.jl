@@ -257,4 +257,116 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
             rm(non_git; recursive=true, force=true)
         end
     end
+
+    @testset "package_environment: isfile(project) guard, .jl fallback & TOML warnings" begin
+        ws = mktempdir()
+        old_ws = Palette.WORKSPACE_ROOT[]
+        old_proj = Base.ACTIVE_PROJECT[]
+        try
+            Palette.WORKSPACE_ROOT[] = ws
+
+            # 1. Non-existent active project + valid `FooEnv.jl/Project.toml` fallback
+            missing_proj = joinpath(ws, "does_not_exist", "Project.toml")
+            Base.ACTIVE_PROJECT[] = missing_proj
+            jl_pkg = joinpath(ws, "FooEnv.jl")
+            mkdir(jl_pkg)
+            write(joinpath(jl_pkg, "Project.toml"), "name = \"FooEnv\"\nuuid = \"11111111-2222-3333-4444-555555555555\"\n")
+            res_ok = Api.environment("FooEnv")
+            @test res_ok["status"] == "local_not_visible"
+            @test jl_pkg in res_ok["local_paths"]
+            @test isempty(res_ok["warnings"])
+
+            # 2. Malformed active Project.toml and malformed candidate Project.toml log warnings cleanly
+            bad_proj = joinpath(ws, "bad_active_Project.toml")
+            write(bad_proj, "[deps\nbroken = ")
+            Base.ACTIVE_PROJECT[] = bad_proj
+            bad_pkg = joinpath(ws, "BadPkg")
+            mkdir(bad_pkg)
+            write(joinpath(bad_pkg, "Project.toml"), "name = [unclosed")
+            res_warn = Api.environment("BadPkg")
+            @test res_warn["status"] == "not_found_in_inspected_locations"
+            @test any(w -> occursin("malformed active Project.toml", w), res_warn["warnings"])
+            @test any(w -> occursin("malformed Project.toml", w), res_warn["warnings"])
+        finally
+            Base.ACTIVE_PROJECT[] = old_proj
+            Palette.WORKSPACE_ROOT[] = old_ws
+            rm(ws; recursive=true, force=true)
+        end
+    end
+
+    @testset "Api.gguf_kv & Api.gguf_summary: streaming header-only reader" begin
+        dir = mktempdir()
+        try
+            gguf_path = joinpath(dir, "synthetic_test.gguf")
+            write_gguf_str(io, s) = begin
+                write(io, htol(UInt64(ncodeunits(s))))
+                write(io, codeunits(s))
+            end
+            write_kv_str(io, k, s) = begin
+                write_gguf_str(io, k)
+                write(io, htol(UInt32(8)))
+                write_gguf_str(io, s)
+            end
+            write_kv_u32(io, k, v) = begin
+                write_gguf_str(io, k)
+                write(io, htol(UInt32(4)))
+                write(io, htol(UInt32(v)))
+            end
+
+            open(gguf_path, "w") do io
+                write(io, UInt8['G', 'G', 'U', 'F'])
+                write(io, htol(UInt32(3)))    # version 3
+                write(io, htol(UInt64(12)))   # n_tensors
+                write(io, htol(UInt64(7)))    # n_kv
+                write_kv_str(io, "general.architecture", "qwen3moe")
+                write_kv_str(io, "general.name", "Synthetic-Test")
+                write_kv_u32(io, "qwen3moe.block_count", 40)
+                write_kv_u32(io, "qwen3moe.context_length", 32768)
+                write_gguf_str(io, "tokenizer.chat_template")
+                write(io, htol(UInt32(8)))
+                write_gguf_str(io, "{% for m in messages %}{{ m.content }}{% endfor %}")
+                # String array: tokenizer.ggml.tokens
+                write_gguf_str(io, "tokenizer.ggml.tokens")
+                write(io, htol(UInt32(9)))
+                write(io, htol(UInt32(8)))
+                write(io, htol(UInt64(3)))
+                write_gguf_str(io, "<bos>")
+                write_gguf_str(io, "<eos>")
+                write_gguf_str(io, "hello")
+                # Bool KV
+                write_gguf_str(io, "tokenizer.ggml.add_bos_token")
+                write(io, htol(UInt32(7)))
+                write(io, UInt8(1))
+                # Fake trailing tensor section (should never be read)
+                write(io, zeros(UInt8, 4096))
+            end
+
+            @test Api.gguf_kv(gguf_path, "general.architecture") == "qwen3moe"
+            @test Api.gguf_kv(gguf_path, "qwen3moe.block_count") == 40
+            @test Api.gguf_kv(gguf_path, "tokenizer.ggml.add_bos_token") === true
+            @test Api.gguf_kv(gguf_path, "tokenizer.ggml.tokens") == Any["<bos>", "<eos>", "hello"]
+            @test Api.gguf_kv(gguf_path, "nonexistent.key"; default=:missing_sentinel) === :missing_sentinel
+
+            sm = Api.gguf_summary(gguf_path)
+            @test sm.version == 3
+            @test sm.n_tensors == 12
+            @test sm.n_kv == 7
+            @test sm.architecture == "qwen3moe"
+            @test sm.name == "Synthetic-Test"
+            @test sm.block_count == 40
+            @test sm.context_length == 32768
+            @test sm.vocab_size == 3
+            @test sm.has_chat_template === true
+            @test occursin("messages", sm.chat_template)
+            @test sm.kv["tokenizer.ggml.tokens"] == (kind = :array, elem_type = 8, length = 3)
+            @test occursin("gguf_summary", Api.lab("gguf"))
+
+            bad_magic = joinpath(dir, "bad.gguf")
+            write(bad_magic, UInt8[0x00, 0x01, 0x02, 0x03])
+            @test_throws ArgumentError Api.gguf_summary(bad_magic)
+            @test_throws ArgumentError Api.gguf_kv(joinpath(dir, "missing.gguf"), "a")
+        finally
+            rm(dir; recursive=true, force=true)
+        end
+    end
 end
