@@ -375,4 +375,93 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
             rm(dir; recursive=true, force=true)
         end
     end
+
+    @testset "Stability Seal: Pharos/_try_parseall syntax checks & auto-quarantine dead revival bindings" begin
+        ws = mktempdir()
+        st = mktempdir()
+        old_ws, old_st = Palette.WORKSPACE_ROOT[], Palette.STATE_DIR[]
+        try
+            # 1. Pharos _julia_entry captures parse error via _pharos_first_parse_error while keeping valid defs
+            fe = Palette.Pharos._julia_entry("bad.jl", "ok_fn(x) = x + 1\nbroken(\n", "abc", (0.0, 0.0, 0.0, 0.0))
+            @test fe.error !== nothing
+            @test any(d -> d.name == "ok_fn", fe.definitions)
+
+            # 2. file_definitions fails safe on syntax error without crashing revival
+            bad_inc = joinpath(ws, "bad_inc.jl")
+            write(bad_inc, "good_var = 1\nbroken(\n")
+            @test isempty(Palette.file_definitions(bad_inc))
+
+            # 3. Auto-quarantine dead revival definitions across restarts
+            Palette.reset_kernel_state!(; process=true)
+            Palette.WORKSPACE_ROOT[], Palette.STATE_DIR[] = ws, st
+            Palette.execute(Palette.ExecuteCode("healthy_val = 777; good_add(x) = x + 1"))
+            m = Palette.snapshot_state!(1)
+            @test m !== nothing
+
+            counter_path = joinpath(ws, "dead_eval_hits.txt")
+            mpath = joinpath(st, "manifest.json")
+            m_disk = JSON.parse(read(mpath, String))
+            dead_code = "module _DeadRevivalProbe\n    open($(repr(counter_path)), \"a\") do io; println(io, \"hit\"); end\n    error(\"missing_dead_pkg\")\nend"
+            push!(m_disk["definitions"], Dict{String, Any}(
+                "call" => 1, "kind" => "def", "code" => dead_code,
+                "names" => ["_DeadRevivalProbe"], "requires" => String[],
+            ))
+            push!(m_disk["bindings"], Dict{String, Any}(
+                "name" => "_DeadRevivalProbe", "type" => "Module", "call" => 1,
+                "const" => true, "class" => "definition", "check" => nothing,
+                "files" => Any[], "origin" => Dict{String, Any}(),
+            ))
+            push!(m_disk["definitions"], Dict{String, Any}(
+                "call" => 1, "kind" => "using", "code" => "using NonExistentDeadPkgXYZ",
+                "names" => ["NonExistentDeadPkgXYZ"], "requires" => String[],
+            ))
+            push!(m_disk["bindings"], Dict{String, Any}(
+                "name" => "NonExistentDeadPkgXYZ", "type" => "Module", "call" => 1,
+                "const" => false, "class" => "import",
+                "files" => Any[], "origin" => Dict{String, Any}(),
+            ))
+            write(mpath, JSON.json(m_disk))
+
+            # Restart #1: tries dead entries once, fails, and quarantines them in manifest.json
+            Palette.reset_kernel_state!()
+            rep1 = Palette.revive_state!()
+            @test isfile(counter_path)
+            @test count(==('\n'), read(counter_path, String)) == 1
+            @test occursin("not revived", rep1)
+            @test occursin("_DeadRevivalProbe", rep1)
+            @test occursin("NonExistentDeadPkgXYZ", rep1)
+            @test Base.invokelatest(getglobal, Palette.get_kernel_state().eval_module, :healthy_val) == 777
+
+            m_after1 = JSON.parse(read(mpath, String))
+            dead_defs = filter(e -> "_DeadRevivalProbe" in get(e, "names", String[]) || "NonExistentDeadPkgXYZ" in get(e, "names", String[]), m_after1["definitions"])
+            @test length(dead_defs) == 2
+            @test all(e -> get(e, "quarantined", false) === true, dead_defs)
+
+            # Follow-up snapshot keeps quarantine flags intact
+            m2 = Palette.snapshot_state!(2)
+            @test m2 !== nothing
+            @test count(e -> get(e, "quarantined", false) === true, m2["definitions"]) == 2
+
+            # Restart #2: quarantined entries are skipped (0 retries; counter stays at 1!)
+            Palette.reset_kernel_state!()
+            rep2 = Palette.revive_state!(; revival_summary=:compact)
+            @test count(==('\n'), read(counter_path, String)) == 1
+            @test occursin("quarantined=", rep2)
+            obs2 = Api.revival()
+            @test obs2["quarantined_count"] >= 2
+            @test "_DeadRevivalProbe" in obs2["quarantined"]
+            @test "NonExistentDeadPkgXYZ" in obs2["quarantined"]
+            @test Base.invokelatest(getglobal, Palette.get_kernel_state().eval_module, :healthy_val) == 777
+
+            # clear_revival_quarantine! strips quarantine state cleanly
+            @test Palette.clear_revival_quarantine!() >= 2
+            m_cleared = JSON.parse(read(mpath, String))
+            @test !any(e -> get(e, "quarantined", false) === true, m_cleared["definitions"])
+        finally
+            Palette.reset_kernel_state!(; process=true)
+            Palette.WORKSPACE_ROOT[], Palette.STATE_DIR[] = old_ws, old_st
+            rm(ws; recursive=true, force=true)
+            rm(st; recursive=true, force=true)
+        end
+    end
 end

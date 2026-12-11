@@ -73,6 +73,7 @@ const MAX_RECIPE_CHARS = 240
 # Definition statements from every call, in order: what a new kernel
 # evaluates again. Whole calls are never replayed, only these forms.
 const DEFINITION_LOG = Vector{Dict{String, Any}}()
+const QUARANTINED_PACKAGES = Dict{String, String}()
 # Files each call named (see note_file!), so a restored value computed from a
 # file that has since changed can be reported stale.
 const CALL_FILES = Dict{Int, Vector{Tuple{String, Tuple{Float64, Int}}}}()
@@ -85,6 +86,8 @@ const REVIVAL_OBSERVATION = Ref{Dict{String, Any}}(Dict(
     "states" => ["fresh_empty_world"],
     "dropped_processes" => String[],
     "dropped_process_count" => 0,
+    "quarantined" => String[],
+    "quarantined_count" => 0,
     "summary_mode" => "full",
     "elapsed_ms" => nothing,
 ))
@@ -717,8 +720,8 @@ function pinned()
 end
 
 function revival_observation!(; restored=String[], rebuilt=String[], stale=String[], lost=String[],
-                               uncertain=String[], dropped_processes=String[], saved_call=nothing,
-                               summary_mode="full", elapsed_ms=nothing, text="")
+                               uncertain=String[], dropped_processes=String[], quarantined=String[],
+                               saved_call=nothing, summary_mode="full", elapsed_ms=nothing, text="")
     positive = !isempty(restored) || !isempty(rebuilt)
     attention = !isempty(stale) || !isempty(lost) || !isempty(uncertain)
     state = positive && attention ? "partially_restored" : !isempty(uncertain) ? "uncertain" :
@@ -726,9 +729,11 @@ function revival_observation!(; restored=String[], rebuilt=String[], stale=Strin
     states = unique([state; positive ? ["restored"] : String[]; isempty(stale) ? String[] : ["stale"];
                      isempty(lost) ? String[] : ["lost"]; isempty(uncertain) ? String[] : ["uncertain"]])
     dp = collect(String, dropped_processes)
+    qv = collect(String, quarantined)
     REVIVAL_OBSERVATION[] = Dict{String, Any}("state" => state, "states" => states, "saved_call" => saved_call,
         "restored" => restored, "rebuilt" => rebuilt, "stale" => stale, "lost" => lost,
         "uncertain" => uncertain, "dropped_processes" => dp, "dropped_process_count" => length(dp),
+        "quarantined" => qv, "quarantined_count" => length(qv),
         "summary_mode" => string(summary_mode), "elapsed_ms" => elapsed_ms, "text" => text)
     return text
 end
@@ -736,8 +741,8 @@ end
 function revival_summary()
     report = REVIVAL_OBSERVATION[]
     summary = Dict{String, Any}(k => get(report, k, nothing) for k in ("state", "states", "saved_call", "summary_mode", "elapsed_ms"))
-    summary["counts"] = Dict(k => length(get(report, k, String[])) for k in ("restored", "rebuilt", "stale", "lost", "uncertain", "dropped_processes"))
-    for key in ("stale", "lost", "uncertain", "dropped_processes")
+    summary["counts"] = Dict(k => length(get(report, k, String[])) for k in ("restored", "rebuilt", "stale", "lost", "uncertain", "dropped_processes", "quarantined"))
+    for key in ("stale", "lost", "uncertain", "dropped_processes", "quarantined")
         summary[key] = [first(s, 240) for s in first(get(report, key, String[]), 6)]
     end
     haskey(report, "checkpoint") && (summary["checkpoint"] = checkpoint_summary(report["checkpoint"]))
@@ -1178,7 +1183,8 @@ function file_definitions(path::String, depth::Int=0; sources=nothing,
                           alias_names::Union{Nothing, AbstractSet{String}}=nothing)
     depth > 8 && return Any[]
     text = sources !== nothing && haskey(sources, path) ? sources[path] : read(path, String)
-    ex = Meta.parseall(text; filename=path)
+    ex = _try_parseall(text; filename=path)
+    ex === nothing && return Any[]
     out = Any[]
     for st in top_statements(ex)
         kind = definition_kind(st)
@@ -2010,6 +2016,7 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
         "type_fingerprints" => Dict(t => type_fingerprint(mod, t) for t in usertypes),
         "used_files" => [[p, collect(s), c] for (p, (s, c)) in USED_FILES],
         "workspace_packages" => Dict(string(nameof(mod_)) => Dict(k => collect(v) for (k, v) in snap) for (mod_, snap) in WORKSPACE_PACKAGES),
+        "quarantined_packages" => copy(QUARANTINED_PACKAGES),
         "processes" => [first(cmd, 200) for (_, cmd, _) in background_processes()],
         "dropped_processes" => dropped_processes,
         "dropped_process_count" => length(dropped_processes),
@@ -2217,12 +2224,21 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summ
     # Definitions, in call order. Package code loads first from `using`.
     errors = Dict{String, String}()
     changed_files = Set{String}()
+    quarantined_items = String[]
+    quarantine_dirty = Ref(false)
     pending = Any[]
     # The latest include of a path is the code the world runs for it; an earlier
     # one still replays (it may define names the latest no longer does), but only
     # the latest says whether the file changed.
     latest = Dict(e["path"] => e for e in m["definitions"] if e["kind"] == "include")
     for e in m["definitions"]
+        if get(e, "quarantined", false) === true
+            q_why = String(get(e, "quarantine_reason", "quarantined after prior revival failure"))
+            foreach(n -> errors[n] = "quarantined (skipped retry): $q_why", e["names"])
+            label = isempty(e["names"]) ? String(get(e, "kind", "def")) : join(e["names"], ", ")
+            label in quarantined_items || push!(quarantined_items, label)
+            continue
+        end
         if e["kind"] == "include"
             p = e["path"]
             superseded = latest[p] !== e
@@ -2236,6 +2252,7 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summ
                 sources = pinned_sources(pinned)
                 if sources isa String
                     foreach(n -> errors[n] = sources, e["names"])
+                    e["quarantined"] = true; e["quarantine_reason"] = sources; quarantine_dirty[] = true
                     continue
                 end
                 for (file, st) in file_definitions(p; sources, alias_names)
@@ -2244,7 +2261,9 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summ
                 continue
             end
             if !isfile(p)
-                foreach(n -> errors[n] = "$(relpath(p, WORKSPACE_ROOT[])) is gone", e["names"])
+                miss_msg = "$(relpath(p, WORKSPACE_ROOT[])) is gone"
+                foreach(n -> errors[n] = miss_msg, e["names"])
+                e["quarantined"] = true; e["quarantine_reason"] = miss_msg; quarantine_dirty[] = true
                 continue
             end
             superseded ||
@@ -2259,7 +2278,10 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summ
             st = try
                 logged_statement(e)
             catch err
-                e["kind"] == "const" || foreach(n -> errors[n] = "its definition could not be read back ($(typeof(err)))", e["names"])
+                err isa InterruptException && rethrow()
+                qmsg = "its definition could not be read back ($(typeof(err)))"
+                e["kind"] == "const" || foreach(n -> errors[n] = qmsg, e["names"])
+                e["quarantined"] = true; e["quarantine_reason"] = qmsg; quarantine_dirty[] = true
                 continue
             end
             if e["kind"] == "const"
@@ -2348,6 +2370,7 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summ
                         if latest_isdefined(mod, parts.name) && latest_global(mod, parts.name) === target &&
                            (!parts.is_const || Base.invokelatest(isconst, mod, parts.name))
                             push!(done, i)
+                            for n in names_by_item[i]; delete!(errors, n); end
                             continue
                         end
                     end
@@ -2355,6 +2378,7 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summ
                         Core.eval(mod, st)
                     end
                     push!(done, i)
+                    for n in names_by_item[i]; delete!(errors, n); end
                 catch err
                     push!(failures, (pending[i], first(sprint(showerror, err isa LoadError ? err.error : err), 160)))
                 end
@@ -2374,11 +2398,12 @@ function _revive_from_manifest!(m::Dict{String, Any}, eff_mode::Symbol, eff_summ
 
     # Everything after the replay runs in the world the replay made: checks
     # call methods it defined (an @enum's names, a type's `show`).
-    return Base.invokelatest(finish_revival, m, mod, state, call, pending, failed, errors, changed_files, replay, attempted, eff_summary, t0)
+    return Base.invokelatest(finish_revival, m, mod, state, call, pending, failed, errors, changed_files, replay, attempted, eff_summary, t0, quarantined_items, quarantine_dirty)
 end
 
 function finish_revival(m, mod, state, call, pending, failed, errors, changed_files, replay, attempted,
-                        eff_summary::Symbol=:full, t0::UInt64=time_ns())
+                        eff_summary::Symbol=:full, t0::UInt64=time_ns(),
+                        quarantined_items::Vector{String}=String[], quarantine_dirty::Base.RefValue{Bool}=Ref(false))
     dir = effective_state_dir()
     lines = String[]
     exact = String[]; rebuilt = String[]; approx = String[]; stale = String[]; lost = String[]; ephem = String[]
@@ -2399,16 +2424,26 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     end
     values = Dict{String, Any}()
     bound = Set{String}()
+    quarantined_names = Set{String}(n for (n, b) in bindings if get(b, "quarantined", false) === true)
     groups = collect(m["data"])
     while true
         progress_before = (length(groups), length(attempted), length(bound))
         remaining = Any[]
         for g in groups
+            names = String.(g["names"])
+            if data_block === nothing && !isempty(names) && all(n -> n in quarantined_names, names)
+                for n in names
+                    b = bindings[n]
+                    b["class"] = "runtime"
+                    b["reason"] = String(get(b, "reason", get(b, "quarantine_reason", "quarantined after prior revival failure")))
+                    n in quarantined_items || push!(quarantined_items, n)
+                end
+                continue
+            end
             if data_block === nothing && any(t -> type_fingerprint(mod, t) === nothing, g["user_types"])
                 push!(remaining, g)
                 continue
             end
-            names = String.(g["names"])
             why = data_block
             if why === nothing
                 bad = [t for t in g["user_types"] if get(m["type_fingerprints"], t, nothing) != type_fingerprint(mod, t)]
@@ -2437,6 +2472,11 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
                 for n in names
                     bindings[n]["class"] = "runtime"
                     bindings[n]["reason"] = why
+                    if data_block === nothing
+                        bindings[n]["quarantined"] = true
+                        bindings[n]["quarantine_reason"] = why
+                        quarantine_dirty[] = true
+                    end
                 end
             end
         end
@@ -2447,9 +2487,13 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
         try
             Core.eval(mod, Expr(b["const"] ? :const : :global, Expr(:(=), Symbol(n), QuoteNode(v))))
         catch err
+            err isa InterruptException && rethrow()
             delete!(values, n)
             b["class"] = "runtime"
             b["reason"] = "binding it again failed: $(first(sprint(showerror, err), 160))"
+            b["quarantined"] = true
+            b["quarantine_reason"] = b["reason"]
+            quarantine_dirty[] = true
         end
             push!(bound, n)
         end
@@ -2462,8 +2506,18 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     for g in groups, n in g["names"]
         bindings[n]["class"] = "runtime"
         bindings[n]["reason"] = "unavailable type reconstruction prerequisites: " * join([t for t in g["user_types"] if type_fingerprint(mod, t) === nothing], ", ")
+        if data_block === nothing
+            bindings[n]["quarantined"] = true
+            bindings[n]["quarantine_reason"] = bindings[n]["reason"]
+            quarantine_dirty[] = true
+        end
     end
     for (item, err) in failed
+        if get(item[3], "quarantined", false) !== true
+            item[3]["quarantined"] = true
+            item[3]["quarantine_reason"] = err
+            quarantine_dirty[] = true
+        end
         for n in item[3]["names"]
             errors[n] = "rebuilding it failed: $err"
         end
@@ -2476,12 +2530,31 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     # Workspace packages (`using` makes no binding for them): loaded again from
     # the workspace, and said to differ when their sources changed.
     changed_packages = Set{String}()
+    empty!(QUARANTINED_PACKAGES)
+    q_pkgs = Dict{String, String}(string(k) => string(v) for (k, v) in get(m, "quarantined_packages", Dict{String, Any}()))
     for (name, saved) in sort!(collect(get(m, "workspace_packages", Dict())); by=first)
+        if haskey(q_pkgs, name)
+            QUARANTINED_PACKAGES[name] = q_pkgs[name]
+            push!(changed_packages, name)
+            push!(lost, "$name (workspace package): quarantined after prior revival failure ($(q_pkgs[name]))")
+            name in quarantined_items || push!(quarantined_items, name)
+            continue
+        end
         loaded = [mm for (k, mm) in Base.loaded_modules if k.name == name && pathof(mm) !== nothing &&
                   startswith(pathof(mm), WORKSPACE_ROOT[] * "/")]
         if isempty(loaded)
             push!(changed_packages, name)
             push!(lost, "$name (workspace package): it did not load again")
+            q_pkgs[name] = "it did not load again"
+            QUARANTINED_PACKAGES[name] = "it did not load again"
+            m["quarantined_packages"] = q_pkgs
+            quarantine_dirty[] = true
+            for e in m["definitions"]
+                if get(e, "kind", "") == "using" && name in get(e, "names", String[]) && get(e, "quarantined", false) !== true
+                    e["quarantined"] = true
+                    e["quarantine_reason"] = "workspace package $name did not load again"
+                end
+            end
         elseif Dict(k => Tuple(v) for (k, v) in saved) != source_snapshot(dirname(pathof(loaded[1])))
             push!(changed_packages, name)
             push!(approx, "$name (workspace package): loaded again from sources that changed since")
@@ -2494,10 +2567,17 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     empty!(MMAP_BINDINGS)
     for (n, b) in bindings
         b["class"] == "mmap" || continue
+        if get(b, "quarantined", false) === true
+            b["class"] = "runtime"
+            b["reason"] = String(get(b, "reason", get(b, "quarantine_reason", "quarantined after prior revival failure")))
+            n in quarantined_items || push!(quarantined_items, n)
+            continue
+        end
         spec = get(b, "mmap", nothing)
         if !(spec isa AbstractDict)
             b["class"] = "runtime"
             b["reason"] = "mmap revival metadata is missing"
+            b["quarantined"] = true; b["quarantine_reason"] = b["reason"]; quarantine_dirty[] = true
             continue
         end
         mpath = String(get(spec, "path", ""))
@@ -2508,6 +2588,7 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
         if !isfile(mpath)
             b["class"] = "runtime"
             b["reason"] = "mmap backing file is missing: $mpath"
+            b["quarantined"] = true; b["quarantine_reason"] = b["reason"]; quarantine_dirty[] = true
             continue
         end
         try
@@ -2526,8 +2607,10 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
             values[n] = arr
             mmapped[n] = old_stamp !== nothing && Tuple(old_stamp) != Tuple(now_stamp)
         catch err
+            err isa InterruptException && rethrow()
             b["class"] = "runtime"
             b["reason"] = "re-mmapping $mpath failed: $(first(sprint(showerror, err), 160))"
+            b["quarantined"] = true; b["quarantine_reason"] = b["reason"]; quarantine_dirty[] = true
         end
     end
 
@@ -2548,6 +2631,12 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     end
     for (n, b) in bindings
         b["class"] == "pin" || continue
+        if get(b, "quarantined", false) === true
+            b["class"] = "runtime"
+            b["reason"] = String(get(b, "reason", get(b, "quarantine_reason", "quarantined after prior revival failure")))
+            n in quarantined_items || push!(quarantined_items, n)
+            continue
+        end
         pin_sym = Symbol(get(b, "pin_name", n))
         entry = get(PIN_REGISTRY, pin_sym, nothing)
         if entry !== nothing && (entry.source !== nothing || entry.expr_hex !== nothing)
@@ -2559,12 +2648,15 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
                 end
                 values[n] = ref
             catch err
+                err isa InterruptException && rethrow()
                 b["class"] = "runtime"
                 b["reason"] = "re-binding pin :$(pin_sym) failed: $(first(sprint(showerror, err), 160))"
+                b["quarantined"] = true; b["quarantine_reason"] = b["reason"]; quarantine_dirty[] = true
             end
         else
             b["class"] = "runtime"
             b["reason"] = "pinned constructor recipe for :$(pin_sym) is unavailable"
+            b["quarantined"] = true; b["quarantine_reason"] = b["reason"]; quarantine_dirty[] = true
         end
     end
 
@@ -2572,10 +2664,17 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     cg_rehydrated = Dict{String, Bool}()
     for (n, b) in bindings
         b["class"] == "codegraph" || continue
+        if get(b, "quarantined", false) === true
+            b["class"] = "runtime"
+            b["reason"] = String(get(b, "reason", get(b, "quarantine_reason", "quarantined after prior revival failure")))
+            n in quarantined_items || push!(quarantined_items, n)
+            continue
+        end
         spec = get(b, "codegraph", nothing)
         if !(spec isa AbstractDict)
             b["class"] = "runtime"
             b["reason"] = "CodeGraph revival metadata is missing"
+            b["quarantined"] = true; b["quarantine_reason"] = b["reason"]; quarantine_dirty[] = true
             continue
         end
         cg_root = String(get(spec, "root", ""))
@@ -2583,6 +2682,7 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
         if !isdir(cg_root) || !isdefined(@__MODULE__, :Pharos)
             b["class"] = "runtime"
             b["reason"] = "CodeGraph root is unavailable: $cg_root"
+            b["quarantined"] = true; b["quarantine_reason"] = b["reason"]; quarantine_dirty[] = true
             continue
         end
         try
@@ -2591,8 +2691,10 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
             values[n] = g
             cg_rehydrated[n] = !isempty(saved_digest) && String(Pharos.digest(g)) != saved_digest
         catch err
+            err isa InterruptException && rethrow()
             b["class"] = "runtime"
             b["reason"] = "CodeGraph rehydration for $cg_root failed: $(first(sprint(showerror, err), 160))"
+            b["quarantined"] = true; b["quarantine_reason"] = b["reason"]; quarantine_dirty[] = true
         end
     end
 
@@ -2608,8 +2710,14 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
                    "value:" * Base.invokelatest(repr, latest_global(mod, Symbol(n))) : nothing) :
                   startswith(b["type"], "function") ? method_set(mod, n) : type_fingerprint(mod, n)
             if haskey(errors, n) || now === nothing
+                qreason = get(errors, n, "its definition was not found in any call's top-level code")
+                if get(b, "quarantined", false) !== true
+                    b["quarantined"] = true; b["quarantine_reason"] = qreason; quarantine_dirty[] = true
+                else
+                    n in quarantined_items || push!(quarantined_items, n)
+                end
                 push!(inexact, n)
-                push!(lost, "$(fmt_binding(b)): $(get(errors, n, "its definition was not found in any call's top-level code"))")
+                push!(lost, "$(fmt_binding(b)): $qreason")
             elseif now != b["check"]
                 push!(inexact, n)
                 push!(approx, "$(fmt_binding(b)): rebuilt, but its methods or fields differ from before")
@@ -2628,7 +2736,18 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
         elseif cls == "import"
             changed = get(get(m, "workspace_packages", Dict()), n, nothing)
             if !latest_isdefined(mod, Symbol(n))
-                push!(lost, "$n (module): its `using`/`import` was not found")
+                qreason = get(errors, n, "its `using`/`import` was not found")
+                if get(b, "quarantined", false) !== true
+                    b["quarantined"] = true; b["quarantine_reason"] = qreason; quarantine_dirty[] = true
+                    for e in m["definitions"]
+                        if get(e, "kind", "") == "using" && n in get(e, "names", String[]) && get(e, "quarantined", false) !== true
+                            e["quarantined"] = true; e["quarantine_reason"] = qreason
+                        end
+                    end
+                else
+                    n in quarantined_items || push!(quarantined_items, n)
+                end
+                push!(lost, "$n (module): $qreason")
             elseif changed !== nothing && Dict(k => Tuple(v) for (k, v) in changed) != source_snapshot(dirname(something(pathof(latest_global(mod, Symbol(n))), "/x/x")))
                 push!(approx, "$n (module): loaded again from workspace sources that changed since")
             else
@@ -2708,6 +2827,13 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
         _push_history!(state, ExecutionRecord(uuid4(), Dates.now(), stopped.code, false, "the kernel stopped during this call", 0.0))
     empty!(DEFINITION_LOG)
     append!(DEFINITION_LOG, m["definitions"])
+    if quarantine_dirty[] && !isempty(dir) && isfile(joinpath(dir, "manifest.json"))
+        try
+            write_state_file!(dir, "manifest.json", JSON.json(m))
+        catch err
+            err isa InterruptException && rethrow()
+        end
+    end
     for (p, s, c) in m["used_files"]
         # A pinned file's values came from the checkpoint copy the world runs.
         haskey(pins, p) || (USED_FILES[p] = (Tuple(s), c))
@@ -2768,6 +2894,7 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
     uncertain = copy(approx)
     !restoring && last > call && push!(uncertain, "$(calls_text(call + 1, last)) completed after the saved snapshot")
     stopped === nothing || push!(uncertain, "call $(stopped.call) stopped before it completed")
+    quarantined_list = unique!(sort!(quarantined_items))
     elapsed_ms = round((time_ns() - t0) / 1.0e6; digits=1)
     report_text = if eff_summary === :compact
         restored_count = length(exact) + length(rebuilt) + length(stale) + length(approx)
@@ -2781,14 +2908,59 @@ function finish_revival(m, mod, state, call, pending, failed, errors, changed_fi
         (!restoring && last > call) && push!(attn, "post_snapshot_calls=$(last - call)")
         stopped === nothing || push!(attn, "stopped_call=$(stopped.call)")
         isempty(procs) || push!(attn, "stopped_bg_procs=$(length(procs))")
+        isempty(quarantined_list) || push!(attn, "quarantined=$(length(quarantined_list))")
         attn_str = isempty(attn) ? "" : ", " * join(attn, ", ")
         "[revival] call $(call) ($(state_tag)): restored=$(restored_count) ($(join(extras, ", "))), skipped=$(skipped_count) (lost=$(length(lost)), ephemeral=$(length(ephem))), dropped_processes=$(length(dropped_procs))$(attn_str), $(elapsed_ms) ms"
     else
         join(lines, "\n")
     end
     text = revival_observation!(; restored=exact, rebuilt, stale, lost, uncertain,
-        dropped_processes=dropped_procs, saved_call=call,
+        dropped_processes=dropped_procs, quarantined=quarantined_list, saved_call=call,
         summary_mode=string(eff_summary), elapsed_ms=elapsed_ms, text=report_text)
     receipt === nothing || (REVIVAL_OBSERVATION[]["checkpoint"] = receipt)
     return text
+end
+
+"""
+    clear_revival_quarantine!() -> Int
+
+Clears quarantine flags from in-memory `DEFINITION_LOG`, `QUARANTINED_PACKAGES`,
+and the active `manifest.json` snapshot (if present) so previously broken
+definitions/packages will be retried on the next revival.
+"""
+function clear_revival_quarantine!()::Int
+    cleared = length(QUARANTINED_PACKAGES)
+    empty!(QUARANTINED_PACKAGES)
+    for e in DEFINITION_LOG
+        if pop!(e, "quarantined", false) === true
+            cleared += 1
+        end
+        pop!(e, "quarantine_reason", nothing)
+    end
+    dir = effective_state_dir()
+    path = joinpath(dir, "manifest.json")
+    if !isempty(dir) && isfile(path)
+        try
+            m = read_json(path)
+            dirty = false
+            if haskey(m, "quarantined_packages")
+                delete!(m, "quarantined_packages")
+                dirty = true
+            end
+            for e in get(m, "definitions", Any[])
+                e isa AbstractDict || continue
+                (haskey(e, "quarantined") || haskey(e, "quarantine_reason")) && (dirty = true)
+                pop!(e, "quarantined", nothing); pop!(e, "quarantine_reason", nothing)
+            end
+            for b in get(m, "bindings", Any[])
+                b isa AbstractDict || continue
+                (haskey(b, "quarantined") || haskey(b, "quarantine_reason")) && (dirty = true)
+                pop!(b, "quarantined", nothing); pop!(b, "quarantine_reason", nothing)
+            end
+            dirty && write_state_file!(dir, "manifest.json", JSON.json(m))
+        catch err
+            err isa InterruptException && rethrow()
+        end
+    end
+    return cleared
 end

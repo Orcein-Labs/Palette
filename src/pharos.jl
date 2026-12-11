@@ -4032,11 +4032,27 @@ mutable struct JState
     error::Union{Nothing,String}
 end
 
+function _pharos_first_parse_error(@nospecialize ex)
+    ex isa Expr || return nothing
+    (ex.head === :error || ex.head === :incomplete) && return ex
+    for a in ex.args
+        sub = _pharos_first_parse_error(a)
+        sub !== nothing && return sub
+    end
+    return nothing
+end
+
 function _julia_entry(rel::String, text::String, h::String, stamp::NTuple{4,Float64})
     st = JState(Definition[], Call[], Reference[], String[], String[], StructFieldInfo[], nothing)
     try
-        _jscan!(st, Meta.parseall(text; filename=rel), 1, "")
+        ex = Meta.parseall(text; filename=rel)
+        perr = _pharos_first_parse_error(ex)
+        if perr !== nothing
+            st.error = isempty(perr.args) ? string(perr.head) : string(perr.args[1])
+        end
+        _jscan!(st, ex, 1, "")
     catch e
+        e isa InterruptException && rethrow()
         st.error = sprint(showerror, e)
     end
     return FileEntry(rel, :julia, h, stamp, false, st.defs, st.calls, st.refs, st.includes, st.imports, st.struct_fields, st.error)
