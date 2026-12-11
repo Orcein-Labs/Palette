@@ -612,7 +612,7 @@ function reset_kernel_state!(; process::Bool=false, keep_state_dir::Bool=false)
     LAST_SAVED_CALL[] = 0
     LAST_SNAPSHOT_SECONDS[] = 0.0
     GLOBAL_STATE[] = nothing
-    empty!(WORKSPACE_PACKAGES); empty!(WORKSPACE_DECLARATIONS)
+    empty!(WORKSPACE_PACKAGES); empty!(WORKSPACE_DECLARATIONS); empty!(QUARANTINED_PACKAGES)
     empty!(RELOAD_REPORTS)
     RELOAD_SEQUENCE[] = 0
     foreach(f -> rm(f[1]; force=true), LATE_FILES)
@@ -1618,7 +1618,8 @@ function _try_parseall(code::AbstractString; filename::AbstractString="none")
         ex = Meta.parseall(code; filename)
         check_parse_errors(ex)
         ex
-    catch
+    catch err
+        err isa InterruptException && rethrow()
         nothing
     end
 end
