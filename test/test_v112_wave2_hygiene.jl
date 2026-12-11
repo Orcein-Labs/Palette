@@ -128,11 +128,15 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
         @test occursin("neurallsp_available", Api.lab("neurallsp"))
         @test occursin("lint_on_refresh", Api.lab(:lint_on_refresh))
 
-        nlsp_root = normpath(joinpath(dirname(@__DIR__), "..", "Orcein Stack", "NeuralLSP"))
-        if !isfile(joinpath(nlsp_root, "Project.toml"))
-            nlsp_root = "/mnt/d/Code Projects/Orcein Stack/NeuralLSP"
-        end
-        if isfile(joinpath(nlsp_root, "Project.toml"))
+        nlsp_env = strip(get(ENV, "PALETTE_NLSP_ROOT", ""))
+        nlsp_candidates = String[
+            normpath(joinpath(dirname(@__DIR__), "..", "Orcein Stack", "NeuralLSP")),
+            normpath(joinpath(dirname(@__DIR__), "..", "NeuralLSP")),
+        ]
+        isempty(nlsp_env) || pushfirst!(nlsp_candidates, nlsp_env)
+        nlsp_idx = findfirst(p -> isfile(joinpath(p, "Project.toml")), nlsp_candidates)
+        nlsp_root = nlsp_idx === nothing ? "" : nlsp_candidates[nlsp_idx]
+        if !isempty(nlsp_root) && isfile(joinpath(nlsp_root, "Project.toml"))
             r_ext = Api.sandbox_eval("""
             using Test, Palette
             push!(LOAD_PATH, $(repr(nlsp_root)))
@@ -171,6 +175,8 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
             end
             """; project=dirname(@__DIR__), timeout_s=120.0)
             @test r_ext.ok === true
+        else
+            @test_skip isfile(joinpath(nlsp_candidates[1], "Project.toml"))
         end
     end
 
