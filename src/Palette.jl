@@ -3375,10 +3375,12 @@ function compare(f_ref, f_cand, inputs; atol::Real=0.0, rtol::Real=0.0)
     ok_inputs = Any[]
     for (i, inp) in enumerate(in_vec)
         n_checked += 1
+        ref_in = deepcopy(inp)
+        cand_in = deepcopy(inp)
         ref_ok = true
         ref_val = nothing
         try
-            ref_val = inp isa Tuple ? Base.invokelatest(f_ref, inp...) : Base.invokelatest(f_ref, inp)
+            ref_val = ref_in isa Tuple ? Base.invokelatest(f_ref, ref_in...) : Base.invokelatest(f_ref, ref_in)
         catch e
             e isa InterruptException && rethrow(e)
             ref_ok = false
@@ -3387,7 +3389,7 @@ function compare(f_ref, f_cand, inputs; atol::Real=0.0, rtol::Real=0.0)
         cand_ok = true
         cand_val = nothing
         try
-            cand_val = inp isa Tuple ? Base.invokelatest(f_cand, inp...) : Base.invokelatest(f_cand, inp)
+            cand_val = cand_in isa Tuple ? Base.invokelatest(f_cand, cand_in...) : Base.invokelatest(f_cand, cand_in)
         catch e
             e isa InterruptException && rethrow(e)
             cand_ok = false
@@ -3399,25 +3401,31 @@ function compare(f_ref, f_cand, inputs; atol::Real=0.0, rtol::Real=0.0)
         end
         if !matched && bit_exact
             bit_exact = false
-            first_diff = (index=i, input=inp, ref=ref_val, cand=cand_val)
+            first_diff = (index=i, input=deepcopy(inp), ref=ref_val, cand=cand_val)
         end
     end
     # Post-warmup timing & allocation delta across inputs that succeeded for both functions.
+    # Pre-copy fresh inputs outside timed/allocated regions so mutating functions neither
+    # pollute each other nor charge deepcopy to either kernel.
     t_ref = 0.0
     t_cand = 0.0
     a_ref = 0
     a_cand = 0
     for inp in ok_inputs
+        ref_t_in = deepcopy(inp)
+        ref_a_in = deepcopy(inp)
+        cand_t_in = deepcopy(inp)
+        cand_a_in = deepcopy(inp)
         if inp isa Tuple
-            t0 = time_ns(); Base.invokelatest(f_ref, inp...); t_ref += (time_ns() - t0)
-            a_ref += Int(Base.invokelatest(() -> @allocated(f_ref(inp...))))
-            t0 = time_ns(); Base.invokelatest(f_cand, inp...); t_cand += (time_ns() - t0)
-            a_cand += Int(Base.invokelatest(() -> @allocated(f_cand(inp...))))
+            t0 = time_ns(); Base.invokelatest(f_ref, ref_t_in...); t_ref += (time_ns() - t0)
+            a_ref += Int(Base.invokelatest(() -> @allocated(f_ref(ref_a_in...))))
+            t0 = time_ns(); Base.invokelatest(f_cand, cand_t_in...); t_cand += (time_ns() - t0)
+            a_cand += Int(Base.invokelatest(() -> @allocated(f_cand(cand_a_in...))))
         else
-            t0 = time_ns(); Base.invokelatest(f_ref, inp); t_ref += (time_ns() - t0)
-            a_ref += Int(Base.invokelatest(() -> @allocated(f_ref(inp))))
-            t0 = time_ns(); Base.invokelatest(f_cand, inp); t_cand += (time_ns() - t0)
-            a_cand += Int(Base.invokelatest(() -> @allocated(f_cand(inp))))
+            t0 = time_ns(); Base.invokelatest(f_ref, ref_t_in); t_ref += (time_ns() - t0)
+            a_ref += Int(Base.invokelatest(() -> @allocated(f_ref(ref_a_in))))
+            t0 = time_ns(); Base.invokelatest(f_cand, cand_t_in); t_cand += (time_ns() - t0)
+            a_cand += Int(Base.invokelatest(() -> @allocated(f_cand(cand_a_in))))
         end
     end
     speedup_x = (t_cand > 0 && t_ref > 0) ? round(t_ref / t_cand; digits=3) : 1.0
