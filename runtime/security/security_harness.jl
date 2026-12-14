@@ -31,6 +31,7 @@ using .HostAdapter
 export REPO_DIR, SECURITY_DIR, project_dir, has_bwrap,
        FormerHorse, Proc, Sock, Fs, Json, HostAdapter,
        mkfifo_path, kill_pid, wait_pid_exit, lstat_mode, stat_mode,
+       spawn_json_session, json_line_turn, close_json_proc!,
        run_suite_cli, SuiteSkip
 
 struct SuiteSkip <: Exception
@@ -84,6 +85,53 @@ end
 
 lstat_mode(path::AbstractString)::UInt32 = UInt32(lstat(String(path)).mode & 0o7777)
 stat_mode(path::AbstractString)::UInt32 = UInt32(stat(String(path)).mode & 0o7777)
+
+"""Spawn a JSON-line session process (`palette-host session ...`) and read its HELLO."""
+function spawn_json_session(argv::Vector{String};
+                            env::Union{Nothing, AbstractDict} = nothing,
+                            hello_timeout_s::Real = 60.0)::Tuple{Proc.ProcHandle, Dict{String, Any}}
+    h = env === nothing ? Proc.spawn(Cmd(argv)) : Proc.spawn(Cmd(argv); env = env)
+    try
+        line = Proc.read_line(h; timeout_s = Float64(hello_timeout_s))
+        hello = (line === nothing || isempty(line)) ? Dict{String, Any}() : Json.parse(String(line))
+        return (h, hello)
+    catch
+        close_json_proc!(h; wait_timeout_s = 10.0)
+        rethrow()
+    end
+end
+
+"""Send one JSON-line request (`request_id`, `code`, and optional fields) and parse the reply."""
+function json_line_turn(proc::Proc.ProcHandle, code::AbstractString;
+                        request_id::AbstractString = "1",
+                        timeout_s::Real = 120.0,
+                        fields...)::Dict{String, Any}
+    req = Dict{String, Any}("request_id" => String(request_id), "code" => String(code))
+    for (k, v) in fields
+        req[string(k)] = v
+    end
+    Proc.write_line(proc, Json.stringify(req))
+    line = Proc.read_line(proc; timeout_s = Float64(timeout_s))
+    (line === nothing || isempty(line)) && error("no reply from JSON-line session process")
+    return Json.parse(String(line))
+end
+
+"""Close stdin and wait for a JSON-line session process to exit, escalating to kill on timeout."""
+function close_json_proc!(h::Proc.ProcHandle; wait_timeout_s::Real = 60.0)
+    try
+        Proc.close_stdin(h)
+    catch
+    end
+    r = Proc.wait_exit(h; timeout_s = Float64(wait_timeout_s))
+    if Proc.is_running(h)
+        try
+            Proc.kill_proc(h)
+            Proc.wait_exit(h; timeout_s = 10.0)
+        catch
+        end
+    end
+    return r
+end
 
 function run_suite_cli(suite_name::AbstractString, cases::Vector{Tuple{String, Function}}, args::Vector{String} = ARGS)::Int
     if "--list" in args
