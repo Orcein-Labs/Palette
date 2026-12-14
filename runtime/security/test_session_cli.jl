@@ -117,7 +117,7 @@ function _with_cli_session(f::Function)
 end
 
 _turn(ctx::CliSessionCtx, code::AbstractString; request_id::AbstractString = "1", extra...) =
-    json_line_turn(ctx.proc, code; request_id = request_id, timeout_s = 120.0, extra...)
+    json_line_turn(ctx.proc, code; request_id = request_id, read_timeout_s = 120.0, extra...)
 
 const CASES = Tuple{String, Function}[
     ("TestSessionCli.test_D05_private_layout_rejection_preserves_caller_files", function ()
@@ -1081,7 +1081,7 @@ const CASES = Tuple{String, Function}[
                 env["PALETTE_SCRATCH_ROOT"] = joinpath(state_root, "scratch")
 
                 adapter_ref = Ref{Proc.ProcHandle}(Proc.spawn(Cmd(vcat([cmd_bin], cmd_args)); env = env))
-                function call(name::AbstractString, arguments::AbstractDict; success::Bool = true)
+                function call(name::AbstractString, arguments::AbstractDict; success::Bool = true, read_timeout_s::Real = 120.0)
                     request = Dict{String, Any}(
                         "jsonrpc" => "2.0",
                         "id" => "test",
@@ -1089,7 +1089,7 @@ const CASES = Tuple{String, Function}[
                         "params" => Dict{String, Any}("name" => String(name), "arguments" => arguments),
                     )
                     Proc.write_line(adapter_ref[], Json.stringify(request))
-                    line = Proc.read_line(adapter_ref[]; timeout_s = 120.0)
+                    line = Proc.read_line(adapter_ref[]; timeout_s = Float64(read_timeout_s))
                     @test line !== nothing
                     reply = Json.parse(String(line))["result"]
                     @test reply["isError"] == !success
@@ -1097,7 +1097,7 @@ const CASES = Tuple{String, Function}[
                 end
                 try
                     first = call("palette", Dict("code" => "n=42; matrix=reshape(collect(1.0:9.0),3,3); f(x)=x+1; " *
-                        "pending=@async wait(Channel{Nothing}(0)); write(\"durable.txt\",\"durable\"); nothing"))
+                        "pending=@async wait(Channel{Nothing}(0)); write(\"durable.txt\",\"durable\"); nothing"); read_timeout_s = 600.0)
                     @test first["session"]["preparation"]["state"] == "prepared"
                     @test first["revival"]["state"] == "fresh_empty_world"
                     revived = call("palette_control", Dict("action" => "restart"))

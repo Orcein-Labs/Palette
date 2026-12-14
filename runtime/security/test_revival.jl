@@ -66,7 +66,7 @@ end
 function turn!(k::RevivalKernel, code::AbstractString; fields...)::Dict{String, Any}
     k.n += 1
     return json_line_turn(k.proc, code; request_id = string(k.n),
-                          timeout_s = max(120.0, k.timeout + 60.0), fields...)
+                          read_timeout_s = max(120.0, k.timeout + 60.0), fields...)
 end
 
 function close!(k::RevivalKernel)

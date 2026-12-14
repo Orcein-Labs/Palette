@@ -104,14 +104,14 @@ end
 """Send one JSON-line request (`request_id`, `code`, and optional fields) and parse the reply."""
 function json_line_turn(proc::Proc.ProcHandle, code::AbstractString;
                         request_id::AbstractString = "1",
-                        timeout_s::Real = 120.0,
+                        read_timeout_s::Real = 120.0,
                         fields...)::Dict{String, Any}
     req = Dict{String, Any}("request_id" => String(request_id), "code" => String(code))
     for (k, v) in fields
         req[string(k)] = v
     end
     Proc.write_line(proc, Json.stringify(req))
-    line = Proc.read_line(proc; timeout_s = Float64(timeout_s))
+    line = Proc.read_line(proc; timeout_s = Float64(read_timeout_s))
     (line === nothing || isempty(line)) && error("no reply from JSON-line session process")
     return Json.parse(String(line))
 end
@@ -203,8 +203,13 @@ function run_suite_cli(suite_name::AbstractString, cases::Vector{Tuple{String, F
     end
 
     println("SECURITY_SUITE_SUMMARY [", suite_name, "]: pass=", n_pass, " fail=", n_fail, " err=", n_err, " skip=", n_skip)
+    allow_skip = get(ENV, "PALETTE_ALLOW_SKIP", "0") == "1"
+    if n_skip > 0 && !allow_skip
+        println(stderr, "FAIL [", suite_name, "]: ", n_skip, " skipped case(s) (set PALETTE_ALLOW_SKIP=1 to allow skips)")
+        flush(stderr)
+    end
     flush(stdout)
-    return (n_fail == 0 && n_err == 0) ? 0 : 1
+    return (n_fail == 0 && n_err == 0 && (n_skip == 0 || allow_skip)) ? 0 : 1
 end
 
 end # module SecurityHarness

@@ -20,7 +20,7 @@ module Proc
 
 export ProcResult, ProcHandle, ProcTimeoutError,
        run_capture, spawn, write_line, read_line, poll, wait_exit,
-       close_stdin, kill_proc, is_running, stderr_text, pid,
+       close_stdin, kill_proc, sigkill_proc, is_running, stderr_text, pid,
        succeeded, check
 
 # Grace periods for kill escalation and pipe draining.
@@ -597,6 +597,19 @@ Idempotent; a no-op if the process already exited.
 function kill_proc(h::ProcHandle)
     close_stdin(h)
     _kill_escalate(h.proc)
+    return nothing
+end
+
+"""
+    sigkill_proc(h::ProcHandle)
+
+Send `SIGKILL` immediately to the process without closing stdin first, so
+crash-recovery tests can terminate a child before it runs clean EOF teardown.
+Idempotent; a no-op if the process already exited.
+"""
+function sigkill_proc(h::ProcHandle)
+    process_running(h.proc) || return nothing
+    try kill(h.proc, Base.SIGKILL) catch end
     return nothing
 end
 
