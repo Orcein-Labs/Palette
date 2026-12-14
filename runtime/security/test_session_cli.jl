@@ -88,21 +88,8 @@ struct CliSessionCtx
     hello::Dict{String, Any}
 end
 
-function _close_proc(h::Proc.ProcHandle; wait_timeout_s::Real = 10.0)
-    try
-        Proc.close_stdin(h)
-    catch
-    end
-    r = Proc.wait_exit(h; timeout_s = wait_timeout_s)
-    if Proc.is_running(h)
-        try
-            Proc.kill_proc(h)
-            Proc.wait_exit(h; timeout_s = 10.0)
-        catch
-        end
-    end
-    return r
-end
+_close_proc(h::Proc.ProcHandle; wait_timeout_s::Real = 10.0) =
+    close_json_proc!(h; wait_timeout_s = wait_timeout_s)
 
 function _with_cli_session(f::Function)
     _require_env()
@@ -117,10 +104,7 @@ function _with_cli_session(f::Function)
             "--turn-timeout", "20",
             "--max-turn-timeout", "40",
         ])
-        proc = Proc.spawn(Cmd(argv))
-        hello_line = Proc.read_line(proc; timeout_s = 60.0)
-        @test hello_line !== nothing && !isempty(hello_line)
-        hello = Json.parse(String(hello_line))
+        proc, hello = spawn_json_session(argv; hello_timeout_s = 60.0)
         @test get(hello, "kind", "") == "HELLO"
         ctx = CliSessionCtx(ws, proc, hello)
         return f(ctx)
@@ -132,16 +116,8 @@ function _with_cli_session(f::Function)
     end
 end
 
-function _turn(ctx::CliSessionCtx, code::AbstractString; request_id::AbstractString = "1", extra...)
-    req = Dict{String, Any}("request_id" => String(request_id), "code" => String(code))
-    for (k, v) in extra
-        req[string(k)] = v
-    end
-    Proc.write_line(ctx.proc, Json.stringify(req))
-    line = Proc.read_line(ctx.proc; timeout_s = 120.0)
-    @test line !== nothing && !isempty(line)
-    return Json.parse(String(line))
-end
+_turn(ctx::CliSessionCtx, code::AbstractString; request_id::AbstractString = "1", extra...) =
+    json_line_turn(ctx.proc, code; request_id = request_id, timeout_s = 120.0, extra...)
 
 const CASES = Tuple{String, Function}[
     ("TestSessionCli.test_D05_private_layout_rejection_preserves_caller_files", function ()

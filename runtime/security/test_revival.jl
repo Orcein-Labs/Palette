@@ -26,6 +26,15 @@ function _require_env()
     isdir(_revival_project_dir()) || throw(SuiteSkip("no prepared test project at $(_revival_project_dir())"))
 end
 
+function _require_project_dep(pkgs::AbstractString...)
+    proj_toml = joinpath(_revival_project_dir(), "Project.toml")
+    text = isfile(proj_toml) ? read(proj_toml, String) : ""
+    for pkg in pkgs
+        occursin(Regex("(?m)^\\s*$(pkg)\\s*="), text) ||
+            throw(SuiteSkip("optional test dependency $(pkg) not in $(proj_toml)"))
+    end
+end
+
 """One session bridge process: one kernel, over the given workspace and state directory."""
 mutable struct RevivalKernel
     proc::Proc.ProcHandle
@@ -50,32 +59,20 @@ function RevivalKernel(workspace::AbstractString, state::AbstractString;
         "--state-dir", String(state),
         extra_args...,
     ]
-    h = Proc.spawn(Cmd(argv); env = env)
-    line = Proc.read_line(h; timeout_s = max(60.0, Float64(timeout) + 30.0))
-    hello = line === nothing ? Dict{String, Any}() : Json.parse(line)
+    h, hello = spawn_json_session(argv; env = env, hello_timeout_s = max(60.0, Float64(timeout) + 30.0))
     return RevivalKernel(h, hello, 0, Float64(timeout), false)
 end
 
 function turn!(k::RevivalKernel, code::AbstractString; fields...)::Dict{String, Any}
     k.n += 1
-    req = Dict{String, Any}("request_id" => string(k.n), "code" => String(code))
-    for (key, val) in fields
-        req[string(key)] = val
-    end
-    Proc.write_line(k.proc, Json.stringify(req))
-    line = Proc.read_line(k.proc; timeout_s = max(120.0, k.timeout + 60.0))
-    line === nothing && error("no reply from revival kernel")
-    return Json.parse(line)
+    return json_line_turn(k.proc, code; request_id = string(k.n),
+                          timeout_s = max(120.0, k.timeout + 60.0), fields...)
 end
 
 function close!(k::RevivalKernel)
     k.closed && return nothing
     k.closed = true
-    try
-        Proc.close_stdin(k.proc)
-    catch
-    end
-    Proc.wait_exit(k.proc; timeout_s = 60)
+    close_json_proc!(k.proc; wait_timeout_s = 60.0)
     return nothing
 end
 
@@ -258,6 +255,7 @@ const CASES = Tuple{String, Function}[
     end),
 
     ("RevivalTest.test_dataframes_and_parsed_structures", function ()
+        _require_project_dep("DataFrames")
         with_revival_ctx() do ctx
             run_session(ctx,
                 "using DataFrames; df = DataFrame(a = 1:3, b = [\"x\", \"y\", \"z\"]); " *
@@ -397,6 +395,7 @@ const CASES = Tuple{String, Function}[
     # --- what must be marked, not restored silently --------------------
 
     ("RevivalTest.test_value_computed_from_a_file_that_changed_is_marked_stale", function ()
+        _require_project_dep("CSV", "DataFrames")
         with_revival_ctx() do ctx
             write(joinpath(ctx.ws, "data.csv"), "a\n1\n2\n")
             # Staleness is tracked per call: a value set by the call that read the
@@ -647,8 +646,8 @@ const CASES = Tuple{String, Function}[
                     "function Serialization.serialize(s::Serialization.AbstractSerializer, x::SlowState); " *
                     "sleep(0.1); invoke(Serialization.serialize, Tuple{Serialization.AbstractSerializer,Any}, s, x); end; " *
                     "for i in 1:40; @eval \$(Symbol(:b, i)) = SlowState(\$i); end")["success"] === true
-                deadline = time() + 60.0   # the first snapshot always completes, and is timed
-                while !isfile(joinpath(ctx.state, "manifest.json")) && time() < deadline
+                deadline = time() + 60.0   # the first snapshot (call >= 1) always completes, and is timed
+                while (!isfile(joinpath(ctx.state, "manifest.json")) || Int(get(read_manifest(ctx), "call", 0)) < 1) && time() < deadline
                     # test-policy: allow wall-clock-sleep -- polling manifest file ported from test_revival.py
                     sleep(0.5)
                 end
@@ -802,6 +801,7 @@ const CASES = Tuple{String, Function}[
     end),
 
     ("RevivalTest.test_package_object_holding_a_c_pointer_is_not_revived", function ()
+        _require_project_dep("EzXML")
         with_revival_ctx() do ctx
             run_session(ctx, "using EzXML; doc = parsexml(\"<a><b/></a>\"); names_ = [nodename(n) for n in eachelement(root(doc))]")
             out, r = revive(ctx, "names_")

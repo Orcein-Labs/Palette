@@ -1314,7 +1314,7 @@ function snapshot_bytes(mod::Module, x)
     buf = IOBuffer()
     s = SnapshotSerializer(buf, mod)
     Serialization.writeheader(s)
-    serialize(s, x)
+    Base.invokelatest(serialize, s, x)
     return take!(buf)
 end
 
@@ -1463,7 +1463,8 @@ function refusal_elements(w::Walk, x::AbstractArray{E}, depth::Int=0) where {E}
     next_depth = depth + 1
     for i in eachindex(x)
         isassigned(x, i) || continue
-        (r = refusal(w, @inbounds x[i], next_depth)) === nothing || return r
+        elem = @inbounds x[i]
+        (r = refusal(w, elem, next_depth)) === nothing || return r
     end
     return nothing
 end
