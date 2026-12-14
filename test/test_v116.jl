@@ -126,4 +126,15 @@ using JSON
         @test occursin("Api.context!(:reference)", card)
         @test occursin("project_dir=", card)
     end
+
+    @testset "5. UTF-8 multibyte safety in Pharos (NLSP-S0032 fixes)" begin
+        @test Palette.Pharos._rel_from_git_status("\"src/café.jl\"", "") == "src/café.jl"
+        @test Palette.Pharos._rel_from_git_status("\"sub/λ\"", "sub/") == "λ"
+        @test Palette.Pharos._rel_from_git_status("\"日本語\"", "") == "日本語"
+        mktempdir() do tmp
+            write(joinpath(tmp, "Project.toml"), "name = \"Utf8Test\"\nuuid = \"12345678-9abc-4def-8123-456789abcdef\"\n[café]\nkey = 1\n")
+            res = Palette.Pharos.oss_hygiene_scan(tmp)
+            @test res isa AbstractVector
+        end
+    end
 end

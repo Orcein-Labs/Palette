@@ -487,7 +487,7 @@ end
 function _rel_from_git_status(raw::AbstractString, git_prefix::String)
     s = String(strip(raw))
     if length(s) >= 2 && s[1] == '"' && s[end] == '"'
-        s = s[2:end-1]
+        s = String(chop(s; head=1, tail=1))
     end
     isempty(git_prefix) && return s
     startswith(s, git_prefix) || return nothing
@@ -3762,7 +3762,7 @@ function save_index(g::CodeGraph, path::AbstractString=default_index_cache_path(
             write(io, bytes)
         end
         Sys.isunix() && chmod(tmp, 0o600)
-        mv(tmp, dest; force=true)
+        Base.Filesystem.rename(tmp, dest)
         Sys.isunix() && chmod(dest, 0o600)
     catch
         rm(tmp; force=true)
@@ -5209,7 +5209,7 @@ function oss_hygiene_scan(root::AbstractString=_default_summary_root();
         for (ln, line) in enumerate(lines)
             s = strip(line)
             if startswith(s, "[") && endswith(s, "]")
-                section = lowercase(strip(s[2:end-1]))
+                section = lowercase(strip(chop(s; head=1, tail=1)))
             end
             if !isempty(lic_kind) && (m = match(r"^\s*license\s*=\s*\"([^\"]+)\"", line)) !== nothing
                 decl = _canon_license_id(m.captures[1])

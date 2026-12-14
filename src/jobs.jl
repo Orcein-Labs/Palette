@@ -78,7 +78,7 @@ function _atomic_write_text(path::AbstractString, text::AbstractString; mode::Un
             catch
             end
         end
-        mv(tmp, path; force=true)
+        Base.Filesystem.rename(tmp, String(path))
     catch
         isfile(tmp) && rm(tmp; force=true)
         rethrow()

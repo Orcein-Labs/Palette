@@ -344,7 +344,7 @@ function pin_cache!(key::Union{Symbol, AbstractString}, val; dir::AbstractString
             Base.invokelatest(serialize, io, val)
         end
         _enforce_private_file_perms!(tmp)
-        mv(tmp, path; force=true)
+        Base.Filesystem.rename(tmp, path)
         _enforce_private_file_perms!(path)
     catch
         rm(tmp; force=true)
@@ -1607,7 +1607,7 @@ function write_state_file!(dir::String, name::String, text::String)
     write(tmp, text)
     _enforce_private_file_perms!(tmp)
     dest = joinpath(dir, name)
-    mv(tmp, dest; force=true)
+    Base.Filesystem.rename(tmp, dest)
     _enforce_private_file_perms!(dest)
     return nothing
 end
@@ -2026,7 +2026,7 @@ function snapshot_state!(call::Int; @nospecialize(waiting::Function = () -> fals
         "bytes" => total, "sidecar_bytes" => sidecar_total, "seconds" => round(time() - started, digits=3))
     for f in written
         dest = joinpath(dir, f)
-        mv(joinpath(dir, f * ".tmp"), dest; force=true)
+        Base.Filesystem.rename(joinpath(dir, f * ".tmp"), dest)
         _enforce_private_file_perms!(dest)
     end
     write_state_file!(dir, "manifest.json", JSON.json(manifest))   # the commit point
@@ -2086,7 +2086,7 @@ function _retire_mismatched_snapshot!(dir::AbstractString)::Union{Nothing, Strin
         src = joinpath(dir, name)
         isfile(src) || continue
         try
-            mv(src, joinpath(dest, name); force=true)
+            Base.Filesystem.rename(src, joinpath(dest, name))
             moved_any = true
         catch err
             err isa InterruptException && rethrow(err)
