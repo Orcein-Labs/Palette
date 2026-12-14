@@ -482,7 +482,7 @@ impl PaletteSession {
                 }
                 for (k, v) in blas_and_activate_env(
                     o.blas_threads,
-                    std::env::var("OPENBLAS_NUM_THREADS").ok().as_deref(),
+                    std::env::var_os("OPENBLAS_NUM_THREADS").as_deref(),
                     std::env::var("PALETTE_ACTIVATE_PROJECT").ok().as_deref(),
                     true,
                 ) {
@@ -541,7 +541,7 @@ impl PaletteSession {
                 }
                 for (k, v) in blas_and_activate_env(
                     o.blas_threads,
-                    std::env::var("OPENBLAS_NUM_THREADS").ok().as_deref(),
+                    std::env::var_os("OPENBLAS_NUM_THREADS").as_deref(),
                     std::env::var("PALETTE_ACTIVATE_PROJECT").ok().as_deref(),
                     false,
                 ) {
@@ -922,7 +922,7 @@ fn read_partial_turn_stdout(worker_pid: u32) -> String {
 
 fn blas_and_activate_env(
     blas_threads: Option<usize>,
-    host_openblas: Option<&str>,
+    host_openblas: Option<&std::ffi::OsStr>,
     activate_project: Option<&str>,
     sandbox_mode: bool,
 ) -> Vec<(&'static str, String)> {
@@ -933,6 +933,7 @@ fn blas_and_activate_env(
         out.push(("OPENBLAS_NUM_THREADS", s));
     } else if sandbox_mode {
         let openblas = host_openblas
+            .and_then(|v| v.to_str())
             .filter(|v| !v.trim().is_empty())
             .unwrap_or("1")
             .to_string();
@@ -949,11 +950,12 @@ fn blas_and_activate_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn v115_blas_threads_not_overwritten_when_no_project_dir() {
         for sandbox_mode in [true, false] {
-            let env = blas_and_activate_env(Some(4), Some("8"), None, sandbox_mode);
+            let env = blas_and_activate_env(Some(4), Some(OsStr::new("8")), None, sandbox_mode);
             assert!(env.iter().any(|(k, v)| *k == "PALETTE_BLAS_THREADS" && v == "4"));
             let openblas: Vec<&str> = env.iter().filter(|(k, _)| *k == "OPENBLAS_NUM_THREADS").map(|(_, v)| v.as_str()).collect();
             assert_eq!(openblas, vec!["4"], "sandbox_mode={sandbox_mode}");
@@ -969,6 +971,16 @@ mod tests {
             assert_eq!(openblas, vec!["1"], "sandbox_mode={sandbox_mode}");
             assert!(env.iter().any(|(k, v)| *k == "PALETTE_ACTIVATE_PROJECT" && v == "/tmp/scratch-proj"));
         }
+    }
+
+    #[test]
+    fn v116_non_utf8_openblas_var_os_preserved_in_operator_mode() {
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = OsStr::from_bytes(b"\xff\xfe");
+        let op_env = blas_and_activate_env(None, Some(non_utf8), None, false);
+        assert!(!op_env.iter().any(|(k, _)| *k == "OPENBLAS_NUM_THREADS"));
+        let sb_env = blas_and_activate_env(None, Some(non_utf8), None, true);
+        assert!(sb_env.iter().any(|(k, v)| *k == "OPENBLAS_NUM_THREADS" && v == "1"));
     }
 
     #[test]

@@ -1411,11 +1411,12 @@ function _lab_pocket_card(entries::Vector{LabEntry})::String
         push!(lines, "  " * rpad(":$b", 8) * " " * join(string.(shown), ", ") * extra_str)
     end
     push!(lines, "Quick recipes:")
-    push!(lines, "  Api.use_codegraph!(\"/path/to/repo\"); Api.definitions(\"foo\"; snippet_lines=8)")
-    push!(lines, "  Api.bench_compare(f_old, f_new, args...; check_parity=true)")
-    push!(lines, "  Api.certify_kernel(f, (T,), x; allow_alloc=false)")
-    push!(lines, "  Api.counterfactual_eval(:hyp, \"code\"; keep=false)")
-    push!(lines, "  Api.sandbox_eval(\"using Test; @test 1+1==2\"; nthreads=1, timeout_s=30.0)")
+    push!(lines, "  Pharos:   Api.use_codegraph!(\"/path/to/repo\"); Api.definitions(\"foo\"; snippet_lines=8)")
+    push!(lines, "  X-Ray:    Api.xray(f, args...; ir=false)   # ret_type, is_concrete, n_any, n_union, alloc_bytes")
+    push!(lines, "  Oracle:   Api.compare(f_ref, f_cand, inputs)   # bit_exact, first_diff, speedup_x, alloc_delta")
+    push!(lines, "  TimeMach: Palette.checkpoint!(:before); Palette.rewind!(:before)")
+    push!(lines, "  Contexts: Api.context!(:reference); Api.reference!(f, Tuple{T}, impl)  |  Api.context!(:traced)")
+    push!(lines, "  Scratch:  palette_workspace(action=\"create\", workspace_id=\"w\", context_id=\"c\", project_dir=\"/abs/path\")")
     return join(lines, "\n")
 end
 

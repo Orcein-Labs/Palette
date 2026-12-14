@@ -721,11 +721,13 @@ end
 
 function revival_observation!(; restored=String[], rebuilt=String[], stale=String[], lost=String[],
                                uncertain=String[], dropped_processes=String[], quarantined=String[],
-                               saved_call=nothing, summary_mode="full", elapsed_ms=nothing, text="")
+                               saved_call=nothing, summary_mode="full", elapsed_ms=nothing, text="",
+                               state_override::Union{Nothing, String}=nothing)
     positive = !isempty(restored) || !isempty(rebuilt)
     attention = !isempty(stale) || !isempty(lost) || !isempty(uncertain)
-    state = positive && attention ? "partially_restored" : !isempty(uncertain) ? "uncertain" :
-            !isempty(lost) ? "lost" : !isempty(stale) ? "stale" : positive ? "restored" : "fresh_empty_world"
+    state = state_override !== nothing ? state_override :
+            (positive && attention ? "partially_restored" : !isempty(uncertain) ? "uncertain" :
+             !isempty(lost) ? "lost" : !isempty(stale) ? "stale" : positive ? "restored" : "fresh_empty_world")
     states = unique([state; positive ? ["restored"] : String[]; isempty(stale) ? String[] : ["stale"];
                      isempty(lost) ? String[] : ["lost"]; isempty(uncertain) ? String[] : ["uncertain"]])
     dp = collect(String, dropped_processes)
@@ -2049,13 +2051,69 @@ end
 The eval-module name the last kernel used, so this one can take it: values
 of kernel-defined types deserialize only into a module of the same name.
 """
+function _canonical_workspace_path(p::AbstractString)::String
+    s = strip(String(p))
+    isempty(s) && return ""
+    resolved = ispath(s) ? (try realpath(s) catch; abspath(s) end) : abspath(s)
+    normed = replace(normpath(resolved), '\\' => '/')
+    while length(normed) > 1 && endswith(normed, '/')
+        normed = chop(normed)
+    end
+    return normed
+end
+
+function _same_workspace_path(saved, current)::Bool
+    (saved isa AbstractString && current isa AbstractString) || return false
+    cs = _canonical_workspace_path(saved)
+    cc = _canonical_workspace_path(current)
+    return !isempty(cs) && cs == cc
+end
+
+function _retire_mismatched_snapshot!(dir::AbstractString)::Union{Nothing, String}
+    isdir(dir) || return nothing
+    ts = string(round(Int, time() * 1000))
+    dest = joinpath(dir, "retired-workspace-mismatch-" * ts)
+    suffix = 0
+    while ispath(dest)
+        suffix += 1
+        dest = joinpath(dir, "retired-workspace-mismatch-" * ts * "-" * string(suffix))
+    end
+    mkpath(dest)
+    moved_any = false
+    for name in readdir(dir)
+        (name == "manifest.json" || name == "last_call" || name == "started_call" ||
+         startswith(name, "data-") || startswith(name, "sidecar-")) || continue
+        src = joinpath(dir, name)
+        isfile(src) || continue
+        try
+            mv(src, joinpath(dest, name); force=true)
+            moved_any = true
+        catch err
+            err isa InterruptException && rethrow(err)
+            @debug "revival: failed to retire mismatched snapshot entry" src exception=err
+        end
+    end
+    if !moved_any
+        try
+            rm(dest; recursive=true, force=true)
+        catch err
+            err isa InterruptException && rethrow(err)
+            @debug "revival: failed to clean empty mismatch backup dir" dest exception=err
+        end
+        return nothing
+    end
+    return dest
+end
+
 function revival_module_name()
     dir = effective_state_dir()
     path = joinpath(dir, "manifest.json")
     isempty(dir) || !isfile(path) ? nothing : try
         m = read_json(path)
-        get(m, "workspace", nothing) == WORKSPACE_ROOT[] ? String(m["module"]) : nothing
-    catch
+        _same_workspace_path(get(m, "workspace", nothing), WORKSPACE_ROOT[]) ? String(m["module"]) : nothing
+    catch err
+        err isa InterruptException && rethrow(err)
+        @debug "revival: failed to read manifest for module name" path exception=err
         nothing
     end
 end
@@ -2119,9 +2177,27 @@ function revive_state!(; mode::Union{Nothing, Symbol, AbstractString}=nothing,
     get(m, "format", 0) == REVIVAL_FORMAT || return revival_observation!(; lost=["previous snapshot: incompatible format"],
         summary_mode=string(eff_summary), elapsed_ms=elapsed_ms(),
         text="[revival] The previous kernel's snapshot is in an unknown format ($(get(m, "format", 0)); current $REVIVAL_FORMAT). Nothing was revived.")
-    # A state saved for another workspace belongs to another task.
-    get(m, "workspace", nothing) == WORKSPACE_ROOT[] ||
-        return revival_observation!(; summary_mode=string(eff_summary), elapsed_ms=elapsed_ms())
+    # A state saved for another workspace belongs to another task: never revive
+    # its bindings, surface an explicit workspace_mismatch diagnostic, and
+    # auto-retire the previous snapshot before Turn 1 can clobber it.
+    saved_ws = get(m, "workspace", nothing)
+    if !_same_workspace_path(saved_ws, WORKSPACE_ROOT[])
+        LAZY_REVIVAL_MANIFEST[] = nothing
+        retired = _retire_mismatched_snapshot!(dir)
+        saved_s = saved_ws === nothing ? "<unset>" : String(saved_ws)
+        cur_s = WORKSPACE_ROOT[]
+        backup_note = retired === nothing ? "" : " Previous snapshot retired safely to $(retired) (not clobbered)."
+        msg = "[revival] Workspace mismatch: snapshot was saved for workspace $(repr(saved_s)), " *
+              "but this kernel opened $(repr(cur_s)). Nothing was revived." * backup_note
+        return revival_observation!(;
+            state_override="workspace_mismatch",
+            lost=["previous world (saved for workspace $(saved_s), not $(cur_s))"],
+            saved_call=get(m, "call", nothing),
+            summary_mode=string(eff_summary),
+            elapsed_ms=elapsed_ms(),
+            text=msg,
+        )
+    end
     return _revive_from_manifest!(m, eff_mode, eff_summary, t0)
 end
 
