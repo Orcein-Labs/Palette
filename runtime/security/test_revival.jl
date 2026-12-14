@@ -929,8 +929,12 @@ const CASES = Tuple{String, Function}[
                     close!(k)
                 end
                 @test k.hello["revival"] === false
-                @test r["output"] == ""
+                @test occursin("Workspace mismatch", String(r["output"]))
+                @test occursin("retired-workspace-mismatch-", String(r["output"]))
                 @test r["data"] === false
+                retired_dirs = [d for d in readdir(ctx.state) if startswith(d, "retired-workspace-mismatch-") && isdir(joinpath(ctx.state, d))]
+                @test length(retired_dirs) == 1
+                @test isfile(joinpath(ctx.state, retired_dirs[1], "manifest.json"))
             finally
                 rm(other; recursive = true, force = true)
             end

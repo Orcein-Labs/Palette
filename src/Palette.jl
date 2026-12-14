@@ -1300,6 +1300,8 @@ read_artifact(path::AbstractString; kwargs...) = Palette.read_artifact(path; kwa
 changes(; acknowledge::Bool=false) = Palette.changes_since_ack(; acknowledge)
 costs() = deepcopy(Palette.TURN_COSTS)
 xray(n::Integer) = Palette.xray(n)
+xray(f::Function, args...; ir::Bool=false) = Palette.xray(f, args...; ir)
+compare(f_ref, f_cand, inputs; atol::Real=0.0, rtol::Real=0.0) = Palette.compare(f_ref, f_cand, inputs; atol, rtol)
 context!(name; kw...) = Palette.context!(name; kw...)
 reference!(f, sig::Type{<:Tuple}, impl) = Palette.reference!(f, sig, impl)
 references() = Palette.references()
@@ -3313,6 +3315,121 @@ warntype_summary(f, arg1, arg2, args...) =
     _warntype_summary_tuple(f, Base.typesof(arg1, arg2, args...))
 warntype_summary_call(f, args...) = _warntype_summary_tuple(f, Base.typesof(args...))
 
+"""
+    Palette.xray(f::Function, args...; ir::Bool=false) -> NamedTuple
+    Api.xray(f::Function, args...; ir::Bool=false) -> NamedTuple
+
+One-call type-stability and allocation check for `f(args...)`.
+Returns `(ret_type, is_concrete, n_any, n_union, boxed_vars, alloc_bytes, signature, ir)`.
+Pass `ir=true` to include the optimized `@code_typed` IR string.
+"""
+function xray(f::Function, args...; ir::Bool=false)
+    tt = Base.typesof(args...)
+    ws = _warntype_summary_tuple(f, tt)
+    # 1 warmup call before measuring allocations so compile allocs are excluded.
+    Base.invokelatest(f, args...)
+    alloc = Int(Base.invokelatest(() -> @allocated(f(args...))))
+    ir_str = if ir
+        opt = Base.invokelatest(Base.code_typed, f, tt; optimize=true)
+        isempty(opt) ? "" : sprint(io -> show(io, opt[1]))
+    else
+        nothing
+    end
+    return (
+        ret_type=ws.return_type,
+        is_concrete=ws.is_concretely_typed,
+        n_any=ws.any_or_boxed_exprs,
+        n_union=ws.small_union_exprs,
+        boxed_vars=ws.unstable_vars,
+        alloc_bytes=alloc,
+        signature=ws.method_signature,
+        ir=ir_str,
+    )
+end
+
+function _compare_values_match(a, b, atol::Real, rtol::Real)::Bool
+    if atol == 0 && rtol == 0
+        return isequal(a, b)
+    end
+    try
+        return isapprox(a, b; atol=atol, rtol=rtol)
+    catch
+        return isequal(a, b)
+    end
+end
+
+"""
+    Palette.compare(f_ref, f_cand, inputs; atol=0.0, rtol=0.0) -> NamedTuple
+    Api.compare(f_ref, f_cand, inputs; atol=0.0, rtol=0.0) -> NamedTuple
+
+Oracle diff helper comparing `f_ref` against `f_cand` across `inputs`.
+Each element of `inputs` is unpacked if it is a `Tuple`, or passed as a single
+argument otherwise. Returns `(bit_exact, n_checked, first_diff, speedup_x, alloc_delta_bytes)`.
+"""
+function compare(f_ref, f_cand, inputs; atol::Real=0.0, rtol::Real=0.0)
+    in_vec = collect(inputs)
+    isempty(in_vec) && throw(ArgumentError("compare: inputs must be non-empty"))
+    bit_exact = true
+    first_diff = nothing
+    n_checked = 0
+    ok_inputs = Any[]
+    for (i, inp) in enumerate(in_vec)
+        n_checked += 1
+        ref_ok = true
+        ref_val = nothing
+        try
+            ref_val = inp isa Tuple ? Base.invokelatest(f_ref, inp...) : Base.invokelatest(f_ref, inp)
+        catch e
+            e isa InterruptException && rethrow(e)
+            ref_ok = false
+            ref_val = e
+        end
+        cand_ok = true
+        cand_val = nothing
+        try
+            cand_val = inp isa Tuple ? Base.invokelatest(f_cand, inp...) : Base.invokelatest(f_cand, inp)
+        catch e
+            e isa InterruptException && rethrow(e)
+            cand_ok = false
+            cand_val = e
+        end
+        matched = (ref_ok == cand_ok) && (ref_ok ? _compare_values_match(ref_val, cand_val, atol, rtol) : typeof(ref_val) == typeof(cand_val))
+        if ref_ok && cand_ok
+            push!(ok_inputs, inp)
+        end
+        if !matched && bit_exact
+            bit_exact = false
+            first_diff = (index=i, input=inp, ref=ref_val, cand=cand_val)
+        end
+    end
+    # Post-warmup timing & allocation delta across inputs that succeeded for both functions.
+    t_ref = 0.0
+    t_cand = 0.0
+    a_ref = 0
+    a_cand = 0
+    for inp in ok_inputs
+        if inp isa Tuple
+            t0 = time_ns(); Base.invokelatest(f_ref, inp...); t_ref += (time_ns() - t0)
+            a_ref += Int(Base.invokelatest(() -> @allocated(f_ref(inp...))))
+            t0 = time_ns(); Base.invokelatest(f_cand, inp...); t_cand += (time_ns() - t0)
+            a_cand += Int(Base.invokelatest(() -> @allocated(f_cand(inp...))))
+        else
+            t0 = time_ns(); Base.invokelatest(f_ref, inp); t_ref += (time_ns() - t0)
+            a_ref += Int(Base.invokelatest(() -> @allocated(f_ref(inp))))
+            t0 = time_ns(); Base.invokelatest(f_cand, inp); t_cand += (time_ns() - t0)
+            a_cand += Int(Base.invokelatest(() -> @allocated(f_cand(inp))))
+        end
+    end
+    speedup_x = (t_cand > 0 && t_ref > 0) ? round(t_ref / t_cand; digits=3) : 1.0
+    return (
+        bit_exact=bit_exact,
+        n_checked=n_checked,
+        first_diff=first_diff,
+        speedup_x=speedup_x,
+        alloc_delta_bytes=a_cand - a_ref,
+    )
+end
+
 const _INSPECT_STATIC_CORE_BUILTINS = let s = Set{Any}()
     for nm in (:getfield, :setfield!, :modifyfield!, :replacefield!, :swapfield!, :setfieldonce!,
                :memoryrefnew, :memoryrefoffset, :memoryrefget, :memoryrefset!,
@@ -5098,7 +5215,7 @@ export reinclude_module!, reset_bindings!, @alloc_barrier, warntype_summary_call
 export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!, drop_checkpoint!
 export branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!
 export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
-export bench_compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab, workspace_git_board, gguf_kv, gguf_summary
+export bench_compare, compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab, workspace_git_board, gguf_kv, gguf_summary
 
 """
     ephemeral_main(code)
