@@ -144,11 +144,6 @@ jobs:
       with:
         version: '1.12'
 
-    - name: Setup Python
-      uses: actions/setup-python@v6
-      with:
-        python-version: '3.12'
-
     - name: Setup Node
       uses: actions/setup-node@v4
       with:
@@ -214,9 +209,6 @@ jobs:
     - uses: julia-actions/setup-julia@v3
       with:
         version: '1.12'
-    - uses: actions/setup-python@v6
-      with:
-        python-version: '3.12'
     - uses: dtolnay/rust-toolchain@stable
     - name: Check client packaging
       run: |
@@ -244,5 +236,4 @@ jobs:
       env:
         JULIA_NUM_THREADS: '1'
         JULIA_PKG_OFFLINE: 'true'
-        PYTHONPATH: runtime/security
-      run: python3 -m unittest -v test_workspace_router
+      run: julia --startup-file=no runtime/security/test_workspace_router.jl
