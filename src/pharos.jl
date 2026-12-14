@@ -5,7 +5,8 @@ using SHA
 export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
        fields, callgraph, impact, codegraph, format_impact, find_callers_across, dupes,
-       selftest_security, oss_hygiene_scan, SniperPlan, sniper_tests, Reference, StructFieldInfo, DEFAULT_EXCLUDE
+       selftest_security, oss_hygiene_scan, SniperPlan, sniper_tests, Reference, StructFieldInfo, DEFAULT_EXCLUDE,
+       file_entry, absolute_files, unreferenced_exports
 
 const INDEX_CACHE_FORMAT = 5
 
@@ -5293,6 +5294,136 @@ function oss_hygiene_scan(root::AbstractString=_default_summary_root();
     end
 
     return sort!(findings; by=f -> (f.file, f.line, string(f.rule)))
+end
+
+# ---------------------------------------------------------------------------
+# Absolute-path lookup & unreferenced export audit (Palette v1.1.5)
+# ---------------------------------------------------------------------------
+
+function _normalize_graph_key(g::CodeGraph, path::AbstractString)::String
+    p = replace(String(path), '\\' => '/')
+    haskey(g.files, p) && return p
+    root_norm = replace(_normroot(g.root), '\\' => '/')
+    abs_p = replace(normpath(isabspath(p) ? p : joinpath(root_norm, p)), '\\' => '/')
+    prefix = endswith(root_norm, "/") ? root_norm : (root_norm * "/")
+    if startswith(abs_p, prefix)
+        rel = String(SubString(abs_p, ncodeunits(prefix) + 1))
+        haskey(g.files, rel) && return rel
+    end
+    return p
+end
+
+"""
+    file_entry(g::CodeGraph, path::AbstractString) -> Union{Nothing, FileEntry}
+
+Look up a `FileEntry` in `g` by either its relative key (`"src/foo.jl"`) or its
+absolute path (`"/abs/root/src/foo.jl"`). Returns `nothing` when absent.
+"""
+function file_entry(g::CodeGraph, path::AbstractString)::Union{Nothing, FileEntry}
+    return get(g.files, _normalize_graph_key(g, path), nothing)
+end
+
+Base.haskey(g::CodeGraph, path::AbstractString) = haskey(g.files, _normalize_graph_key(g, path))
+Base.getindex(g::CodeGraph, path::AbstractString) = g.files[_normalize_graph_key(g, path)]
+
+"""
+    absolute_files(g::CodeGraph) -> Dict{String, FileEntry}
+
+Return a dictionary view of `g.files` keyed by normalized absolute paths
+(`joinpath(g.root, rel)` with `/` separators).
+"""
+function absolute_files(g::CodeGraph)::Dict{String, FileEntry}
+    root_norm = replace(_normroot(g.root), '\\' => '/')
+    out = Dict{String, FileEntry}()
+    sizehint!(out, length(g.files))
+    for (rel, fe) in g.files
+        abs_k = replace(normpath(joinpath(root_norm, rel)), '\\' => '/')
+        out[abs_k] = fe
+    end
+    return out
+end
+
+function _collect_ast_exports!(out::Vector{Tuple{String, Int}}, ex, cur_line::Int)::Int
+    if ex isa LineNumberNode
+        return ex.line
+    elseif ex isa Expr
+        if ex.head === :export
+            for a in ex.args
+                if a isa Symbol
+                    push!(out, (String(a), cur_line))
+                elseif a isa Expr && a.head === :macrocall && !isempty(a.args) && a.args[1] isa Symbol
+                    push!(out, (String(a.args[1]), cur_line))
+                end
+            end
+            return cur_line
+        end
+        for a in ex.args
+            cur_line = _collect_ast_exports!(out, a, cur_line)
+        end
+    end
+    return cur_line
+end
+
+"""
+    unreferenced_exports(g::CodeGraph; include_tests::Bool = false) -> Vector{NamedTuple}
+
+Find Julia `export`ed symbols across `g` that have zero call sites and zero symbol
+references in any file other than the file declaring the `export` (or zero
+references outside their definition site in single-file graphs).
+Returns sorted `(symbol, file, abs_file, line, external_refs, total_refs)` entries.
+"""
+function unreferenced_exports(g::CodeGraph; include_tests::Bool = false)
+    root_norm = replace(_normroot(g.root), '\\' => '/')
+    exported = Tuple{String, String, String, Int}[]
+    for rel in sort!(collect(keys(g.files)))
+        fe = g.files[rel]
+        fe.language === :julia || continue
+        if !include_tests && (startswith(rel, "test/") || occursin("/test/", rel))
+            continue
+        end
+        abs_path = replace(normpath(joinpath(root_norm, rel)), '\\' => '/')
+        isfile(abs_path) || continue
+        src = try
+            read(abs_path, String)
+        catch e
+            _rethrow_fatal(e)
+            continue
+        end
+        ast = try
+            Meta.parseall(src; filename = abs_path)
+        catch e
+            _rethrow_fatal(e)
+            continue
+        end
+        (ast isa Expr && (ast.head === :error || ast.head === :incomplete)) && continue
+        file_exps = Tuple{String, Int}[]
+        _collect_ast_exports!(file_exps, ast, 1)
+        seen_in_file = Set{String}()
+        for (sym, ln) in file_exps
+            sym in seen_in_file && continue
+            push!(seen_in_file, sym)
+            push!(exported, (sym, rel, abs_path, ln))
+        end
+    end
+
+    out = NamedTuple{(:symbol, :file, :abs_file, :line, :external_refs, :total_refs), Tuple{String, String, String, Int, Int, Int}}[]
+    for (sym, rel, abs_path, ln) in exported
+        cs = callers(g, sym)
+        rs = references(g, sym)
+        total_refs = length(cs) + length(rs)
+        ext_refs = count(c -> first(c) != rel, cs) + count(r -> r.file != rel, rs)
+        if ext_refs == 0
+            push!(out, (
+                symbol = sym,
+                file = rel,
+                abs_file = abs_path,
+                line = ln,
+                external_refs = ext_refs,
+                total_refs = total_refs,
+            ))
+        end
+    end
+    return sort!(out; by = x -> (x.file, x.line, x.symbol))
 end
 
 end # module Pharos

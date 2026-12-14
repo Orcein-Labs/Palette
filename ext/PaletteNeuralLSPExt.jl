@@ -41,6 +41,13 @@ function _lint_file_entry(path::AbstractString)
     return NeuralLSP.lint_file(String(path))
 end
 
+"""
+    _lint_project_entry(root) -> NamedTuple{(:report, :per_file_ms)}
+
+Delegates to `NeuralLSP.lint_project(String(root))`, returning `(report, per_file_ms)`
+where `report` is a `NeuralLSP.LintReport` (`report.ok`, `report.diagnostics`,
+`report.suppressed`) and `per_file_ms` is `Vector{Pair{String, Float64}}`.
+"""
 function _lint_project_entry(root::AbstractString)
     return NeuralLSP.lint_project(String(root))
 end

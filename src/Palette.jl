@@ -234,10 +234,13 @@ function lint_file(path::AbstractString)
 end
 
 """
-    lint_project(root=default_codegraph_root())
-    Api.lint_project(root)
+    lint_project(root=default_codegraph_root()) -> NamedTuple{(:report, :per_file_ms)}
+    Api.lint_project(root) -> NamedTuple{(:report, :per_file_ms)}
 
 Run `NeuralLSP.lint_project` when `PaletteNeuralLSPExt` is loaded.
+Returns a `NamedTuple` `(report, per_file_ms)` where `report` is a `NeuralLSP.LintReport`
+(`report.ok`, `report.diagnostics`, `report.suppressed`) and `per_file_ms` is a
+`Vector{Pair{String, Float64}}` of per-file timings.
 """
 function lint_project(root::AbstractString=default_codegraph_root())
     fn = _NEURALLSP_LINT_PROJECT[]
@@ -3210,6 +3213,25 @@ _is_argtype_spec(x) =
     (x isa Tuple && all(a -> a isa Type, x)) ||
     (x isa AbstractVector && (eltype(x) <: Type || (!isempty(x) && all(a -> a isa Type, x))))
 
+function _default_background_log_path(dir::AbstractString=tempdir())::String
+    uid_tag = if Sys.isunix()
+        string(ccall(:getuid, Cuint, ()))
+    else
+        replace(get(ENV, "USERNAME", get(ENV, "USER", "user")), r"[^A-Za-z0-9_.-]" => "_")
+    end
+    return joinpath(String(dir), "palette-background-output-$(uid_tag).log")
+end
+
+function _is_optional_concrete_union(@nospecialize(raw_t))::Bool
+    t = _unwrap_ir_type(raw_t)
+    t isa Union || return false
+    members = Base.uniontypes(t)
+    length(members) == 2 || return false
+    has_sentinel = any(m -> m === Nothing || m === Missing, members)
+    has_sentinel || return false
+    return all(m -> m === Nothing || m === Missing || (m isa DataType && Base.isconcretetype(m)), members)
+end
+
 function _warntype_summary_tuple(f, tt::Type{<:Tuple})
     unopt = Base.invokelatest(Base.code_typed, f, tt; optimize=false)
     isempty(unopt) && error("no matching method found for $(f) with argtypes $(tt)")
@@ -3227,18 +3249,25 @@ function _warntype_summary_tuple(f, tt::Type{<:Tuple})
             (sname === Symbol("") || startswith(string(sname), '#')) && continue
             i <= length(ci_unopt.slottypes) || continue
             stype = _unwrap_ir_type(ci_unopt.slottypes[i])
-            if !_is_stable_type(stype) && !(sname in seen_vars)
+            if !_is_stable_type(stype) && !_is_optional_concrete_union(stype) && !(sname in seen_vars)
                 push!(seen_vars, sname)
                 push!(unstable_vars, (name=sname, type=stype))
             end
         end
     end
 
-    unstable_exprs = 0
+    small_union_exprs = 0
+    any_or_boxed_exprs = 0
     if ci_opt.ssavaluetypes isa Vector
         for (stmt, st) in zip(ci_opt.code, ci_opt.ssavaluetypes)
             _is_control_stmt(stmt) && continue
-            _is_stable_type(st) || (unstable_exprs += 1)
+            if _is_stable_type(st)
+                continue
+            elseif _is_optional_concrete_union(st)
+                small_union_exprs += 1
+            else
+                any_or_boxed_exprs += 1
+            end
         end
     end
 
@@ -3248,12 +3277,15 @@ function _warntype_summary_tuple(f, tt::Type{<:Tuple})
         string("Tuple{", typeof(f), ", ", join(string.(tt.parameters), ", "), "}")
     end
 
-    concrete = _is_stable_type(rettype) && isempty(unstable_vars) && unstable_exprs == 0
+    ret_ok = _is_stable_type(rettype) || _is_optional_concrete_union(rettype)
+    concrete = ret_ok && isempty(unstable_vars) && any_or_boxed_exprs == 0
     return (
         is_concretely_typed=concrete,
         return_type=rettype,
         unstable_vars=unstable_vars,
-        unstable_exprs=unstable_exprs,
+        unstable_exprs=any_or_boxed_exprs,
+        small_union_exprs=small_union_exprs,
+        any_or_boxed_exprs=any_or_boxed_exprs,
         method_signature=sig_str,
     )
 end
@@ -3262,11 +3294,13 @@ end
     warntype_summary(f, argtypes)
     warntype_summary(f, args...)
     warntype_summary_call(f, args...)
-        -> NamedTuple{(:is_concretely_typed, :return_type, :unstable_vars, :unstable_exprs, :method_signature)}
+        -> NamedTuple{(:is_concretely_typed, :return_type, :unstable_vars, :unstable_exprs, :small_union_exprs, :any_or_boxed_exprs, :method_signature)}
 
-Inspect `code_typed(f, argtypes)` and return a compact type-stability report
-listing ONLY non-concrete (`Any`, `Union`, abstract, or `UnionAll`) user slots
-and SSA expressions instead of dumping a full `@code_warntype` IR wall.
+Inspect `code_typed(f, argtypes)` and return a compact type-stability report.
+Separates zero-allocation optional union-splitting (`Union{Nothing, T}` / `Union{Missing, T}`
+counted in `small_union_exprs`) from real `::Any`, abstract, `UnionAll`, or multi-type numeric
+union instability (`any_or_boxed_exprs` / `unstable_exprs` / `unstable_vars`) so idiomatic
+`Union{Nothing, T}` functions are not falsely flagged `is_concretely_typed = false`.
 Accepts a `Tuple{...}` type, a tuple/vector of types, or runtime argument
 values (`warntype_summary(f, x, y)`).
 """
