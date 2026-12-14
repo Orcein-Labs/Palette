@@ -335,7 +335,12 @@ _calls(e) = [(c.caller, c.callee) for c in e.calls]
             @test !haskey(g.files, "src/new.rs")
             @test g.last["removed"] == 1
 
-            # 5. Non-source change (e.g. documentation or config)
+            # 5. Non-source change (e.g. documentation or config; wait past 20ms racy-ctime window on fast SSDs)
+            newest_ts2 = maximum(max(Float64(lstat(joinpath(d, rel)).mtime),
+                                     Float64(lstat(joinpath(d, rel)).ctime)) for rel in keys(g.files))
+            while time() - newest_ts2 <= 0.03
+                sleep(0.02)
+            end
             write(joinpath(d, "README.md"), "# Title\n")
             refresh!(g)
             @test g.last["strategy"] == :git_non_source

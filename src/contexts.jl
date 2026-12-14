@@ -330,7 +330,11 @@ end
 
 Core.Compiler.InferenceParams(interp::_ReferenceOverlayInterpreter) = interp.inf_params
 Core.Compiler.OptimizationParams(interp::_ReferenceOverlayInterpreter) = interp.opt_params
-Core.Compiler.get_inference_world(interp::_ReferenceOverlayInterpreter) = interp.world
+@static if isdefined(Core.Compiler, :get_inference_world)
+    Core.Compiler.get_inference_world(interp::_ReferenceOverlayInterpreter) = interp.world
+elseif isdefined(Core.Compiler, :get_world_counter)
+    Core.Compiler.get_world_counter(interp::_ReferenceOverlayInterpreter) = interp.world
+end
 Core.Compiler.get_inference_cache(interp::_ReferenceOverlayInterpreter) = interp.inf_cache
 Core.Compiler.cache_owner(interp::_ReferenceOverlayInterpreter) = interp.mt
 Core.Compiler.method_table(interp::_ReferenceOverlayInterpreter) =

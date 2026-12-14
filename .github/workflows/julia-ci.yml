@@ -27,7 +27,9 @@ jobs:
         version: ${{ matrix.julia }}
 
     - name: Instantiate project
-      run: julia --project=@. -e 'using Pkg; Pkg.instantiate()'
+      run: |
+        if [ "${{ matrix.julia }}" = "1.10" ]; then rm -f Manifest.toml; fi
+        julia --project=@. -e 'using Pkg; Pkg.instantiate()'
 
     - name: Build package
       run: julia --project=@. -e 'using Pkg; Pkg.build()'

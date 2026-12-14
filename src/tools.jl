@@ -483,7 +483,7 @@ end
 
 function codegraph!(g::Pharos.CodeGraph)
     sf = string(get(g.last, "single_file", ""))
-    target = isempty(sf) ? Pharos._normroot(g.root) : replace(normpath(joinpath(Pharos._normroot(g.root), sf)), '\\' => '/')
+    target = isempty(sf) ? Pharos._normroot(g.root) : Pharos._norm_posix_path(joinpath(Pharos._normroot(g.root), sf))
     spec = Pharos._validate_target(target)
     key = spec.is_single_file ? spec.abs_target : spec.root
     CODE_GRAPHS[key] = g

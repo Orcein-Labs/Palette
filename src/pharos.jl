@@ -5300,11 +5300,13 @@ end
 # Absolute-path lookup & unreferenced export audit (Palette v1.1.5)
 # ---------------------------------------------------------------------------
 
+_norm_posix_path(p::AbstractString)::String = replace(normpath(String(p)), '\\' => '/')
+
 function _normalize_graph_key(g::CodeGraph, path::AbstractString)::String
     p = replace(String(path), '\\' => '/')
     haskey(g.files, p) && return p
-    root_norm = replace(_normroot(g.root), '\\' => '/')
-    abs_p = replace(normpath(isabspath(p) ? p : joinpath(root_norm, p)), '\\' => '/')
+    root_norm = _norm_posix_path(_normroot(g.root))
+    abs_p = _norm_posix_path(isabspath(p) ? p : joinpath(root_norm, p))
     prefix = endswith(root_norm, "/") ? root_norm : (root_norm * "/")
     if startswith(abs_p, prefix)
         rel = String(SubString(abs_p, ncodeunits(prefix) + 1))
@@ -5333,12 +5335,11 @@ Return a dictionary view of `g.files` keyed by normalized absolute paths
 (`joinpath(g.root, rel)` with `/` separators).
 """
 function absolute_files(g::CodeGraph)::Dict{String, FileEntry}
-    root_norm = replace(_normroot(g.root), '\\' => '/')
+    root_norm = _norm_posix_path(_normroot(g.root))
     out = Dict{String, FileEntry}()
     sizehint!(out, length(g.files))
     for (rel, fe) in g.files
-        abs_k = replace(normpath(joinpath(root_norm, rel)), '\\' => '/')
-        out[abs_k] = fe
+        out[_norm_posix_path(joinpath(root_norm, rel))] = fe
     end
     return out
 end
