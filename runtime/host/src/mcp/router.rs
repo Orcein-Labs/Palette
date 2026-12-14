@@ -930,6 +930,9 @@ impl Router {
         if action != "create" && args.contains_key("nthreads") {
             return Err(Fault::value("nthreads is only valid when creating a workspace"));
         }
+        if action != "create" && args.contains_key("project_dir") {
+            return Err(Fault::value("project_dir is only valid when creating a workspace"));
+        }
         if action != "list" && args.contains_key("live_only") {
             return Err(Fault::value("live_only is only valid when listing workspaces"));
         }
@@ -976,6 +979,44 @@ impl Router {
             let Some(project_root) = self.project_roots.get(&project_root_id) else {
                 return Err(Fault::value("Unknown project_root_id"));
             };
+            let activate_project = match args.get("project_dir") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(raw) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(Fault::value("project_dir must be a non-empty absolute path"));
+                    };
+                    if !raw.starts_with('/') {
+                        return Err(Fault::value("project_dir must be an absolute path"));
+                    }
+                    let canon = util::resolve_strict(Path::new(raw))
+                        .map_err(|_| Fault::value("project_dir does not exist or is unavailable"))?;
+                    if !canon.is_dir() || !canon.join("Project.toml").is_file() {
+                        return Err(Fault::value("project_dir must be a directory containing Project.toml"));
+                    }
+                    let config = read_lock(&self.config).clone();
+                    let protected = self.workspace_protected_paths(&config)?;
+                    if protected.iter().any(|p| util::within(&canon, p)) {
+                        return Err(Fault::permission("project_dir cannot point inside a protected host path"));
+                    }
+                    let in_allowed_root = self.project_roots.values().any(|r| util::within(&canon, r))
+                        || config.read_roots.iter().any(|r| util::within(&canon, r))
+                        || std::env::var("PALETTE_SCRATCH_PROJECT_ROOTS")
+                            .ok()
+                            .map(|spec| {
+                                spec.split(':')
+                                    .filter(|s| !s.trim().is_empty())
+                                    .filter_map(|s| util::resolve_strict(Path::new(s.trim())).ok())
+                                    .any(|r| util::within(&canon, &r))
+                            })
+                            .unwrap_or(false);
+                    if !in_allowed_root {
+                        return Err(Fault::permission(
+                            "project_dir must be inside a configured project root, read root, or PALETTE_SCRATCH_PROJECT_ROOTS",
+                        ));
+                    }
+                    Some(canon.to_string_lossy().into_owned())
+                }
+            };
             let identifier = match args.get("workspace_id") {
                 Some(id) => id.as_str().unwrap_or_default().to_string(),
                 None => format!("ws-{}", util::hex(32)),
@@ -1007,6 +1048,9 @@ impl Router {
                 }
                 if let Some(nt) = nthreads {
                     entry["nthreads"] = json!(nt);
+                }
+                if let Some(ap) = &activate_project {
+                    entry["activate_project"] = json!(ap);
                 }
                 reg["workspaces"][&identifier] = entry.clone();
                 if scope == "project" {
@@ -1535,6 +1579,9 @@ impl Worker {
         if let Some(n) = self.entry.get("nthreads").and_then(Value::as_u64) {
             command.env("PALETTE_NTHREADS", n.to_string());
         }
+        if let Some(p) = self.entry.get("activate_project").and_then(Value::as_str) {
+            command.env("PALETTE_ACTIVATE_PROJECT", p);
+        }
         if let Some(path) = &config.host_commands {
             command.env("PALETTE_HOST_COMMANDS", path);
         } else {
@@ -1681,6 +1728,7 @@ fn tools(limits: (f64, f64)) -> Value {
         "depot_mode": {"enum": ["isolated", "shared_readonly"], "description": "isolated (default) uses only the workspace depot; shared_readonly appends the user's standard ~/.julia depot read-only behind the workspace depot to reuse precompiled caches."},
         "blas_threads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional OpenBLAS/BLAS thread count applied automatically on kernel boot and revival (e.g. 1 for deterministic CPU benchmarks)."},
         "nthreads": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Optional Julia worker thread count (--threads / JULIA_NUM_THREADS) applied automatically on kernel boot and revival (e.g. 1 for strict single-thread isolation during heavy background jobs)."},
+        "project_dir": {"type": "string", "maxLength": 1024, "description": "Optional absolute path to a Julia project directory containing Project.toml (inside configured project roots, read roots, or PALETTE_SCRATCH_PROJECT_ROOTS) to auto-activate via Pkg.activate on kernel boot and revival."},
         "live_only": {"type": "boolean", "description": "Only valid on list (default false). When true, returns only currently live workspaces alongside live_count, live_limit, idle_count, busy_count, and total_workspaces."},
         "retain_state": {"type": "boolean", "description": "Only valid on close (default true). When false, fast-stops the worker immediately without waiting up to 40s for an in-memory snapshot flush while releasing its live slot and lease (existing files on disk are kept unless purge_snapshot=true)."},
         "purge_snapshot": {"type": "boolean", "description": "Only valid on close. When true, deletes saved snapshot and sidecar files for this workspace instead of retaining them."}},

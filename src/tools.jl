@@ -1104,8 +1104,8 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
         "Optional weakdep hook: runs NeuralLSP.lint_file when NeuralLSP is loaded.",
     ),
     :lint_project => (
-        "Api.lint_project(\"path/to/repo\")",
-        "Optional weakdep hook: runs NeuralLSP.lint_project when NeuralLSP is loaded.",
+        "res = Api.lint_project(\"path/to/repo\"); (res.report.ok, length(res.report.diagnostics), res.per_file_ms)",
+        "Optional weakdep hook: runs NeuralLSP.lint_project when NeuralLSP is loaded; returns NamedTuple (report::LintReport, per_file_ms::Vector{Pair{String,Float64}}).",
     ),
 )
 

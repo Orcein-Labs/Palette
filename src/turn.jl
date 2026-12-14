@@ -43,6 +43,16 @@ function Base.unsafe_write(w::FdWriter, p::Ptr{UInt8}, n::UInt)
     return Int(n)
 end
 Base.write(w::FdWriter, b::UInt8) = (r = Ref(b); GC.@preserve r unsafe_write(w, Base.unsafe_convert(Ptr{UInt8}, r), UInt(1)))
+function Base.write(w::FdWriter, s::Union{String, SubString{String}})
+    n = ncodeunits(s)
+    n == 0 && return 0
+    return GC.@preserve s unsafe_write(w, pointer(s), UInt(n))
+end
+function Base.write(w::FdWriter, a::Vector{UInt8})
+    n = length(a)
+    n == 0 && return 0
+    return GC.@preserve a unsafe_write(w, pointer(a), UInt(n))
+end
 Base.isopen(::FdWriter) = true
 Base.iswritable(::FdWriter) = true
 Base.isreadable(::FdWriter) = false

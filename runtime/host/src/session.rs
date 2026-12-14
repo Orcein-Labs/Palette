@@ -484,6 +484,11 @@ impl PaletteSession {
                     let s = n.to_string();
                     setenv("PALETTE_BLAS_THREADS", s.clone());
                     setenv("OPENBLAS_NUM_THREADS", s);
+                }
+                if let Ok(ap) = std::env::var("PALETTE_ACTIVATE_PROJECT") {
+                    if !ap.trim().is_empty() {
+                        setenv("PALETTE_ACTIVATE_PROJECT", ap);
+                    }
                 } else {
                     let openblas = std::env::var("OPENBLAS_NUM_THREADS").ok().filter(|v| !v.trim().is_empty())
                         .unwrap_or_else(|| "1".into());
@@ -544,6 +549,11 @@ impl PaletteSession {
                     let s = n.to_string();
                     command.env("PALETTE_BLAS_THREADS", &s);
                     command.env("OPENBLAS_NUM_THREADS", &s);
+                }
+                if let Ok(ap) = std::env::var("PALETTE_ACTIVATE_PROJECT") {
+                    if !ap.trim().is_empty() {
+                        command.env("PALETTE_ACTIVATE_PROJECT", &ap);
+                    }
                 } else if std::env::var_os("OPENBLAS_NUM_THREADS").is_none() {
                     command.env("OPENBLAS_NUM_THREADS", "1");
                 }

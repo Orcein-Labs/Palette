@@ -82,7 +82,7 @@ const _SINK_PATH = let
         Palette._ensure_private_dir!(log_dir)
         joinpath(log_dir, "background-output.log")
     else
-        joinpath(tempdir(), "palette-background-output.log")
+        Palette._default_background_log_path()
     end
 end
 const SINK = open(_SINK_PATH, "a")
@@ -103,6 +103,19 @@ pushdisplay(Palette.TurnDisplay())
 # evaluates `@doc` or returns a `DocStr`/`Binding`, saving ~25-45 MiB RSS per
 # idle worker while preserving `@doc` rendering on demand.
 "@stdlib" in LOAD_PATH || push!(LOAD_PATH, "@stdlib")
+let _act_proj = strip(get(ENV, "PALETTE_ACTIVATE_PROJECT", ""))
+    if !isempty(_act_proj) && isfile(joinpath(_act_proj, "Project.toml"))
+        try
+            Base.invokelatest(() -> begin
+                @eval import Pkg
+                Base.invokelatest(Pkg.activate, _act_proj; io = devnull)
+            end)
+        catch err
+            err isa InterruptException && rethrow(err)
+            @warn "Failed to auto-activate PALETTE_ACTIVATE_PROJECT" project=_act_proj exception=err
+        end
+    end
+end
 
 
 function respond(resp::Dict{String,Any})

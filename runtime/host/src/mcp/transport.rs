@@ -185,11 +185,17 @@ pub(crate) fn response_timeout(method: &str, params: &Value, limits: (f64, f64))
 }
 
 pub(crate) fn timeout_schema(limits: (f64, f64)) -> Value {
+    let default_cap = (DEFAULT_MCP_GATEWAY_TIMEOUT_SECS - PRE_GATEWAY_HEADROOM_SECS).max(1.0);
     json!({"type": "number", "exclusiveMinimum": 0, "maximum": limits.1,
            "description": format!("This call's time limit in seconds; default {}, at most {}. \
                                    Not for an ephemeral call, which runs under the default. \
+                                   Over MCP, requests above the pre-gateway ceiling (default {}s = {}s gateway - {}s headroom; \
+                                   override or disable with PALETTE_MCP_GATEWAY_TIMEOUT=0) clamp to effective_timeout_s. \
                                    Longer work runs as a job: Palette.host_command(name; wait=false).",
-                                  util::py_g(limits.0), util::py_g(limits.1))})
+                                  util::py_g(limits.0), util::py_g(limits.1),
+                                  util::py_g(default_cap),
+                                  util::py_g(DEFAULT_MCP_GATEWAY_TIMEOUT_SECS),
+                                  util::py_g(PRE_GATEWAY_HEADROOM_SECS))})
 }
 
 /// The palette tool's arguments, as both the adapter and the router list them.
@@ -309,6 +315,8 @@ mod tests {
         assert_eq!(
             props["timeout_s"]["description"],
             "This call's time limit in seconds; default 60, at most 1800. Not for an ephemeral call, which runs under the default. \
+             Over MCP, requests above the pre-gateway ceiling (default 165s = 180s gateway - 15s headroom; \
+             override or disable with PALETTE_MCP_GATEWAY_TIMEOUT=0) clamp to effective_timeout_s. \
              Longer work runs as a job: Palette.host_command(name; wait=false)."
         );
         assert_eq!(props["context"]["enum"], json!(CONTEXT_NAMES));
