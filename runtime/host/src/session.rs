@@ -480,19 +480,13 @@ impl PaletteSession {
                 if let Some(revision) = &o.config_revision {
                     setenv("PALETTE_CONFIG_REVISION", revision.clone());
                 }
-                if let Some(n) = o.blas_threads {
-                    let s = n.to_string();
-                    setenv("PALETTE_BLAS_THREADS", s.clone());
-                    setenv("OPENBLAS_NUM_THREADS", s);
-                }
-                if let Ok(ap) = std::env::var("PALETTE_ACTIVATE_PROJECT") {
-                    if !ap.trim().is_empty() {
-                        setenv("PALETTE_ACTIVATE_PROJECT", ap);
-                    }
-                } else {
-                    let openblas = std::env::var("OPENBLAS_NUM_THREADS").ok().filter(|v| !v.trim().is_empty())
-                        .unwrap_or_else(|| "1".into());
-                    setenv("OPENBLAS_NUM_THREADS", openblas);
+                for (k, v) in blas_and_activate_env(
+                    o.blas_threads,
+                    std::env::var("OPENBLAS_NUM_THREADS").ok().as_deref(),
+                    std::env::var("PALETTE_ACTIVATE_PROJECT").ok().as_deref(),
+                    true,
+                ) {
+                    setenv(k, v);
                 }
                 if let Some(n) = o.nthreads {
                     let s = n.to_string();
@@ -545,17 +539,13 @@ impl PaletteSession {
                 if let Some(revision) = &o.config_revision {
                     command.env("PALETTE_CONFIG_REVISION", revision);
                 }
-                if let Some(n) = o.blas_threads {
-                    let s = n.to_string();
-                    command.env("PALETTE_BLAS_THREADS", &s);
-                    command.env("OPENBLAS_NUM_THREADS", &s);
-                }
-                if let Ok(ap) = std::env::var("PALETTE_ACTIVATE_PROJECT") {
-                    if !ap.trim().is_empty() {
-                        command.env("PALETTE_ACTIVATE_PROJECT", &ap);
-                    }
-                } else if std::env::var_os("OPENBLAS_NUM_THREADS").is_none() {
-                    command.env("OPENBLAS_NUM_THREADS", "1");
+                for (k, v) in blas_and_activate_env(
+                    o.blas_threads,
+                    std::env::var("OPENBLAS_NUM_THREADS").ok().as_deref(),
+                    std::env::var("PALETTE_ACTIVATE_PROJECT").ok().as_deref(),
+                    false,
+                ) {
+                    command.env(k, v);
                 }
                 if let Some(n) = o.nthreads {
                     let s = n.to_string();
@@ -930,9 +920,56 @@ fn read_partial_turn_stdout(worker_pid: u32) -> String {
     util::tail(&text, 16_384)
 }
 
+fn blas_and_activate_env(
+    blas_threads: Option<usize>,
+    host_openblas: Option<&str>,
+    activate_project: Option<&str>,
+    sandbox_mode: bool,
+) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if let Some(n) = blas_threads {
+        let s = n.to_string();
+        out.push(("PALETTE_BLAS_THREADS", s.clone()));
+        out.push(("OPENBLAS_NUM_THREADS", s));
+    } else if sandbox_mode {
+        let openblas = host_openblas
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("1")
+            .to_string();
+        out.push(("OPENBLAS_NUM_THREADS", openblas));
+    } else if host_openblas.is_none() {
+        out.push(("OPENBLAS_NUM_THREADS", "1".into()));
+    }
+    if let Some(ap) = activate_project.filter(|v| !v.trim().is_empty()) {
+        out.push(("PALETTE_ACTIVATE_PROJECT", ap.to_string()));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v115_blas_threads_not_overwritten_when_no_project_dir() {
+        for sandbox_mode in [true, false] {
+            let env = blas_and_activate_env(Some(4), Some("8"), None, sandbox_mode);
+            assert!(env.iter().any(|(k, v)| *k == "PALETTE_BLAS_THREADS" && v == "4"));
+            let openblas: Vec<&str> = env.iter().filter(|(k, _)| *k == "OPENBLAS_NUM_THREADS").map(|(_, v)| v.as_str()).collect();
+            assert_eq!(openblas, vec!["4"], "sandbox_mode={sandbox_mode}");
+            assert!(!env.iter().any(|(k, _)| *k == "PALETTE_ACTIVATE_PROJECT"));
+        }
+    }
+
+    #[test]
+    fn v115_project_dir_does_not_skip_default_openblas_threads() {
+        for sandbox_mode in [true, false] {
+            let env = blas_and_activate_env(None, None, Some("/tmp/scratch-proj"), sandbox_mode);
+            let openblas: Vec<&str> = env.iter().filter(|(k, _)| *k == "OPENBLAS_NUM_THREADS").map(|(_, v)| v.as_str()).collect();
+            assert_eq!(openblas, vec!["1"], "sandbox_mode={sandbox_mode}");
+            assert!(env.iter().any(|(k, v)| *k == "PALETTE_ACTIVATE_PROJECT" && v == "/tmp/scratch-proj"));
+        }
+    }
 
     #[test]
     fn op008_scratch_can_be_inside_project_but_never_durable_data() {

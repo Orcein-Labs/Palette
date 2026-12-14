@@ -166,7 +166,7 @@ const CASES = Tuple{String, Function}[
             @test isdir(killed_root) && isfile(killed_root * ".owner")
             @test isdir(joinpath(receipts, killed_id))
             @test length(_clones_owned_by(Proc.pid(killed))) == 1
-            Proc.kill_proc(killed)
+            Proc.sigkill_proc(killed)
             Proc.wait_exit(killed; timeout_s = 30)
             @test isdir(killed_root)
 
