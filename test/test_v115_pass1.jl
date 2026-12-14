@@ -53,16 +53,16 @@ using Palette.Pharos
             end
             """)
             g = Palette.codegraph(repo; use_cache = false)
-            abs_moda = replace(normpath(joinpath(Pharos._normroot(repo), "src", "ModA.jl")), '\\' => '/')
+            abs_moda = replace(normpath(joinpath(Palette.Pharos._normroot(repo), "src", "ModA.jl")), '\\' => '/')
             @test haskey(g, "src/ModA.jl")
             @test haskey(g, abs_moda)
-            @test Pharos.file_entry(g, abs_moda) !== nothing
+            @test Palette.Pharos.file_entry(g, abs_moda) !== nothing
             @test g[abs_moda].path == "src/ModA.jl"
-            af = Pharos.absolute_files(g)
+            af = Palette.Pharos.absolute_files(g)
             @test haskey(af, abs_moda)
             @test af[abs_moda].path == "src/ModA.jl"
 
-            unref = Pharos.unreferenced_exports(g)
+            unref = Palette.Pharos.unreferenced_exports(g)
             syms = [u.symbol for u in unref]
             @test "unused_api" in syms
             @test !("used_api" in syms)

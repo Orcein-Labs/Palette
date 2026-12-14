@@ -1156,12 +1156,30 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::process::Command;
 
-    /// The palette-host binary `cargo test` builds beside the test binary.
+    /// The palette-host binary built by Cargo (handles both legacy target/debug/deps
+    /// and newer Cargo build-dir layouts).
     fn host() -> PathBuf {
+        if let Some(p) = option_env!("CARGO_BIN_EXE_palette-host") {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                return pb;
+            }
+        }
         let exe = std::env::current_exe().unwrap();
-        let host = exe.parent().and_then(Path::parent).unwrap().join("palette-host");
-        assert!(host.is_file(), "build palette-host first ({})", host.display());
-        host
+        for anc in exe.ancestors().skip(1).take(6) {
+            let cand = anc.join("palette-host");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for profile in ["debug", "release"] {
+            let cand = manifest_dir.join("target").join(profile).join("palette-host");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        panic!("build palette-host first (exe={})", exe.display());
     }
 
     fn sha(text: &str) -> String {
