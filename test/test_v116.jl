@@ -116,6 +116,20 @@ using JSON
         @test c_tup.n_checked == 2
 
         @test_throws ArgumentError Api.compare(f_ref, f_cand, Int[])
+
+        # Mutating functions: deepcopy isolation prevents f_ref from polluting f_cand or caller inputs
+        orig = [[3, 1, 2]]
+        c_mut_diff = Api.compare(sort!, identity, orig)
+        @test c_mut_diff.bit_exact === false
+        @test c_mut_diff.first_diff !== nothing
+        @test c_mut_diff.first_diff.ref == [1, 2, 3]
+        @test c_mut_diff.first_diff.cand == [3, 1, 2]
+        @test orig == [[3, 1, 2]]
+
+        c_mut_same = Api.compare(sort!, sort!, orig)
+        @test c_mut_same.bit_exact === true
+        @test c_mut_same.first_diff === nothing
+        @test orig == [[3, 1, 2]]
     end
 
     @testset "4. Api.lab() pocket card includes fair-shot recipes" begin
