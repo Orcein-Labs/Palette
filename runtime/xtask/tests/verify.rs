@@ -9,14 +9,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Logs `name|cwd|PALETTE_HOST_BIN|PALETTE_MODE|args`. As python3, `-c` lists three cases
-/// for the suite named by the code's argument, and fails a suite named in
-/// FAIL_SUITE; as cargo, `--list` lists three cases of the `--test` target.
-/// Any other stub named in FAIL_TOOL fails.
+/// Logs `name|cwd|PALETTE_HOST_BIN|PALETTE_MODE|args`. As julia, `--list` lists three cases
+/// for the suite script, and fails a suite named in FAIL_SUITE; as cargo, `--list` lists
+/// three cases of the `--test` target. Any other stub named in FAIL_TOOL fails.
 const STUB: &str = r#"#!/bin/sh
 name=${0##*/}
-if [ "$name" = python3 ] && [ "$1" = -c ]; then
-  echo "$name|$PWD|${PALETTE_HOST_BIN-unset}|${PALETTE_MODE-unset}|list $3" >> "$STUB_LOG"
+if [ "$name" = julia ] && [ "$3" = --list ]; then
+  base=${2##*/}
+  stem=${base%.jl}
+  echo "$name|$PWD|${PALETTE_HOST_BIN-unset}|${PALETTE_MODE-unset}|list $stem" >> "$STUB_LOG"
   echo '["Case.test_one", "Case.test_two", "Case.test_three"]'
   exit 0
 fi
@@ -30,11 +31,11 @@ case " $* " in *" --list "*)
 esac
 echo "$name|$PWD|${PALETTE_HOST_BIN-unset}|${PALETTE_MODE-unset}|$*" >> "$STUB_LOG"
 [ "$name" = "$FAIL_TOOL" ] && exit 1
-case "$1" in */"$FAIL_SUITE".py) exit 1 ;; esac
+case "$2" in */"$FAIL_SUITE".jl) exit 1 ;; esac
 exit 0
 "#;
 
-const TOOLS: [&str; 6] = ["bwrap", "julia", "cargo", "node", "python3", "git"];
+const TOOLS: [&str; 5] = ["bwrap", "julia", "cargo", "node", "git"];
 
 struct Fixture {
     dir: PathBuf,
@@ -109,21 +110,21 @@ fn stdout(o: &Output) -> String {
 
 const CONFORMANCE_TARGETS: [&str; 7] = ["palette_daemon", "time_machine", "xray", "contexts", "host_bridge", "host_command", "tools"];
 
-/// The suite a call ran (`python3 <dir>/<stem>.py -v ...`, or the conformance
+/// The suite a call ran (`julia --startup-file=no <dir>/<stem>.jl ...`, or the conformance
 /// `cargo test ... --test <target> -- ...`), if it ran one.
 fn suite(call: &Call) -> Option<&str> {
     if call.tool == "cargo" {
         let (_, target) = call.args.split_once("/runtime/conformance/Cargo.toml --test ")?;
         return target.split(' ').next();
     }
-    let script = call.args.split(' ').next()?;
+    let script = call.args.strip_prefix("--startup-file=no ")?.split(' ').next()?;
     let stem = Path::new(script).file_stem()?.to_str()?;
-    (call.tool == "python3" && stem.starts_with("test_")).then_some(stem)
+    (call.tool == "julia" && script.contains("/runtime/security/") && stem.starts_with("test_")).then_some(stem)
 }
 
-/// The cases a suite call names: after `-v` for unittest, after `--exact` for libtest.
+/// The cases a suite call names: after `.jl ` for Julia suites, after `--exact ` for libtest.
 fn named_cases(call: &Call) -> Vec<&str> {
-    let after = if call.tool == "cargo" { " --exact " } else { ".py -v " };
+    let after = if call.tool == "cargo" { " --exact " } else { ".jl " };
     call.args.split_once(after).map_or(Vec::new(), |(_, cases)| cases.split(' ').collect())
 }
 
@@ -165,8 +166,8 @@ fn runs_every_gate_then_each_suite_whole_against_the_host() {
         .chain(hosted.iter().chain(&CONFORMANCE_TARGETS).map(|s| (*s, host.as_str())))
         .collect();
     assert_eq!(suites, expected);
-    assert!(calls[9..14].iter().all(|c| c.args.ends_with(".py -v")), "a whole run names no cases");
-    assert!(calls[9].args.starts_with(&format!("{r}/runtime/security/test_workspace_router.py")));
+    assert!(calls[9..14].iter().all(|c| c.args.ends_with(".jl")), "a whole run names no cases");
+    assert!(calls[9].args.starts_with(&format!("--startup-file=no {r}/runtime/security/test_workspace_router.jl")));
     assert_eq!(
         calls[14].args,
         format!("test --release --locked --manifest-path {r}/runtime/conformance/Cargo.toml --test palette_daemon -- --test-threads=1")
@@ -196,7 +197,7 @@ fn shards_deal_each_listed_case_to_exactly_one_shard() {
                 if call.tool == "cargo" {
                     assert!(CONFORMANCE_TARGETS.contains(&stem), "{stem} is not a conformance target");
                 } else {
-                    assert!(Path::new(&call.cwd).join(format!("{stem}.py")).is_file(), "{stem} was listed outside its directory");
+                    assert!(Path::new(&call.cwd).join(format!("{stem}.jl")).is_file(), "{stem} was listed outside its directory");
                 }
                 assert_ne!(call.host, "/inherited/palette-host", "{stem} was listed with the inherited host");
                 listed.insert(stem.to_string());

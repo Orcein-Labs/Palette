@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "../..");
 const testFilePattern =
-	/(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)vitest\.config\.[cm]?[jt]s$|^(?:runtime\/security|runtime\/scripts)\/test_[^/]+\.py$/;
+	/(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)vitest\.config\.[cm]?[jt]s$|^(?:runtime\/security|runtime\/scripts)\/test_[^/]+\.jl$/;
 
 function git(args, allowFailure = false) {
 	try {
