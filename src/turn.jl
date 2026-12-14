@@ -130,7 +130,7 @@ const LATE_SEQ = Ref(0)
 
 function keep_for_late_output!(path::String, total::Int)
     late = "$path-$(LATE_SEQ[] += 1)"
-    mv(path, late; force=true)
+    Base.Filesystem.rename(path, late)
     push!(LATE_FILES, (late, total))
     while length(LATE_FILES) > KEEP_LATE_FILES
         rm(popfirst!(LATE_FILES)[1]; force=true)
