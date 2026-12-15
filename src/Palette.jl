@@ -3225,10 +3225,10 @@ function _is_control_stmt(@nospecialize(stmt))::Bool
 end
 
 # O(N) reverse-CFG reachability: returns BitVector where `can_ret[i]` is true iff
-# statement `i` can reach a value-returning `Core.ReturnNode(val)` either directly
-# OR via an enclosing active `try`/`catch` handler (`Core.EnterNode` / `Expr(:enter)`).
-# A throw inside a `try` whose catch handler recovers is NOT cold; a throw with no
-# active catch (or whose catch handler always rethrows) has `can_ret[i] == false`.
+# statement `i` can reach EITHER a value-returning `Core.ReturnNode(val)` OR a
+# loop backedge (`dst <= pc`), directly or via an enclosing active `try`/`catch`
+# handler (`Core.EnterNode` / `Expr(:enter)`). Only statements whose EVERY path
+# ends in an uncaught throw/unreachable have `can_ret[i] == false`.
 function _compute_return_reachability(ci::Core.CodeInfo)::BitVector
     code = ci.code
     n = length(code)
@@ -3236,6 +3236,7 @@ function _compute_return_reachability(ci::Core.CodeInfo)::BitVector
     preds = [Int[] for _ in 1:n]
     seen_pc = falses(n)
     pc_catches = [Int[] for _ in 1:n]
+    backedge_seeds = Int[]
     work = Tuple{Int, Vector{Int}}[(1, Int[])]
     while !isempty(work)
         pc, cstack = pop!(work)
@@ -3252,7 +3253,8 @@ function _compute_return_reachability(ci::Core.CodeInfo)::BitVector
         s = code[pc]
         for h in cstack
             if 1 <= h <= n
-                pc in preds[h] || push!(preds[h], pc)
+                push!(preds[h], pc)
+                h <= pc && push!(backedge_seeds, pc)
                 push!(work, (h, cstack[1:(end - 1)]))
             end
         end
@@ -3261,42 +3263,44 @@ function _compute_return_reachability(ci::Core.CodeInfo)::BitVector
         elseif s isa Core.GotoNode
             tgt = s.label
             if 1 <= tgt <= n
-                pc in preds[tgt] || push!(preds[tgt], pc)
+                push!(preds[tgt], pc)
+                tgt <= pc && push!(backedge_seeds, pc)
                 push!(work, (tgt, cstack))
             end
         elseif s isa Core.GotoIfNot
             tgt = s.dest
             if 1 <= tgt <= n
-                pc in preds[tgt] || push!(preds[tgt], pc)
+                push!(preds[tgt], pc)
+                tgt <= pc && push!(backedge_seeds, pc)
                 push!(work, (tgt, cstack))
             end
             if pc + 1 <= n
-                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(preds[pc + 1], pc)
                 push!(work, (pc + 1, cstack))
             end
         elseif _HAS_ENTER_NODE && s isa Core.EnterNode
             next_stack = s.catch_dest != 0 ? vcat(cstack, Int[s.catch_dest]) : cstack
             if pc + 1 <= n
-                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(preds[pc + 1], pc)
                 push!(work, (pc + 1, next_stack))
             end
         elseif s isa Expr && s.head === :enter
             dest = !isempty(s.args) && s.args[1] isa Integer ? Int(s.args[1]) : 0
             next_stack = dest != 0 ? vcat(cstack, Int[dest]) : cstack
             if pc + 1 <= n
-                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(preds[pc + 1], pc)
                 push!(work, (pc + 1, next_stack))
             end
         elseif s isa Expr && s.head === :leave
             nleave = length(s.args)
             next_stack = nleave >= length(cstack) ? Int[] : cstack[1:(end - nleave)]
             if pc + 1 <= n
-                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(preds[pc + 1], pc)
                 push!(work, (pc + 1, next_stack))
             end
         else
             if pc + 1 <= n
-                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(preds[pc + 1], pc)
                 push!(work, (pc + 1, cstack))
             end
         end
@@ -3308,6 +3312,12 @@ function _compute_return_reachability(ci::Core.CodeInfo)::BitVector
         if s isa Core.ReturnNode && isdefined(s, :val)
             can_ret[i] = true
             push!(q, i)
+        end
+    end
+    for b in backedge_seeds
+        if !can_ret[b]
+            can_ret[b] = true
+            push!(q, b)
         end
     end
     head = 1
