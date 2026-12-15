@@ -89,6 +89,29 @@ using Palette
         @test xr_try.is_concrete === false
         @test xr_try.n_any > 0
         @test xr_try.cold_throw_any == 0
+
+        # 5. Must-fix: non-returning worker loops (while true ...) are HOT, never cold-throw!
+        # Check with warntype_summary ONLY (do NOT execute infinite loop).
+        function _v117_hot_forever(ch::Channel{Any}, d::Dict{Symbol, Any})
+            while true
+                put!(ch, d[:a] + 1)
+            end
+        end
+        ws_forever = Palette.warntype_summary(_v117_hot_forever, (Channel{Any}, Dict{Symbol, Any}))
+        @test ws_forever.is_concretely_typed === false
+        @test ws_forever.any_or_boxed_exprs > 0
+        @test ws_forever.cold_throw_any == 0
+
+        function _v117_hot_until_error(ch::Channel{Any}, d::Dict{Symbol, Any})
+            while true
+                v = d[:a] + 1
+                v isa Int || error("stop")
+                put!(ch, v)
+            end
+        end
+        ws_until = Palette.warntype_summary(_v117_hot_until_error, (Channel{Any}, Dict{Symbol, Any}))
+        @test ws_until.is_concretely_typed === false
+        @test ws_until.any_or_boxed_exprs > 0
     end
 
     @testset "Pharos .c / .h / .cu indexing" begin
@@ -268,8 +291,12 @@ using Palette
             @test Palette.session_binding(m_val, :lint) === true
             @test Base.invokelatest(getglobal, m_val, :lint) == 3
             m_fn = Module(:V117UserLintFn)
-            Core.eval(m_fn, :(lint(x::Symbol) = :user_lint))
-            @test Base.invokelatest(getglobal(m_fn, :lint), :ok) === :user_lint
+            # Simulate PaletteNeuralLSPExt binding into a fresh session module: `:lint` is NOT bound
+            Palette._bind_const_if_undef!(m_fn, :lint_file, Palette.lint_file)
+            @test !isdefined(m_fn, :lint)
+            Core.eval(m_fn, :(function lint(x::Symbol); return :user_lint; end))
+            @test Palette.session_binding(m_fn, :lint) === true
+            @test Base.invokelatest(Base.invokelatest(getglobal, m_fn, :lint), :ok) === :user_lint
             @test !hasmethod(Palette.lint, Tuple{Symbol})
 
             Palette._NEURALLSP_BINDER[] = nothing
