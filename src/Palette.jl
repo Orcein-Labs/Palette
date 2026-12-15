@@ -257,6 +257,7 @@ or `lint_project(path)` when `path` is a directory. Returns a clean load hint
 when `NeuralLSP` (`PaletteNeuralLSPExt`) is not loaded.
 """
 function lint(path::AbstractString=default_codegraph_root())
+    isempty(strip(path)) && throw(ArgumentError("lint path must not be empty"))
     neurallsp_available() || return _NEURALLSP_MISSING_MSG
     p = abspath(expanduser(String(path)))
     if isdir(p)
@@ -1502,7 +1503,7 @@ const KERNEL_BINDINGS = (:eval, :include, :bash, Symbol("@sh_str"), Symbol("@eph
                          :when_first, :fork_from, :causal_blame, :causal_blame_branches,
                          :compile_physics_warp, :physics_warp,
                          Symbol("@omniscient"), Symbol("@why"), Symbol("@physics_warp"),
-                         :NeuralLSP, :lint, :lint_on_refresh, :lint_file, :lint_project,
+                         :NeuralLSP, :lint_on_refresh, :lint_file, :lint_project,
                          :ans, :PAYLOAD, :Main)
 
 """
@@ -3212,41 +3213,115 @@ function _is_stable_type(@nospecialize(raw_t))::Bool
     return false
 end
 
+const _HAS_ENTER_NODE = isdefined(Core, :EnterNode)
+
 function _is_control_stmt(@nospecialize(stmt))::Bool
     stmt isa Union{Core.GotoNode, Core.GotoIfNot, Core.ReturnNode, Core.NewvarNode, LineNumberNode, Nothing} && return true
+    (_HAS_ENTER_NODE && stmt isa Core.EnterNode) && return true
     if stmt isa Expr && stmt.head in (:meta, :loopinfo, :boundscheck, :inbounds, :enter, :leave, :pop_exception, :gc_preserve_begin, :gc_preserve_end)
         return true
     end
     return false
 end
 
-function _is_cold_throw_ssa(ci::Core.CodeInfo, idx::Int)::Bool
+# O(N) reverse-CFG reachability: returns BitVector where `can_ret[i]` is true iff
+# statement `i` can reach a value-returning `Core.ReturnNode(val)` either directly
+# OR via an enclosing active `try`/`catch` handler (`Core.EnterNode` / `Expr(:enter)`).
+# A throw inside a `try` whose catch handler recovers is NOT cold; a throw with no
+# active catch (or whose catch handler always rethrows) has `can_ret[i] == false`.
+function _compute_return_reachability(ci::Core.CodeInfo)::BitVector
     code = ci.code
     n = length(code)
-    visited = falses(n)
-    stack = Int[idx]
-    saw_unreachable = false
-    while !isempty(stack)
-        j = pop!(stack)
-        while 1 <= j <= n
-            visited[j] && break
-            visited[j] = true
-            s = code[j]
-            if s isa Core.ReturnNode
-                isdefined(s, :val) && return false
-                saw_unreachable = true
-                break
-            elseif s isa Core.GotoNode
-                j = s.label
-            elseif s isa Core.GotoIfNot
-                push!(stack, s.dest)
-                j += 1
-            else
-                j += 1
+    n == 0 && return BitVector()
+    preds = [Int[] for _ in 1:n]
+    seen_pc = falses(n)
+    pc_catches = [Int[] for _ in 1:n]
+    work = Tuple{Int, Vector{Int}}[(1, Int[])]
+    while !isempty(work)
+        pc, cstack = pop!(work)
+        (1 <= pc <= n) || continue
+        added_new = false
+        for h in cstack
+            if !(h in pc_catches[pc])
+                push!(pc_catches[pc], h)
+                added_new = true
+            end
+        end
+        (seen_pc[pc] && !added_new) && continue
+        seen_pc[pc] = true
+        s = code[pc]
+        for h in cstack
+            if 1 <= h <= n
+                pc in preds[h] || push!(preds[h], pc)
+                push!(work, (h, cstack[1:(end - 1)]))
+            end
+        end
+        if s isa Core.ReturnNode
+            continue
+        elseif s isa Core.GotoNode
+            tgt = s.label
+            if 1 <= tgt <= n
+                pc in preds[tgt] || push!(preds[tgt], pc)
+                push!(work, (tgt, cstack))
+            end
+        elseif s isa Core.GotoIfNot
+            tgt = s.dest
+            if 1 <= tgt <= n
+                pc in preds[tgt] || push!(preds[tgt], pc)
+                push!(work, (tgt, cstack))
+            end
+            if pc + 1 <= n
+                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(work, (pc + 1, cstack))
+            end
+        elseif _HAS_ENTER_NODE && s isa Core.EnterNode
+            next_stack = s.catch_dest != 0 ? vcat(cstack, Int[s.catch_dest]) : cstack
+            if pc + 1 <= n
+                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(work, (pc + 1, next_stack))
+            end
+        elseif s isa Expr && s.head === :enter
+            dest = !isempty(s.args) && s.args[1] isa Integer ? Int(s.args[1]) : 0
+            next_stack = dest != 0 ? vcat(cstack, Int[dest]) : cstack
+            if pc + 1 <= n
+                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(work, (pc + 1, next_stack))
+            end
+        elseif s isa Expr && s.head === :leave
+            nleave = length(s.args)
+            next_stack = nleave >= length(cstack) ? Int[] : cstack[1:(end - nleave)]
+            if pc + 1 <= n
+                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(work, (pc + 1, next_stack))
+            end
+        else
+            if pc + 1 <= n
+                pc in preds[pc + 1] || push!(preds[pc + 1], pc)
+                push!(work, (pc + 1, cstack))
             end
         end
     end
-    return saw_unreachable
+    can_ret = falses(n)
+    q = Int[]
+    for i in 1:n
+        s = code[i]
+        if s isa Core.ReturnNode && isdefined(s, :val)
+            can_ret[i] = true
+            push!(q, i)
+        end
+    end
+    head = 1
+    while head <= length(q)
+        u = q[head]
+        head += 1
+        for p in preds[u]
+            if !can_ret[p]
+                can_ret[p] = true
+                push!(q, p)
+            end
+        end
+    end
+    return can_ret
 end
 
 function _normalize_argtypes(argtypes)
@@ -3312,13 +3387,14 @@ function _warntype_summary_tuple(f, tt::Type{<:Tuple})
     any_or_boxed_exprs = 0
     cold_throw_any = 0
     if ci_opt.ssavaluetypes isa Vector
+        can_ret = _compute_return_reachability(ci_opt)
         for (idx, (stmt, st)) in enumerate(zip(ci_opt.code, ci_opt.ssavaluetypes))
             _is_control_stmt(stmt) && continue
             if _is_stable_type(st)
                 continue
             elseif _is_optional_concrete_union(st)
                 small_union_exprs += 1
-            elseif _is_cold_throw_ssa(ci_opt, idx)
+            elseif idx <= length(can_ret) && !can_ret[idx]
                 cold_throw_any += 1
             else
                 any_or_boxed_exprs += 1

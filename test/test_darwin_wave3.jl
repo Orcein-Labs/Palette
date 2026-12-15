@@ -141,10 +141,10 @@ using JSON
             sd_e2e = mktempdir()
             try
                 julia_bin = joinpath(Sys.BINDIR, Base.julia_exename())
-                cmd = addenv(`$julia_bin --startup-file=no --threads=1 --project=$repo_root $loop_script`,
-                             "PALETTE_STATE_DIR" => sd_e2e,
-                             "OPENBLAS_NUM_THREADS" => "1",
-                             "PALETTE_REVIVAL_SUMMARY" => "compact")
+                cmd = Cmd(addenv(`$julia_bin --startup-file=no --threads=1 --project=$repo_root $loop_script`,
+                                 "PALETTE_STATE_DIR" => sd_e2e,
+                                 "OPENBLAS_NUM_THREADS" => "1",
+                                 "PALETTE_REVIVAL_SUMMARY" => "compact"); dir=tmp_ws)
                 reqs1 = JSON.json(Dict("request_id" => "1", "kind" => "EXECUTE", "code" => "w3_val = 77; w3_fn(k) = k + 1")) * "\n"
                 o1 = IOBuffer(); e1 = IOBuffer()
                 p1 = open(pipeline(cmd; stdout=o1, stderr=e1), "w")

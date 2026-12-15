@@ -144,7 +144,8 @@ _language(path::AbstractString) =
     endswith(path, ".py") ? :python :
     endswith(path, ".rs") ? :rust :
     endswith(path, ".wgsl") ? :wgsl :
-    (endswith(path, ".c") || endswith(path, ".h") || endswith(path, ".cu")) ? :c : nothing
+    (endswith(path, ".c") || endswith(path, ".h") || endswith(path, ".cu") ||
+     endswith(path, ".cuh") || endswith(path, ".hpp")) ? :c : nothing
 
 function _normroot(root::AbstractString)::String
     r = rstrip(abspath(expanduser(String(root))), '/')
@@ -156,17 +157,17 @@ end
 function _validate_target(path::AbstractString)
     raw = strip(String(path))
     isempty(raw) && throw(ArgumentError(
-        "Pharos: root path must not be empty. Usage: Pharos.codegraph(dir_or_file) — pass an existing directory or source file (.jl, .py, .rs, .wgsl, .c, .h, .cu)."
+        "Pharos: root path must not be empty. Usage: Pharos.codegraph(dir_or_file) — pass an existing directory or source file (.jl, .py, .rs, .wgsl, .c, .h, .cu, .cuh, .hpp)."
     ))
     abs_p = abspath(expanduser(raw))
     if !ispath(abs_p)
         throw(ArgumentError(
-            "Pharos: path does not exist: $(raw) (resolved: $(abs_p)). Usage: Pharos.codegraph(dir_or_file) — pass an existing repository directory or source file (.jl, .py, .rs, .wgsl, .c, .h, .cu)."
+            "Pharos: path does not exist: $(raw) (resolved: $(abs_p)). Usage: Pharos.codegraph(dir_or_file) — pass an existing repository directory or source file (.jl, .py, .rs, .wgsl, .c, .h, .cu, .cuh, .hpp)."
         ))
     end
     if isfile(abs_p)
         _language(abs_p) === nothing && throw(ArgumentError(
-            "Pharos: unsupported file extension for single-file indexing: $(abs_p) (supported: .jl, .py, .rs, .wgsl, .c, .h, .cu)."
+            "Pharos: unsupported file extension for single-file indexing: $(abs_p) (supported: .jl, .py, .rs, .wgsl, .c, .h, .cu, .cuh, .hpp)."
         ))
         norm_file = replace(normpath(abs_p), '\\' => '/')
         return (
@@ -5117,38 +5118,173 @@ function _wgsl_entry(rel::String, text::String, h::String, stamp::NTuple{4,Float
     return FileEntry(rel, :wgsl, h, stamp, true, defs, Call[], refs, String[], String[], StructFieldInfo[], nothing)
 end
 
-# C / C-header / CUDA (.c, .h, .cu): approximate regex extraction reusing _strip_c_comments.
+# C / C-header / CUDA (.c, .h, .cu, .cuh, .hpp): approximate linear-time extraction reusing _strip_c_comments.
 const _C_INCLUDE = r"^\s*#\s*include\s+[<\"]([^>\"]+)[>\"]"
 const _C_DEFINE = r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 const _C_TYPE_DECL = r"^(?:typedef\s+)?(struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
-const _C_FN_DECL = r"^(?:(?:__global__|__device__|__host__|__forceinline__|__inline__|static|inline|extern|const|constexpr|unsigned|signed|struct|enum|union|volatile|restrict|virtual)\s+)*[A-Za-z_][A-Za-z0-9_:*&<>]*[\s*]+([A-Za-z_][A-Za-z0-9_]*)\s*\("
-const _C_NON_FN_KW = Set(["if", "for", "while", "switch", "return", "sizeof", "typeof", "alignof", "else", "do", "case", "catch", "typedef"])
+const _C_TYPEDEF_OPEN = r"^typedef\s+(struct|enum|union)\b"
+const _C_TYPEDEF_CLOSE = r"\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;"
+const _C_NON_FN_KW = Set(["if", "for", "while", "switch", "return", "sizeof", "typeof", "alignof", "else", "do", "case", "catch", "typedef", "__launch_bounds__", "__attribute__", "__declspec", "decltype"])
 const _C_ARROW_SCAN = r"(?<![0-9.])([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z_][A-Za-z0-9_]*)\b"
 const _C_STR_LITERAL = r"\"(?:\\.|[^\"\\])*\""
+const _C_IDENT_RE = r"^[A-Za-z_][A-Za-z0-9_]*$"
+
+function _c_strip_fn_decorators(s::AbstractString)::String
+    out = String(s)
+    out = replace(out, r"\bextern\s+\"[^\"]*\"\s*" => "")
+    out = replace(out, r"\btemplate\s*<[^>]*>\s*" => "")
+    out = replace(out, r"\b__launch_bounds__\s*\([^)]*\)\s*" => "")
+    out = replace(out, r"\b__attribute__\s*\(\([^)]*\)\)\s*" => "")
+    out = replace(out, r"\b__declspec\s*\([^)]*\)\s*" => "")
+    return String(strip(out))
+end
+
+# Scan forward from `(line_idx, open_paren_pos)` across `stripped_lines` to find the
+# matching `)` and determine whether this is a function definition (`{` follows) or a
+# prototype (`;` follows). Returns `true` iff `{` is found before `;`.
+function _c_is_fn_definition(stripped_lines::Vector{String}, start_line::Int, open_idx::Int)::Bool
+    depth = 0
+    n = length(stripped_lines)
+    max_lookahead = min(n, start_line + 25)
+    after_close = false
+    for li in start_line:max_lookahead
+        ln = stripped_lines[li]
+        k = (li == start_line) ? open_idx : firstindex(ln)
+        while k <= lastindex(ln)
+            ch = ln[k]
+            if !after_close
+                if ch == '('
+                    depth += 1
+                elseif ch == ')'
+                    depth -= 1
+                    depth == 0 && (after_close = true)
+                end
+            else
+                if ch == '{'
+                    return true
+                elseif ch == ';'
+                    return false
+                end
+            end
+            k = nextind(ln, k)
+        end
+    end
+    return false
+end
+
+function _c_extract_fn_name(line::AbstractString, prev_type_ok::Bool)::Union{Nothing, Tuple{String, Int}}
+    clean = _c_strip_fn_decorators(line)
+    isempty(clean) && return nothing
+    # Find the first '(' not preceded by function-pointer syntax like `(*fp)(`
+    lp = findfirst('(', clean)
+    lp === nothing && return nothing
+    prefix = strip(lp > firstindex(clean) ? clean[1:prevind(clean, lp)] : "")
+    isempty(prefix) && return nothing
+    # Reject assignments/initializers (`int (*fp)(...) = ...` or `auto x = foo(...)`)
+    occursin('=', prefix) && return nothing
+    toks = split(prefix)
+    isempty(toks) && return nothing
+    raw_name = lstrip(String(toks[end]), ('*', '&'))
+    # Handle C++ qualified names like `Cls::method` -> keep `method`
+    if occursin("::", raw_name)
+        raw_name = String(last(split(raw_name, "::")))
+    end
+    occursin(_C_IDENT_RE, raw_name) || return nothing
+    raw_name in _C_NON_FN_KW && return nothing
+    # Require either a return-type token on this line OR a return-type-only previous line
+    has_ret_here = length(toks) >= 2 || startswith(toks[end], '*') || startswith(toks[end], '&')
+    (has_ret_here || prev_type_ok) || return nothing
+    return (raw_name, lp)
+end
 
 function _c_entry(rel::String, text::String, h::String, stamp::NTuple{4,Float64})
     defs = Definition[]
     refs = Reference[]
     imports = String[]
     cleaned = _strip_c_comments(text; support_strings=true)
+    raw_lines = split(cleaned, '\n')
+    stripped_lines = String[replace(ln, _C_STR_LITERAL => "\"\"") for ln in raw_lines]
     brace_depth = 0
-    for (i, raw_line) in enumerate(split(cleaned, '\n'))
+    prev_type_ok = false
+    typedef_kind::Union{Nothing, Symbol} = nothing
+    typedef_depth = -1
+    for (i, raw_line) in enumerate(raw_lines)
         start_depth = brace_depth
-        stripped_str = replace(raw_line, _C_STR_LITERAL => "\"\"")
+        stripped_str = stripped_lines[i]
         brace_depth = max(0, brace_depth + count(==('{'), stripped_str) - count(==('}'), stripped_str))
         if (m = match(_C_INCLUDE, raw_line)) !== nothing
             push!(imports, String(m.captures[1]))
+            prev_type_ok = false
         elseif (m = match(_C_DEFINE, raw_line)) !== nothing
             push!(defs, Definition(String(m.captures[1]), :macro, i))
-        elseif start_depth == 0
-            line = strip(stripped_str)
-            if !isempty(line) && !startswith(line, '#')
-                if (m = match(_C_TYPE_DECL, line)) !== nothing
-                    push!(defs, Definition(String(m.captures[2]), Symbol(m.captures[1]), i))
-                elseif (m = match(_C_FN_DECL, line)) !== nothing
-                    fn_name = String(m.captures[1])
-                    fn_name in _C_NON_FN_KW || push!(defs, Definition(fn_name, :fn, i))
+            prev_type_ok = false
+        else
+            # Handle closing line of `typedef struct { ... } AliasName;`
+            if typedef_kind !== nothing && brace_depth == typedef_depth
+                if (mc = match(_C_TYPEDEF_CLOSE, stripped_str)) !== nothing
+                    alias_name = String(mc.captures[1])
+                    if !any(d -> d.name == alias_name && d.line == i, defs)
+                        push!(defs, Definition(alias_name, typedef_kind, i))
+                    end
                 end
+                typedef_kind = nothing
+                typedef_depth = -1
+            end
+            if start_depth == 0
+                line = strip(stripped_str)
+                if isempty(line) || startswith(line, '#')
+                    prev_type_ok = false
+                else
+                    clean_line = _c_strip_fn_decorators(line)
+                    matched_decl = false
+                    if (mt = match(_C_TYPEDEF_OPEN, clean_line)) !== nothing
+                        tk = Symbol(mt.captures[1])
+                        if (m = match(_C_TYPE_DECL, clean_line)) !== nothing
+                            push!(defs, Definition(String(m.captures[2]), Symbol(m.captures[1]), i))
+                        end
+                        # Single-line `typedef struct { ... } Name;`
+                        if brace_depth == 0 && (mc = match(_C_TYPEDEF_CLOSE, clean_line)) !== nothing
+                            alias_name = String(mc.captures[1])
+                            if !any(d -> d.name == alias_name && d.line == i, defs)
+                                push!(defs, Definition(alias_name, tk, i))
+                            end
+                        elseif brace_depth > 0
+                            typedef_kind = tk
+                            typedef_depth = 0
+                        end
+                        matched_decl = true
+                        prev_type_ok = false
+                    elseif (m = match(_C_TYPE_DECL, clean_line)) !== nothing
+                        # Only record as a type definition if it isn't a function returning `struct Foo f(...)`
+                        if !occursin('(', clean_line)
+                            push!(defs, Definition(String(m.captures[2]), Symbol(m.captures[1]), i))
+                            matched_decl = true
+                            prev_type_ok = false
+                        end
+                    end
+                    if !matched_decl
+                        fn_hit = _c_extract_fn_name(line, prev_type_ok)
+                        if fn_hit !== nothing
+                            fn_name, _ = fn_hit
+                            # Find the '(' belonging to fn_name (not a decorator like __launch_bounds__(256))
+                            fn_pos = findfirst(fn_name, stripped_str)
+                            orig_lp = fn_pos === nothing ? findfirst('(', stripped_str) :
+                                findnext('(', stripped_str, nextind(stripped_str, last(fn_pos)))
+                            if orig_lp !== nothing && _c_is_fn_definition(stripped_lines, i, orig_lp)
+                                push!(defs, Definition(fn_name, :fn, i))
+                            end
+                            prev_type_ok = false
+                        else
+                            # A pure return-type / qualifier line (no ';', '{', '}', '(', '=') can precede `fn(...)`
+                            prev_type_ok = !isempty(clean_line) &&
+                                !occursin(';', clean_line) && !occursin('{', clean_line) &&
+                                !occursin('}', clean_line) && !occursin('(', clean_line) &&
+                                !occursin('=', clean_line)
+                        end
+                    end
+                end
+            else
+                prev_type_ok = false
             end
         end
         for fm in eachmatch(_DOT_FIELD_SCAN, stripped_str)

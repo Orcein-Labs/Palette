@@ -72,6 +72,23 @@ using Palette
         _v117_unstable(b::Bool) = b ? 1 : "str"
         xr_bad = Palette.Api.xray(_v117_unstable, true)
         @test xr_bad.is_concrete === false
+
+        # 4. Must-fix: throw inside an active try/catch on a hot loop is NOT cold!
+        function _v117_try_hot_loop(d::Dict{Symbol, Any}, k::Symbol)
+            s = 0
+            for _ in 1:3
+                try
+                    throw(d[k] * 2)
+                catch
+                    s += 1
+                end
+            end
+            return s
+        end
+        xr_try = Palette.Api.xray(_v117_try_hot_loop, Dict{Symbol, Any}(:a => 1), :a)
+        @test xr_try.is_concrete === false
+        @test xr_try.n_any > 0
+        @test xr_try.cold_throw_any == 0
     end
 
     @testset "Pharos .c / .h / .cu indexing" begin
@@ -111,27 +128,61 @@ using Palette
             """)
             write(joinpath(dir, "driver.c"), """
                 #include "math_ops.h"
+                int proto_only(int x);
+                unsigned long long ull_fn(int a) { return (unsigned long long)a; }
+                long long ll_fn(int a) { return (long long)a; }
+                extern "C" int ext_c_fn(int a) { return a; }
+                int
+                split_line_fn(int a)
+                {
+                    return a + 1;
+                }
+                typedef struct {
+                    int a;
+                    int b;
+                } AnonTypedefStruct;
                 int run_driver(Vec3 v) {
                     return (int)(v.x + v.y);
                 }
+            """)
+            write(joinpath(dir, "extra.cuh"), """
+                template <typename T> __global__ void tmpl_kern(T *x) { x[0] = 0; }
+                __global__ void __launch_bounds__(256) lb_kern(float *x) { x[0] = 1.0f; }
+            """)
+            write(joinpath(dir, "extra.hpp"), """
+                struct HppBox { int v; };
             """)
 
             g = Palette.Pharos.codegraph(dir)
             @test haskey(g.files, "math_ops.h")
             @test haskey(g.files, "kernel.cu")
             @test haskey(g.files, "driver.c")
+            @test haskey(g.files, "extra.cuh")
+            @test haskey(g.files, "extra.hpp")
             @test g.files["kernel.cu"].language === :c
+            @test g.files["extra.cuh"].language === :c
+            @test g.files["extra.hpp"].language === :c
             @test g.files["kernel.cu"].approximate === true
 
             @test any(pair -> pair[2].name == "saxpy_kernel" && pair[2].kind === :fn, Palette.Pharos.definitions(g, "saxpy_kernel"))
             @test any(pair -> pair[2].name == "vec3_dot" && pair[2].kind === :fn, Palette.Pharos.definitions(g, "vec3_dot"))
             @test any(pair -> pair[2].name == "run_driver" && pair[2].kind === :fn, Palette.Pharos.definitions(g, "run_driver"))
+            @test any(pair -> pair[2].name == "ull_fn" && pair[2].kind === :fn, Palette.Pharos.definitions(g, "ull_fn"))
+            @test any(pair -> pair[2].name == "ll_fn" && pair[2].kind === :fn, Palette.Pharos.definitions(g, "ll_fn"))
+            @test any(pair -> pair[2].name == "ext_c_fn" && pair[2].kind === :fn, Palette.Pharos.definitions(g, "ext_c_fn"))
+            @test any(pair -> pair[2].name == "split_line_fn" && pair[2].kind === :fn, Palette.Pharos.definitions(g, "split_line_fn"))
+            @test any(pair -> pair[2].name == "tmpl_kern" && pair[2].kind === :fn, Palette.Pharos.definitions(g, "tmpl_kern"))
+            @test any(pair -> pair[2].name == "lb_kern" && pair[2].kind === :fn, Palette.Pharos.definitions(g, "lb_kern"))
+            @test any(pair -> pair[2].name == "AnonTypedefStruct" && pair[2].kind === :struct, Palette.Pharos.definitions(g, "AnonTypedefStruct"))
+            @test any(pair -> pair[2].name == "HppBox" && pair[2].kind === :struct, Palette.Pharos.definitions(g, "HppBox"))
             @test any(pair -> pair[2].name == "Vec3" && pair[2].kind === :struct, Palette.Pharos.definitions(g, "Vec3"))
             @test any(pair -> pair[2].name == "OpMode" && pair[2].kind === :enum, Palette.Pharos.definitions(g, "OpMode"))
             @test any(pair -> pair[2].name == "MAX_BATCH" && pair[2].kind === :macro, Palette.Pharos.definitions(g, "MAX_BATCH"))
-            # Comments must not leak fake definitions
+            # Comments, prototypes, and __launch_bounds__ must not leak fake definitions
             @test isempty(Palette.Pharos.definitions(g, "fake_fn"))
             @test isempty(Palette.Pharos.definitions(g, "FAKE_MACRO"))
+            @test isempty(Palette.Pharos.definitions(g, "proto_only"))
+            @test isempty(Palette.Pharos.definitions(g, "__launch_bounds__"))
 
             # Imports & arrow/dot field refs
             @test "cuda_runtime.h" in g.files["kernel.cu"].imports
@@ -206,6 +257,21 @@ using Palette
         f = joinpath(dir, "sample.jl")
         write(f, "foo(x) = x + 1\n")
         try
+            # Empty/whitespace path must throw ArgumentError even when NeuralLSP is unloaded
+            @test_throws ArgumentError Palette.Api.lint("")
+            @test_throws ArgumentError Palette.Api.lint("   ")
+
+            # Bare `:lint` must NOT be in KERNEL_BINDINGS — user sessions own `:lint`
+            @test !(:lint in Palette.KERNEL_BINDINGS)
+            m_val = Module(:V117UserLintVal)
+            Core.eval(m_val, :(lint = 3))
+            @test Palette.session_binding(m_val, :lint) === true
+            @test Base.invokelatest(getglobal, m_val, :lint) == 3
+            m_fn = Module(:V117UserLintFn)
+            Core.eval(m_fn, :(lint(x::Symbol) = :user_lint))
+            @test Base.invokelatest(getglobal(m_fn, :lint), :ok) === :user_lint
+            @test !hasmethod(Palette.lint, Tuple{Symbol})
+
             Palette._NEURALLSP_BINDER[] = nothing
             @test Palette.Api.lint(f) == Palette._NEURALLSP_MISSING_MSG
 
