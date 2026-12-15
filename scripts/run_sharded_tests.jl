@@ -101,29 +101,34 @@ function main()
             env["PALETTE_TEST_SHARD_INDEX"] = string(k)
             code = """
             using Test
-            ts = Test.DefaultTestSet("Palette Shard $(k)/$(nshards)")
             err_caught = nothing
-            Test.push_testset(ts)
-            try
-                include($(repr(runtests_path)))
+            ts = try
+                @testset "Palette Shard $(k)/$(nshards)" begin
+                    include($(repr(runtests_path)))
+                end
             catch e
                 err_caught = e
-            finally
-                Test.pop_testset()
+                nothing
             end
-            try
-                Test.finish(ts)
-            catch e
-                err_caught === nothing && (err_caught = e)
-            finally
+            if ts isa Test.AbstractTestSet
                 c = Test.get_test_counts(ts)
                 println("__SHARD_COUNTS__ shard=", $(k),
                         " pass=", c.passes + c.cumulative_passes,
                         " fail=", c.fails + c.cumulative_fails,
                         " err=", c.errors + c.cumulative_errors,
                         " broken=", c.broken + c.cumulative_broken)
+            elseif err_caught isa Test.TestSetException
+                println("__SHARD_COUNTS__ shard=", $(k),
+                        " pass=", err_caught.pass,
+                        " fail=", err_caught.fail,
+                        " err=", err_caught.error,
+                        " broken=", err_caught.broken)
             end
-            err_caught !== nothing && rethrow(err_caught)
+            if err_caught !== nothing
+                showerror(stderr, err_caught, catch_backtrace())
+                println(stderr)
+                rethrow(err_caught)
+            end
             """
             cmd = detach(Cmd(`$(Base.julia_cmd()) --startup-file=no -t1 --project=$REPO_ROOT -e $code`; env=env, dir=joinpath(REPO_ROOT, "test")))
             buf = IOBuffer()
@@ -150,6 +155,13 @@ function main()
         catch e
             push!(missing_trailers, k)
             println("=== Shard $(k)/$(nshards) (rc=$(rcs[k]), trailer_error=$(sprint(showerror, e))) ===")
+            if rcs[k] == 0
+                # Child exited 0 without trailer; still show tail for diagnosis.
+                lines_k = split(logs[k], '\n')
+                for ln in lines_k[max(1, end - 25):end]
+                    println("  ", ln)
+                end
+            end
             nothing
         end
         if counts !== nothing

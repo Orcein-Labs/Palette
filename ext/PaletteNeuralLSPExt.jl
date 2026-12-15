@@ -54,7 +54,6 @@ end
 
 function _bind_neurallsp_impl!(mod::Module)
     Palette._bind_const_if_undef!(mod, :NeuralLSP, NeuralLSP)
-    Palette._bind_const_if_undef!(mod, :lint, Palette.lint)
     Palette._bind_const_if_undef!(mod, :lint_on_refresh, _lint_on_refresh_entry)
     Palette._bind_const_if_undef!(mod, :lint_file, _lint_file_entry)
     Palette._bind_const_if_undef!(mod, :lint_project, _lint_project_entry)
