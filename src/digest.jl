@@ -11,7 +11,46 @@ const ANSI_ESCAPE = r"\e\[[0-9;?]*[A-Za-z]"
 const DIGEST_MIN_CHARS = 4000
 const DIGEST_MAX_ENTRIES = 12
 
-strip_ansi(s::AbstractString) = replace(s, ANSI_ESCAPE => "")
+# Zero-LLVM pure-Julia CSI ANSI escape stripper matching r"\e\[[0-9;?]*[A-Za-z]".
+# Fast path returns the input String with 0 allocations when no ESC (0x1b) byte is present.
+function strip_ansi(s::AbstractString)::String
+    str = s isa String ? s : String(s)
+    cu = codeunits(str)
+    first_esc = findfirst(==(0x1b), cu)
+    first_esc === nothing && return str
+    n = length(cu)
+    out = Vector{UInt8}()
+    sizehint!(out, n)
+    # Copy prefix before first ESC in one slice.
+    for k in 1:(first_esc - 1)
+        @inbounds push!(out, cu[k])
+    end
+    i = first_esc
+    @inbounds while i <= n
+        b = cu[i]
+        if b == 0x1b && i + 1 <= n && cu[i + 1] == 0x5b # ESC '['
+            j = i + 2
+            while j <= n
+                c = cu[j]
+                if (0x30 <= c <= 0x39) || c == 0x3b || c == 0x3f # '0'..'9', ';', '?'
+                    j += 1
+                else
+                    break
+                end
+            end
+            if j <= n
+                fin = cu[j]
+                if (0x41 <= fin <= 0x5a) || (0x61 <= fin <= 0x7a) # 'A'..'Z' or 'a'..'z'
+                    i = j + 1
+                    continue
+                end
+            end
+        end
+        push!(out, b)
+        i += 1
+    end
+    return String(out)
+end
 
 struct Finding
     kind::Symbol          # :error, :warning or :test

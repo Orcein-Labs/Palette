@@ -143,7 +143,8 @@ _language(path::AbstractString) =
     endswith(path, ".jl") ? :julia :
     endswith(path, ".py") ? :python :
     endswith(path, ".rs") ? :rust :
-    endswith(path, ".wgsl") ? :wgsl : nothing
+    endswith(path, ".wgsl") ? :wgsl :
+    (endswith(path, ".c") || endswith(path, ".h") || endswith(path, ".cu")) ? :c : nothing
 
 function _normroot(root::AbstractString)::String
     r = rstrip(abspath(expanduser(String(root))), '/')
@@ -155,17 +156,17 @@ end
 function _validate_target(path::AbstractString)
     raw = strip(String(path))
     isempty(raw) && throw(ArgumentError(
-        "Pharos: root path must not be empty. Usage: Pharos.codegraph(dir_or_file) — pass an existing directory or source file (.jl, .py, .rs, .wgsl)."
+        "Pharos: root path must not be empty. Usage: Pharos.codegraph(dir_or_file) — pass an existing directory or source file (.jl, .py, .rs, .wgsl, .c, .h, .cu)."
     ))
     abs_p = abspath(expanduser(raw))
     if !ispath(abs_p)
         throw(ArgumentError(
-            "Pharos: path does not exist: $(raw) (resolved: $(abs_p)). Usage: Pharos.codegraph(dir_or_file) — pass an existing repository directory or source file (.jl, .py, .rs, .wgsl)."
+            "Pharos: path does not exist: $(raw) (resolved: $(abs_p)). Usage: Pharos.codegraph(dir_or_file) — pass an existing repository directory or source file (.jl, .py, .rs, .wgsl, .c, .h, .cu)."
         ))
     end
     if isfile(abs_p)
         _language(abs_p) === nothing && throw(ArgumentError(
-            "Pharos: unsupported file extension for single-file indexing: $(abs_p) (supported: .jl, .py, .rs, .wgsl)."
+            "Pharos: unsupported file extension for single-file indexing: $(abs_p) (supported: .jl, .py, .rs, .wgsl, .c, .h, .cu)."
         ))
         norm_file = replace(normpath(abs_p), '\\' => '/')
         return (
@@ -1058,6 +1059,10 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                             ne = _rust_entry(rel, text, h, stamp)
                             g.files[rel] = ne
                             idx_new_entries !== nothing && push!(idx_new_entries, ne)
+                        elseif lang === :c
+                            ne = _c_entry(rel, text, h, stamp)
+                            g.files[rel] = ne
+                            idx_new_entries !== nothing && push!(idx_new_entries, ne)
                         else
                             ne = _wgsl_entry(rel, text, h, stamp)
                             g.files[rel] = ne
@@ -1132,6 +1137,8 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
             new[rel] = _julia_entry(rel, text, h, stamp)
         elseif lang === :rust
             new[rel] = _rust_entry(rel, text, h, stamp)
+        elseif lang === :c
+            new[rel] = _c_entry(rel, text, h, stamp)
         else
             new[rel] = _wgsl_entry(rel, text, h, stamp)
         end
@@ -1952,10 +1959,11 @@ definitions, direct and transitive callers, affected files, and full totals.
 function format_impact(res)::String
     io = IOBuffer()
     shown_callers = length(res.direct_callers) + length(res.transitive_callers)
-    total_callers = hasproperty(res, :total_callers) ? res.total_callers : shown_callers
-    total_files = hasproperty(res, :total_files) ? res.total_files : length(res.affected_files)
-    is_timed_out = hasproperty(res, :timed_out) && res.timed_out === true
-    is_trunc = hasproperty(res, :truncated) && res.truncated === true
+    pnames = propertynames(res)
+    total_callers = (:total_callers in pnames) ? Int(getproperty(res, :total_callers)) : shown_callers
+    total_files = (:total_files in pnames) ? Int(getproperty(res, :total_files)) : length(res.affected_files)
+    is_timed_out = (:timed_out in pnames) && (getproperty(res, :timed_out) === true)
+    is_trunc = (:truncated in pnames) && (getproperty(res, :truncated) === true)
 
     print(io, "Impact: ", res.symbol)
     if is_timed_out
@@ -2949,6 +2957,7 @@ function _norm_ext_token(x)
     s in ("python", ".python") && return ".py"
     s in ("rust", ".rust") && return ".rs"
     s == "wgsl" && return ".wgsl"
+    s in ("cuda", ".cuda") && return ".cu"
     return startswith(s, '.') ? s : "." * s
 end
 
@@ -5106,6 +5115,50 @@ function _wgsl_entry(rel::String, text::String, h::String, stamp::NTuple{4,Float
         end
     end
     return FileEntry(rel, :wgsl, h, stamp, true, defs, Call[], refs, String[], String[], StructFieldInfo[], nothing)
+end
+
+# C / C-header / CUDA (.c, .h, .cu): approximate regex extraction reusing _strip_c_comments.
+const _C_INCLUDE = r"^\s*#\s*include\s+[<\"]([^>\"]+)[>\"]"
+const _C_DEFINE = r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+const _C_TYPE_DECL = r"^(?:typedef\s+)?(struct|enum|union)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+const _C_FN_DECL = r"^(?:(?:__global__|__device__|__host__|__forceinline__|__inline__|static|inline|extern|const|constexpr|unsigned|signed|struct|enum|union|volatile|restrict|virtual)\s+)*[A-Za-z_][A-Za-z0-9_:*&<>]*[\s*]+([A-Za-z_][A-Za-z0-9_]*)\s*\("
+const _C_NON_FN_KW = Set(["if", "for", "while", "switch", "return", "sizeof", "typeof", "alignof", "else", "do", "case", "catch", "typedef"])
+const _C_ARROW_SCAN = r"(?<![0-9.])([A-Za-z_][A-Za-z0-9_]*)->([A-Za-z_][A-Za-z0-9_]*)\b"
+const _C_STR_LITERAL = r"\"(?:\\.|[^\"\\])*\""
+
+function _c_entry(rel::String, text::String, h::String, stamp::NTuple{4,Float64})
+    defs = Definition[]
+    refs = Reference[]
+    imports = String[]
+    cleaned = _strip_c_comments(text; support_strings=true)
+    brace_depth = 0
+    for (i, raw_line) in enumerate(split(cleaned, '\n'))
+        start_depth = brace_depth
+        stripped_str = replace(raw_line, _C_STR_LITERAL => "\"\"")
+        brace_depth = max(0, brace_depth + count(==('{'), stripped_str) - count(==('}'), stripped_str))
+        if (m = match(_C_INCLUDE, raw_line)) !== nothing
+            push!(imports, String(m.captures[1]))
+        elseif (m = match(_C_DEFINE, raw_line)) !== nothing
+            push!(defs, Definition(String(m.captures[1]), :macro, i))
+        elseif start_depth == 0
+            line = strip(stripped_str)
+            if !isempty(line) && !startswith(line, '#')
+                if (m = match(_C_TYPE_DECL, line)) !== nothing
+                    push!(defs, Definition(String(m.captures[2]), Symbol(m.captures[1]), i))
+                elseif (m = match(_C_FN_DECL, line)) !== nothing
+                    fn_name = String(m.captures[1])
+                    fn_name in _C_NON_FN_KW || push!(defs, Definition(fn_name, :fn, i))
+                end
+            end
+        end
+        for fm in eachmatch(_DOT_FIELD_SCAN, stripped_str)
+            push!(refs, Reference("", String(fm.captures[2]), :field, i, String(fm.captures[1])))
+        end
+        for fm in eachmatch(_C_ARROW_SCAN, stripped_str)
+            push!(refs, Reference("", String(fm.captures[2]), :field, i, String(fm.captures[1])))
+        end
+    end
+    return FileEntry(rel, :c, h, stamp, true, defs, Call[], refs, String[], imports, StructFieldInfo[], nothing)
 end
 
 const _OSS_LOCAL_PATH_RE = r"(?<![A-Za-z0-9_])(?:/mnt/[a-zA-Z]/|/home/[A-Za-z0-9_.-]+/|/Users/[A-Za-z0-9_.-]+/|[A-Za-z]:\\\\Users\\\\[A-Za-z0-9_.-]+\\\\)"
