@@ -98,9 +98,12 @@ function _pid_alive(pid::Int)::Bool
                 ""
             end
             idx = findlast(')', st)
-            if idx !== nothing && idx + 2 <= ncodeunits(st)
-                state_ch = st[nextind(st, idx, 2)]
-                state_ch == 'Z' && return false
+            if idx !== nothing && idx < lastindex(st)
+                i2 = nextind(st, idx, 2)
+                if i2 <= lastindex(st) && isvalid(st, i2)
+                    state_ch = st[i2]
+                    state_ch == 'Z' && return false
+                end
             end
         end
         rc = ccall(:kill, Cint, (Cint, Cint), Cint(pid), Cint(0))
@@ -763,6 +766,7 @@ function patch_file(path::AbstractString,
         preview = _compact_diff_preview(old_content, new_content)
         reparsed = String[]
         nlsp_res = nothing
+        nlsp_summary = ""
 
         if !dry_run && new_content != old_content
             fmode = try
@@ -803,8 +807,23 @@ function patch_file(path::AbstractString,
                     end
                 end
             end
-            if nlsp_res !== nothing && (!nlsp_res.ok || nlsp_res.warning_count > 0 || nlsp_res.error_count > 0) && !isempty(nlsp_res.terminal)
-                println(nlsp_res.terminal)
+            if nlsp_res !== nothing
+                ms_str = (:elapsed_ms in propertynames(nlsp_res)) ? " ($(getproperty(nlsp_res, :elapsed_ms)) ms)" : ""
+                if nlsp_res.error_count == 0 && nlsp_res.warning_count == 0
+                    nlsp_summary = "[nlsp] $(basename(ap)): 0e/0w$(ms_str)"
+                else
+                    first_hint = if !isempty(nlsp_res.diagnostics)
+                        d = first(nlsp_res.diagnostics)
+                        " — first: $(d.code) L$(d.line)"
+                    else
+                        ""
+                    end
+                    nlsp_summary = "[nlsp] $(basename(ap)): $(nlsp_res.error_count)e/$(nlsp_res.warning_count)w$(first_hint)$(ms_str)"
+                end
+                println(nlsp_summary)
+                if (!nlsp_res.ok || nlsp_res.warning_count > 0 || nlsp_res.error_count > 0) && !isempty(nlsp_res.terminal)
+                    println(nlsp_res.terminal)
+                end
             end
         end
 
@@ -820,6 +839,7 @@ function patch_file(path::AbstractString,
             reparsed_paths = reparsed,
             diff_preview = preview,
             neurallsp = nlsp_res,
+            nlsp_summary = nlsp_summary,
         )
     end)
 end

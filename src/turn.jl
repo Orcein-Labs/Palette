@@ -56,6 +56,9 @@ end
 Base.isopen(::FdWriter) = true
 Base.iswritable(::FdWriter) = true
 Base.isreadable(::FdWriter) = false
+Base.bytesavailable(::FdWriter) = 0
+Base.eof(::FdWriter) = true
+Base.read(::FdWriter, ::Type{UInt8}) = throw(EOFError())
 Base.displaysize(::FdWriter) = (24, 80)
 Base.lock(::FdWriter) = nothing
 Base.unlock(::FdWriter) = nothing
@@ -891,6 +894,7 @@ function definition_observation(value)
         name = string(nameof(ancestor))
         ancestor = parent
     end
+    isempty(DEFINITION_LOG) && return nothing
     i = findlast(e -> name in e["names"], DEFINITION_LOG)
     i === nothing && return nothing
     entry = DEFINITION_LOG[i]
@@ -982,7 +986,7 @@ function _reflect_bindings_in_module!(mod::Module, call::Int;
                 end
                 definition === nothing || (BINDING_ORIGINS[sym]["definition"] = definition)
             end
-            if get(get(BINDING_ORIGINS, sym, Dict()), "observed_call", nothing) == call
+            if get(get(BINDING_ORIGINS, sym, Dict{String, Any}()), "observed_call", nothing) == call
                 BINDING_ORIGINS[sym]["source_digest"] = source_digest
                 definition = get!(definitions, v isa Union{Type, Function} ? v : typeof(v)) do
                     definition_observation(v)
@@ -1066,7 +1070,7 @@ function changes_since_ack(; acknowledge::Bool=false)
             [r for r in RELOAD_REPORTS if !same_epoch || r["sequence"] > previous["reload_sequence"]], 6)],
         "limits" => "Bindings cover the last completed binding observation, exclude ans, and may miss aliases, in-place mutation and unchanged-value assignments. Definitions are observed source recipes, not a causal method log. Files sample existing named-file mtime/size; jobs sample named tasks. Each delta lists at most 20 names, with full counts. Reload history is bounded to 64 reports. Capability authority is not inferred. Acknowledgment is explicit and does not survive restart.")
     for key in ("bindings", "definitions", "files", "jobs")
-        result[key] = observation_delta(same_epoch ? previous[key] : Dict(), current[key])
+        result[key] = observation_delta(same_epoch ? previous[key] : Dict{String, Any}(), current[key])
     end
     acknowledge && (OBSERVATION_ACK[] = current)
     return result

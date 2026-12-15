@@ -248,6 +248,26 @@ function lint_project(root::AbstractString=default_codegraph_root())
     return Base.invokelatest(fn, String(root))
 end
 
+"""
+    lint(path=default_codegraph_root())
+    Api.lint(path=default_codegraph_root())
+
+One-liner `NeuralLSP` dispatcher: runs `lint_file(path)` when `path` is a file
+or `lint_project(path)` when `path` is a directory. Returns a clean load hint
+when `NeuralLSP` (`PaletteNeuralLSPExt`) is not loaded.
+"""
+function lint(path::AbstractString=default_codegraph_root())
+    neurallsp_available() || return _NEURALLSP_MISSING_MSG
+    p = abspath(expanduser(String(path)))
+    if isdir(p)
+        return lint_project(p)
+    elseif isfile(p)
+        return lint_file(p)
+    else
+        throw(ArgumentError("lint: path not found: $p"))
+    end
+end
+
 #==============================================================================
 PHASE 2: Operator Types & Vocabulary (leaf types first)
 ==============================================================================#
@@ -1463,6 +1483,7 @@ orceincore_available() = Palette.orceincore_available()
 omniscient(args...; kwargs...) = Palette.omniscient(args...; kwargs...)
 physics_warp(args...; kwargs...) = Palette.physics_warp(args...; kwargs...)
 neurallsp_available() = Palette.neurallsp_available()
+lint(path::AbstractString=Palette.default_codegraph_root()) = Palette.lint(path)
 lint_on_refresh(paths::AbstractVector{<:AbstractString}; target::AbstractString="pharos_refresh") =
     Palette.lint_on_refresh(paths; target)
 lint_file(path::AbstractString) = Palette.lint_file(path)
@@ -1481,7 +1502,7 @@ const KERNEL_BINDINGS = (:eval, :include, :bash, Symbol("@sh_str"), Symbol("@eph
                          :when_first, :fork_from, :causal_blame, :causal_blame_branches,
                          :compile_physics_warp, :physics_warp,
                          Symbol("@omniscient"), Symbol("@why"), Symbol("@physics_warp"),
-                         :NeuralLSP, :lint_on_refresh, :lint_file, :lint_project,
+                         :NeuralLSP, :lint, :lint_on_refresh, :lint_file, :lint_project,
                          :ans, :PAYLOAD, :Main)
 
 """
@@ -1554,7 +1575,7 @@ the loadable and loaded packages, and the helpers turn code can use.
 function kernelinfo()
     mod = get_kernel_state().eval_module
     deps = try
-        sort!([String(k) for k in keys(get(Base.parsed_toml(Base.active_project()), "deps", Dict())) if k != "Palette"])
+        sort!([String(k) for k in keys(get(Base.parsed_toml(Base.active_project()), "deps", Dict{String, Any}())) if k != "Palette"])
     catch
         String[]
     end
@@ -3193,10 +3214,39 @@ end
 
 function _is_control_stmt(@nospecialize(stmt))::Bool
     stmt isa Union{Core.GotoNode, Core.GotoIfNot, Core.ReturnNode, Core.NewvarNode, LineNumberNode, Nothing} && return true
-    if stmt isa Expr && stmt.head in (:meta, :loopinfo, :boundscheck, :inbounds, :enter, :leave, :pop_exception)
+    if stmt isa Expr && stmt.head in (:meta, :loopinfo, :boundscheck, :inbounds, :enter, :leave, :pop_exception, :gc_preserve_begin, :gc_preserve_end)
         return true
     end
     return false
+end
+
+function _is_cold_throw_ssa(ci::Core.CodeInfo, idx::Int)::Bool
+    code = ci.code
+    n = length(code)
+    visited = falses(n)
+    stack = Int[idx]
+    saw_unreachable = false
+    while !isempty(stack)
+        j = pop!(stack)
+        while 1 <= j <= n
+            visited[j] && break
+            visited[j] = true
+            s = code[j]
+            if s isa Core.ReturnNode
+                isdefined(s, :val) && return false
+                saw_unreachable = true
+                break
+            elseif s isa Core.GotoNode
+                j = s.label
+            elseif s isa Core.GotoIfNot
+                push!(stack, s.dest)
+                j += 1
+            else
+                j += 1
+            end
+        end
+    end
+    return saw_unreachable
 end
 
 function _normalize_argtypes(argtypes)
@@ -3260,13 +3310,16 @@ function _warntype_summary_tuple(f, tt::Type{<:Tuple})
 
     small_union_exprs = 0
     any_or_boxed_exprs = 0
+    cold_throw_any = 0
     if ci_opt.ssavaluetypes isa Vector
-        for (stmt, st) in zip(ci_opt.code, ci_opt.ssavaluetypes)
+        for (idx, (stmt, st)) in enumerate(zip(ci_opt.code, ci_opt.ssavaluetypes))
             _is_control_stmt(stmt) && continue
             if _is_stable_type(st)
                 continue
             elseif _is_optional_concrete_union(st)
                 small_union_exprs += 1
+            elseif _is_cold_throw_ssa(ci_opt, idx)
+                cold_throw_any += 1
             else
                 any_or_boxed_exprs += 1
             end
@@ -3288,6 +3341,7 @@ function _warntype_summary_tuple(f, tt::Type{<:Tuple})
         unstable_exprs=any_or_boxed_exprs,
         small_union_exprs=small_union_exprs,
         any_or_boxed_exprs=any_or_boxed_exprs,
+        cold_throw_any=cold_throw_any,
         method_signature=sig_str,
     )
 end
@@ -3340,6 +3394,7 @@ function xray(f::Function, args...; ir::Bool=false)
         is_concrete=ws.is_concretely_typed,
         n_any=ws.any_or_boxed_exprs,
         n_union=ws.small_union_exprs,
+        cold_throw_any=ws.cold_throw_any,
         boxed_vars=ws.unstable_vars,
         alloc_bytes=alloc,
         signature=ws.method_signature,
@@ -5240,7 +5295,7 @@ function ephemeral_main(code::AbstractString; payload=nothing, timeout_s=nothing
     Core.eval(mod, Expr(:global, Expr(:(=), :PAYLOAD, QuoteNode(payload))))
     (receipt, interrupted, stuck), output = execute_turn(String(code), timeout_s === nothing ? nothing : Float64(timeout_s))
     print(task_notice_hint(output))
-    projection = receipt isa OperationReceipt ? get(receipt.metadata, "transport", Dict()) : Dict()
+    projection = receipt isa OperationReceipt ? get(receipt.metadata, "transport", Dict{String, Any}()) : Dict{String, Any}()
     success = receipt isa OperationReceipt && receipt.result.success && !interrupted && !stuck
     error = receipt isa OperationReceipt ? receipt.result.error : "child interrupted during $(get(TURN_COSTS[1], "phase", "unknown"))"
     result = Dict{String, Any}("success" => success, "data" => get(projection, "data", nothing),

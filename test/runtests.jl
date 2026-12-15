@@ -1357,6 +1357,7 @@ const WAVE_TEST_FILES = (
     "test_v112_wave2_hygiene.jl",
     "test_v115_pass1.jl",
     "test_v116.jl",
+    "test_v117.jl",
 )
 
 for (idx, tf) in enumerate(WAVE_TEST_FILES)

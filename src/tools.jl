@@ -859,7 +859,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :sniper_tests => :code, :workspace_git_board => :code,
     :gguf_kv => :code, :gguf_summary => :code,
     :check_files => :code, :patch_file => :code, :summary => :code,
-    :neurallsp_available => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
+    :neurallsp_available => :code, :lint => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
     # :perf
     :bench => :perf, :bench_compare => :perf, Symbol("@bench") => :perf,
     Symbol("@alloc_barrier") => :perf, :alloc_breakdown => :perf,
@@ -1095,6 +1095,10 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
         "Api.neurallsp_available() || @warn \"Run `using NeuralLSP` to enable automatic refresh diagnostics\"",
         "Returns false with zero overhead until `using NeuralLSP` loads PaletteNeuralLSPExt.",
     ),
+    :lint => (
+        "Api.lint(\"src/foo.jl\")  # or Api.lint(\"path/to/repo\")",
+        "1-liner NeuralLSP dispatcher: runs lint_file on a file or lint_project on a directory (graceful hint when NeuralLSP is unloaded).",
+    ),
     :lint_on_refresh => (
         "Api.lint_on_refresh([\"src/foo.jl\"]; target=\"pharos_refresh\")",
         "Optional weakdep hook: automatically triggered on Pharos.refresh! & Api.patch_file when NeuralLSP is loaded.",
@@ -1225,9 +1229,9 @@ end
 function _lab_clean_method_sig(m::Method, sym::Symbol)::String
     raw = sprint(show, m)
     at_idx = findlast(" @ ", raw)
-    head = at_idx === nothing ? raw : raw[1:first(at_idx)-1]
+    head = at_idx === nothing ? raw : (first(at_idx) > firstindex(raw) ? raw[1:prevind(raw, first(at_idx))] : "")
     in_idx = findlast(" in ", head)
-    head = in_idx === nothing ? head : head[1:first(in_idx)-1]
+    head = in_idx === nothing ? head : (first(in_idx) > firstindex(head) ? head[1:prevind(head, first(in_idx))] : "")
     head = replace(head, "Palette.Pharos." => "Pharos.", "Palette.Api." => "Api.", "Palette." => "")
     s = strip(head)
     return startswith(s, string(sym)) ? "Api." * s : s
