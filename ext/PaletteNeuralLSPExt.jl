@@ -1,7 +1,7 @@
 module PaletteNeuralLSPExt
 
 using Palette
-using NeuralLSP
+import NeuralLSP
 
 function _lint_on_refresh_entry(paths::AbstractVector{<:AbstractString}; target::AbstractString="pharos_refresh")
     return NeuralLSP.lint_on_refresh(paths; target)

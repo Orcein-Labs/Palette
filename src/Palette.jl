@@ -167,6 +167,24 @@ is loaded in the current Julia session, or `false` when unloaded.
 """
 neurallsp_available()::Bool = _NEURALLSP_BINDER[] !== nothing
 
+const _NEURALLSP_PKGID = Base.PkgId(Base.UUID("e7b3c9d1-4a2f-4e8b-9c10-2d6f8a1e3b5c"), "NeuralLSP")
+
+# Isolated loader for NeuralLSP: loads the package into `Base.loaded_modules` via
+# `Base.require` (triggering `PaletteNeuralLSPExt.__init__`) WITHOUT executing
+# `using NeuralLSP` in `Main` or the user's session module, preventing export
+# collisions (e.g., `MiniJSON.json_parse` when CNSCA/Somata are already loaded).
+function _try_load_neurallsp_isolated!()::Bool
+    neurallsp_available() && return true
+    Base.locate_package(_NEURALLSP_PKGID) === nothing && return false
+    try
+        Base.require(_NEURALLSP_PKGID)
+    catch err
+        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+        return false
+    end
+    return neurallsp_available()
+end
+
 function _register_neurallsp_extension!(
     nlsp_mod::Module,
     binder::Function;
@@ -216,6 +234,7 @@ Run `NeuralLSP.lint_on_refresh` on the given `.jl` paths when `PaletteNeuralLSPE
 is loaded. Returns a clean load hint when `NeuralLSP` is unloaded.
 """
 function lint_on_refresh(paths::AbstractVector{<:AbstractString}; target::AbstractString="pharos_refresh")
+    _try_load_neurallsp_isolated!()
     fn = _NEURALLSP_LINT_ON_REFRESH[]
     fn === nothing && return _NEURALLSP_MISSING_MSG
     return Base.invokelatest(fn, paths; target)
@@ -225,9 +244,11 @@ end
     lint_file(path::AbstractString)
     Api.lint_file(path)
 
-Run `NeuralLSP.lint_file` when `PaletteNeuralLSPExt` is loaded.
+Run `NeuralLSP.lint_file` when `PaletteNeuralLSPExt` is loaded (auto-loads
+`NeuralLSP` in an isolated namespace without polluting `Main` when available).
 """
 function lint_file(path::AbstractString)
+    _try_load_neurallsp_isolated!()
     fn = _NEURALLSP_LINT_FILE[]
     fn === nothing && return _NEURALLSP_MISSING_MSG
     return Base.invokelatest(fn, String(path))
@@ -237,12 +258,14 @@ end
     lint_project(root=default_codegraph_root()) -> NamedTuple{(:report, :per_file_ms)}
     Api.lint_project(root) -> NamedTuple{(:report, :per_file_ms)}
 
-Run `NeuralLSP.lint_project` when `PaletteNeuralLSPExt` is loaded.
+Run `NeuralLSP.lint_project` when `PaletteNeuralLSPExt` is loaded (auto-loads
+`NeuralLSP` in an isolated namespace without polluting `Main` when available).
 Returns a `NamedTuple` `(report, per_file_ms)` where `report` is a `NeuralLSP.LintReport`
 (`report.ok`, `report.diagnostics`, `report.suppressed`) and `per_file_ms` is a
 `Vector{Pair{String, Float64}}` of per-file timings.
 """
 function lint_project(root::AbstractString=default_codegraph_root())
+    _try_load_neurallsp_isolated!()
     fn = _NEURALLSP_LINT_PROJECT[]
     fn === nothing && return _NEURALLSP_MISSING_MSG
     return Base.invokelatest(fn, String(root))
@@ -253,12 +276,14 @@ end
     Api.lint(path=default_codegraph_root())
 
 One-liner `NeuralLSP` dispatcher: runs `lint_file(path)` when `path` is a file
-or `lint_project(path)` when `path` is a directory. Returns a clean load hint
-when `NeuralLSP` (`PaletteNeuralLSPExt`) is not loaded.
+or `lint_project(path)` when `path` is a directory. Auto-loads `NeuralLSP` via
+`Base.require` in an isolated namespace (never `using NeuralLSP` in `Main`) so
+it never collides with `CNSCA`/`Somata` exports. Returns a clean load hint when
+`NeuralLSP` is not installed in `LOAD_PATH`.
 """
 function lint(path::AbstractString=default_codegraph_root())
     isempty(strip(path)) && throw(ArgumentError("lint path must not be empty"))
-    neurallsp_available() || return _NEURALLSP_MISSING_MSG
+    _try_load_neurallsp_isolated!() || return _NEURALLSP_MISSING_MSG
     p = abspath(expanduser(String(path)))
     if isdir(p)
         return lint_project(p)

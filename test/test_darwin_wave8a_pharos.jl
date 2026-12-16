@@ -435,9 +435,11 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
                 @test hits_sym[1].snippet == ""
                 @test !occursin("TOP_SECRET", hits_sym[1].snippet)
 
-                # W8A-P0-1: Read-only root fallback uses UID-scoped 0o700 non-symlink dir
+                # W8A-P0-1: Unwritable .palette fallback uses UID-scoped 0o700 non-symlink dir.
+                # A regular file at `.palette` triggers ENOTDIR even under uid == 0 (root containers),
+                # whereas `chmod 0o555` is still writable by root.
                 write(joinpath(ro_dir, "ro.jl"), "ro_fn() = 7\n")
-                chmod(ro_dir, 0o555)
+                write(joinpath(ro_dir, ".palette"), "enotdir-blocker\n")
                 old_sd = Palette.STATE_DIR[]
                 old_ph = get(ENV, "PALETTE_HOME", nothing)
                 old_pp = get(ENV, "PALETTE_PRIVATE_DIR", nothing)
@@ -461,7 +463,7 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
                     old_ph === nothing ? delete!(ENV, "PALETTE_HOME") : (ENV["PALETTE_HOME"] = old_ph)
                     old_pp === nothing ? delete!(ENV, "PALETTE_PRIVATE_DIR") : (ENV["PALETTE_PRIVATE_DIR"] = old_pp)
                     old_cd === nothing ? delete!(ENV, "PALETTE_PHAROS_CACHE_DIR") : (ENV["PALETTE_PHAROS_CACHE_DIR"] = old_cd)
-                    chmod(ro_dir, 0o755)
+                    rm(joinpath(ro_dir, ".palette"); force=true)
                 end
             end
         finally

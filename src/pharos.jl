@@ -1461,7 +1461,7 @@ function definitions(g::CodeGraph, name::Union{AbstractString, Symbol};
                      snippet_lines::Int=0)
     snippet_lines >= 0 || throw(ArgumentError("snippet_lines must be >= 0, got $(snippet_lines)"))
     raw_hits = Tuple{String,Definition}[]
-    s = String(name)
+    s = string(name)
     matches = _matcher(s, match)
     prefix = _norm_relpath(path_prefix)
     if match === :exact
@@ -1497,7 +1497,7 @@ end
 "Calls whose callee matches `name` (`match` in `:exact`, `:prefix`, `:substring`, `:regex`), as (path, call) pairs."
 function callers(g::CodeGraph, name::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact)
     out = Tuple{String,Call}[]
-    s = String(name)
+    s = string(name)
     matches = _matcher(s, match)
     prefix = _norm_relpath(path_prefix)
     if match === :exact
@@ -1586,7 +1586,7 @@ Returns sorted `(file, line, kind, name, enclosing, target, context)` NamedTuple
 function references(g::CodeGraph, name::Union{AbstractString, Symbol};
                     path_prefix::AbstractString="", match::Symbol=:exact,
                     kind::Union{Nothing, Symbol}=nothing, exts=nothing)
-    raw = String(name)
+    raw = string(name)
     dot_field_only = match !== :regex && startswith(raw, ".") && ncodeunits(raw) > 1
     query = dot_field_only ? raw[2:end] : raw
     eff_kind = kind !== nothing ? kind : (dot_field_only ? :field : nothing)
@@ -1680,7 +1680,7 @@ Return all indexed fields for Julia struct(s) matching `struct_name` as sorted
 """
 function fields(g::CodeGraph, struct_name::Union{AbstractString, Symbol};
                 path_prefix::AbstractString="", match::Symbol=:exact)
-    matches = _matcher(String(struct_name), match)
+    matches = _matcher(string(struct_name), match)
     prefix = _norm_relpath(path_prefix)
     out = NamedTuple{(:file, :line, :location, :struct_name, :field, :signature, :type_expr, :issue),
                      Tuple{String, Int, String, String, String, String, String, Union{Nothing, Symbol}}}[]
@@ -1727,7 +1727,7 @@ function callgraph(g::CodeGraph, fn_name::Union{AbstractString, Symbol};
         throw(ArgumentError("callgraph direction must be :callers, :callees, or :both, got $(repr(direction))"))
     max_nodes >= 1 || throw(ArgumentError("callgraph max_nodes must be >= 1, got $(max_nodes)"))
     prefix = _norm_relpath(path_prefix)
-    root_name = String(fn_name)
+    root_name = string(fn_name)
 
     EdgeT = NamedTuple{(:caller, :callee, :file, :line, :hop), Tuple{String, String, String, Int, Int}}
     by_callee = Dict{String, Vector{Tuple{String, String, Int}}}()
@@ -1829,7 +1829,7 @@ function impact(g::CodeGraph, sym::Union{AbstractString, Symbol};
     timeout_clamped = min(timeout_f, 86_400.0)
     start_ns = time_ns()
     limit_ns = round(UInt64, timeout_clamped * 1.0e9)
-    target = String(sym)
+    target = string(sym)
     prefix = _norm_relpath(path_prefix)
     idx = _ensure_index!(g)
 
@@ -2332,11 +2332,11 @@ function _call_lhs_target_name(lhs)::Tuple{Bool, Union{Nothing, String}}
             rhs = fn.args[2]
             sym = rhs isa QuoteNode ? rhs.value : rhs
             (sym isa Symbol && Base.isidentifier(sym)) || return (true, nothing)
-            pushfirst!(parts, String(sym))
+            pushfirst!(parts, string(sym))
             fn = fn.args[1]
         end
         (fn isa Symbol && Base.isidentifier(fn)) || return (true, nothing)
-        pushfirst!(parts, String(fn))
+        pushfirst!(parts, string(fn))
         return (true, join(parts, "."))
     end
     return (true, nothing)
@@ -2952,7 +2952,7 @@ Pharos — Palette's Persistent Multi-Language Code Graph (Julia, Python, Rust, 
 help() = _PHAROS_HELP_TEXT
 
 function _norm_ext_token(x)
-    s = lowercase(strip(String(x)))
+    s = lowercase(strip(string(x)))
     isempty(s) && return ""
     s in ("julia", ".julia") && return ".jl"
     s in ("python", ".python") && return ".py"
@@ -4352,7 +4352,7 @@ end
 
 function _is_macro_name(head, target::String)::Bool
     head === Symbol(target) && return true
-    head isa GlobalRef && String(head.name) == target && return true
+    head isa GlobalRef && string(head.name) == target && return true
     d = _dotted(head)
     return d !== nothing && (d == target || endswith(d, "." * target))
 end
