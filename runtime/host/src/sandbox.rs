@@ -179,6 +179,7 @@ pub fn operator_julia_env_with_depot_mode(
 /// alone is not an authority boundary. Only the durable package store is
 /// writable; the Julia runtime and prepared cache inputs are read-only, and
 /// HOME/TMPDIR are private namespace filesystems.
+#[allow(clippy::too_many_arguments)]
 pub fn package_installer_argv(
     julia: &str, package_store: &Path, package_depot: &Path,
     package_environment: &Path, base_depot: &Path, offline: bool, script: &str,
@@ -196,10 +197,10 @@ pub fn package_installer_argv(
     if fs::symlink_metadata(&sources).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Err("package store sources must be a real directory contained in the store".into());
     }
-    if sources.exists() {
-        if !sources.is_dir() || !fs::canonicalize(&sources).map_err(|e| e.to_string())?.starts_with(&store) {
-            return Err("package store sources must be a real directory contained in the store".into());
-        }
+    if sources.exists()
+        && (!sources.is_dir() || !fs::canonicalize(&sources).map_err(|e| e.to_string())?.starts_with(&store))
+    {
+        return Err("package store sources must be a real directory contained in the store".into());
     }
     reject_symlink_tree(&sources, "package store sources", true)?;
     if !base_depot.exists() {
@@ -1684,7 +1685,7 @@ mod tests {
         assert!(check_unreadable("team lab", &lab, &[root.join("other")]).is_ok());
         assert!(check_unreadable("team lab", &lab, &[root.join("share")]).unwrap_err().contains("team lab"));
         assert!(check_unreadable("team lab", &lab, &[lab.join("blobs")]).is_err());
-        assert!(check_unreadable("team lab", &lab, &[lab.clone()]).is_err());
+        assert!(check_unreadable("team lab", &lab, std::slice::from_ref(&lab)).is_err());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1712,11 +1713,11 @@ mod tests {
         let others = [("shared Julia depot", depot.as_path()), ("system /tmp", Path::new("/tmp")),
                       ("system /usr", Path::new("/usr"))];
         // Disjoint from every mount: accepted.
-        assert!(check_read_roots(&[data.clone()], &writable, &others).is_ok());
+        assert!(check_read_roots(std::slice::from_ref(&data), &writable, &others).is_ok());
         // Containing a mount (the depot, a system root, the workspace): refused.
         assert!(check_read_roots(&[home], &writable, &others).unwrap_err().contains("contains the shared Julia depot"));
         assert!(check_read_roots(&[PathBuf::from("/")], &writable, &others).is_err());
-        assert!(check_read_roots(&[root.clone()], &writable, &others).unwrap_err().contains("contains"));
+        assert!(check_read_roots(std::slice::from_ref(&root), &writable, &others).unwrap_err().contains("contains"));
         // Inside the writable workspace: refused.
         let inner = canonical_dir("inner", &dir(&workspace, "inner")).unwrap();
         assert!(check_read_roots(&[inner], &writable, &others).unwrap_err().contains("inside the writable workspace"));
@@ -1879,7 +1880,7 @@ mod tests {
         let parent = util::mkdtemp("palette-pkg-store-collision-").unwrap();
         let _guard = Temp(parent.clone());
         let root = parent.join("runtime-root");
-        let error = package_store_paths_at(root.clone(), &[root.clone()], None, &|_| None).unwrap_err();
+        let error = package_store_paths_at(root.clone(), std::slice::from_ref(&root), None, &|_| None).unwrap_err();
         assert!(error.contains("overlaps protected host path"), "{error}");
         assert!(!root.exists(), "rejected protected path was created");
 

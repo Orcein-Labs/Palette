@@ -25,8 +25,9 @@ use std::time::{Duration, Instant};
 /// gets here.
 const HARD_TIMEOUT_MARGIN_S: f64 = 6.0;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SessionMode {
+    #[default]
     Operator,
     Sandbox,
 }
@@ -45,12 +46,6 @@ impl SessionMode {
             Self::Operator => "operator",
             Self::Sandbox => "sandbox",
         }
-    }
-}
-
-impl Default for SessionMode {
-    fn default() -> Self {
-        Self::Operator
     }
 }
 
@@ -251,6 +246,7 @@ fn after_kernel_stop(revives: bool) -> &'static str {
 }
 
 impl PaletteSession {
+    #[allow(dead_code)]
     pub fn start(o: SessionOptions, stop: Arc<AtomicBool>) -> Result<PaletteSession, SessionError> {
         Self::start_with_stop_notify(o, stop, None)
     }
@@ -675,6 +671,7 @@ impl PaletteSession {
         Ok(s)
     }
 
+    #[allow(dead_code)]
     pub fn line_sender(&self) -> mpsc::Sender<LineEvent> {
         self.line_tx.clone()
     }
@@ -1022,10 +1019,7 @@ mod tests {
             stop_t.store(true, Ordering::SeqCst);
             let _ = tx_t.send(LineEvent::Stop);
         });
-        let res = match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(LineEvent::Stop) => true,
-            _ => false,
-        };
+        let res = matches!(rx.recv_timeout(Duration::from_secs(30)), Ok(LineEvent::Stop));
         let _ = h.join();
         assert!(res);
         assert!(started.elapsed() < Duration::from_secs(2));
