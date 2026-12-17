@@ -2253,7 +2253,8 @@ fn bind_and_verify_listener(path: &Path) -> Result<(UnixListener, u64, Vec<UnixS
     });
 
     // Prefer binding to a private hidden staging socket, self-checking there (where no
-    // external client can connect), and atomically renaming into place.
+    // external client can connect), and atomically publishing via hard_link + unlink so
+    // concurrent starts can never clobber an active daemon socket.
     if let Some(ref staging) = init_path {
         if staging.as_os_str().len() <= 100 {
             let _ = fs::remove_file(staging);
@@ -2266,7 +2267,14 @@ fn bind_and_verify_listener(path: &Path) -> Result<(UnixListener, u64, Vec<UnixS
                     .map_err(|e| Fault::os(&e, staging))?;
                 let inode = fs::metadata(staging).map_err(|e| Fault::os(&e, staging))?.ino();
                 let _ = verify_listener_health(staging, &listener, inode)?;
-                fs::rename(staging, path).map_err(|e| Fault::os(&e, path))?;
+                fs::hard_link(staging, path).map_err(|e| {
+                    if e.kind() == ErrorKind::AlreadyExists {
+                        Fault::new("RuntimeError", "Palette daemon socket is already accepting connections")
+                    } else {
+                        Fault::os(&e, path)
+                    }
+                })?;
+                let _ = fs::remove_file(staging);
                 Ok(inode)
             })();
             match setup {
@@ -2826,9 +2834,19 @@ mod tests {
             fs::read_to_string(&pid_file).unwrap().trim().parse::<u32>().unwrap(),
             std::process::id()
         );
-        // Listener remains healthy and accepting after atomic rename + self-check.
+        // Listener remains healthy and accepting after atomic publish + self-check.
         let _client = UnixStream::connect(&sock).unwrap();
         let (_server_conn, _) = listener.accept().unwrap();
+
+        // 4. No-clobber race protection: a concurrent bind_and_verify_listener when `sock`
+        // already exists must fail cleanly without replacing the active listener or leaving staging files.
+        let race_err = bind_and_verify_listener(&sock).unwrap_err();
+        assert_eq!(race_err.message, "Palette daemon socket is already accepting connections");
+        assert_eq!(fs::metadata(&sock).unwrap().ino(), inode, "active socket inode must not be clobbered");
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".init."), "leftover staging socket after race: {name}");
+        }
 
         fs::remove_dir_all(dir).unwrap();
     }

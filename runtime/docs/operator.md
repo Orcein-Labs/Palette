@@ -102,3 +102,8 @@ does not claim knowledge of an external writer's commit authority.
 These are observations, not full causal provenance. Dynamic reads, qualified
 `Base.include`, and in-place mutations can escape observation. An absence of
 observed staleness is not proof of freshness.
+
+### Polyglot Patch-Check Environment Controls
+
+- `PALETTE_POLYGLOT_CHECK=0`: Disables automatic polyglot syntax/type checking on `Api.patch_file`.
+- `PALETTE_POLYGLOT_CARGO=1`: Opts into `cargo check --offline --frozen` for `.rs` crates (requires a committed `Cargo.lock` and executes `build.rs` by design; the default standalone `rustc --emit=metadata` check never runs `build.rs` or writes to `target/`).
