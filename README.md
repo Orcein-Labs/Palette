@@ -34,6 +34,10 @@ Api.compare(ref_strip_ansi, Palette.strip_ansi, fuzz_inputs)
 - **Isolated worktree sandboxes & live host guardrails:** Spin up disposable worktree environments (`Api.sandbox_env`), hot-reload modules without restarting (`Api.reinclude_module!`, `Api.reload_methods!`), and enforce live memory/swap budgets (`Api.sys_pulse`, `Api.mem_guard`, `Api.gate_receipt`).
 - **Supervised Rust daemon & opt-in Bubblewrap sandbox:** Bounded output (`FdWriter`), whole-call parsing, automatic crash revival with explicit `restored`/`rebuilt`/`stale`/`lost` receipts, and `--mode sandbox` for OS-isolated Linux execution.
 
+## Proof of Work
+
+**[Shtuka-Crucible](https://github.com/Orcein-Labs/Shtuka-Crucible)** — a 2.5-hour multi-agent research sprint run in `Palette` on a 2014 Xeon E5-2699 v3 against an active frontier arithmetic-geometry programme (`CP-121`), improving its mixed-packet constant from `4/3` to `1.796368`, proving an equal-width witness barrier (`<= 1.877294 < 2`), and proving a 6-line Hilbert-free modular-lattice obstruction explaining why the released 14.5M-line Lean proof requires continuous filtrations. Zero external dependencies; clone and verify all three Julia certificates in ~75 seconds.
+
 ## Install
 
 Linux or WSL2 on Windows (installs Julia if needed, the Rust host, and hooks into Claude Code, Codex, Grok, and Antigravity):
