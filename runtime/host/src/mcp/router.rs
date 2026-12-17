@@ -1747,14 +1747,103 @@ fn tools(limits: (f64, f64)) -> Value {
     }).collect())
 }
 
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn suggest_param_name<'a>(unknown: &str, valid_keys: &[&'a str]) -> Option<&'a str> {
+    let lower = unknown.to_ascii_lowercase();
+    let alias_candidates: &[&str] = match lower.as_str() {
+        "workspace" | "ws" | "world" | "world_id" | "workspaceid" => &["workspace_id"],
+        "ctx" | "context" | "contextid" | "session" | "session_id" => &["context_id"],
+        "code" | "julia" | "julia_code" | "script" | "src" | "expr" | "program" => &["source", "code"],
+        "timeout" | "timeout_sec" | "timeout_seconds" | "seconds" => &["timeout_s"],
+        "threads" | "num_threads" | "julia_threads" => &["nthreads"],
+        "blas" | "openblas_threads" => &["blas_threads"],
+        "project" | "project_path" | "dir" => &["project_dir", "project_root_id"],
+        "op" | "operation" | "cmd" | "command" => &["action"],
+        "file" | "filepath" | "filename" => &["path"],
+        "text" | "body" | "new_content" => &["content"],
+        _ => &[],
+    };
+    for &cand in alias_candidates {
+        if let Some(&hit) = valid_keys.iter().find(|&&k| k == cand) {
+            return Some(hit);
+        }
+    }
+    let max_dist = if unknown.len() >= 8 { 3 } else { 2 };
+    let mut best: Option<(&'a str, usize)> = None;
+    for &k in valid_keys {
+        let d = levenshtein(&lower, &k.to_ascii_lowercase());
+        if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((k, d));
+        }
+    }
+    best.map(|(k, _)| k)
+}
+
 /// The top-level checks the router makes against a tool's schema.
 fn validate(args: &Value, schema: &Value) -> Result<(), Fault> {
     let invalid = || Fault::value("Invalid tool arguments");
     let properties = schema["properties"].as_object().ok_or_else(invalid)?;
     let args = args.as_object().ok_or_else(invalid)?;
     let required = schema["required"].as_array().map(Vec::as_slice).unwrap_or_default();
-    if args.keys().any(|k| !properties.contains_key(k)) || required.iter().any(|k| !k.as_str().is_some_and(|k| args.contains_key(k))) {
-        return Err(invalid());
+
+    let mut valid_keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+    valid_keys.sort_unstable();
+
+    let mut unknown: Vec<&str> = args.keys().map(String::as_str).filter(|k| !properties.contains_key(*k)).collect();
+    unknown.sort_unstable();
+    let mut missing: Vec<&str> = required
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|k| !args.contains_key(*k))
+        .collect();
+    missing.sort_unstable();
+
+    if !unknown.is_empty() || !missing.is_empty() {
+        let mut parts: Vec<String> = Vec::new();
+        if unknown.len() == 1 {
+            let k = unknown[0];
+            if let Some(hint) = suggest_param_name(k, &valid_keys) {
+                parts.push(format!("unknown parameter '{k}'; did you mean '{hint}'?"));
+            } else {
+                parts.push(format!("unknown parameter '{k}'"));
+            }
+        } else if !unknown.is_empty() {
+            let items: Vec<String> = unknown
+                .iter()
+                .map(|&k| match suggest_param_name(k, &valid_keys) {
+                    Some(hint) => format!("'{k}' (did you mean '{hint}'?)"),
+                    None => format!("'{k}'"),
+                })
+                .collect();
+            parts.push(format!("unknown parameters {}", items.join(", ")));
+        }
+        if missing.len() == 1 {
+            parts.push(format!("missing required parameter '{}'", missing[0]));
+        } else if !missing.is_empty() {
+            let items: Vec<String> = missing.iter().map(|k| format!("'{k}'")).collect();
+            parts.push(format!("missing required parameters {}", items.join(", ")));
+        }
+        return Err(Fault::value(format!(
+            "Invalid tool arguments: {} (valid: {})",
+            parts.join("; "),
+            valid_keys.join(", ")
+        )));
     }
     for (key, value) in args {
         let spec = &properties[key];
@@ -2735,8 +2824,10 @@ mod tests {
     fn validation_follows_the_python_checks() {
         assert!(validate(&json!({"action": "list"}), &schema("palette_workspace")).is_ok());
         assert_eq!(err(json!([]), "palette_workspace"), "Invalid tool arguments");
-        assert_eq!(err(json!({}), "palette_workspace"), "Invalid tool arguments");
-        assert_eq!(err(json!({"action": "list", "x": 1}), "palette_workspace"), "Invalid tool arguments");
+        let missing_err = err(json!({}), "palette_workspace");
+        assert!(missing_err.starts_with("Invalid tool arguments: missing required parameter 'action'"), "got: {missing_err}");
+        let unk_err = err(json!({"action": "list", "x": 1}), "palette_workspace");
+        assert!(unk_err.starts_with("Invalid tool arguments: unknown parameter 'x' (valid: "), "got: {unk_err}");
         assert_eq!(err(json!({"action": "nope"}), "palette_workspace"), "Invalid action");
         assert_eq!(err(json!({"action": "list", "attach": 1}), "palette_workspace"), "Invalid attach");
         assert_eq!(err(json!({"action": "list", "workspace_id": ""}), "palette_workspace"), "Invalid workspace_id");
@@ -2749,6 +2840,38 @@ mod tests {
         if timeout.get("exclusiveMinimum").is_some() {
             assert_eq!(err(json!({"code": "1", "timeout_s": 0}), "palette"), "Invalid timeout_s: must be a number in (0, 1800]");
         }
+    }
+
+    #[test]
+    fn validate_emits_self_correcting_key_diff_and_alias_suggestions() {
+        let ws_alias = err(json!({"action": "list", "workspace": "w1"}), "palette_workspace");
+        assert!(ws_alias.contains("unknown parameter 'workspace'; did you mean 'workspace_id'?"), "got: {ws_alias}");
+        assert!(ws_alias.contains("valid: "), "got: {ws_alias}");
+
+        let src_alias = err(json!({"julia": "1 + 1"}), "palette");
+        assert!(src_alias.contains("unknown parameter 'julia'; did you mean 'source'?"), "got: {src_alias}");
+
+        let timeout_alias = err(json!({"source": "1 + 1", "timeout": 10}), "palette");
+        assert!(timeout_alias.contains("unknown parameter 'timeout'; did you mean 'timeout_s'?"), "got: {timeout_alias}");
+
+        let typo = err(json!({"acton": "list"}), "palette_workspace");
+        assert!(typo.contains("unknown parameter 'acton'; did you mean 'action'?"), "got: {typo}");
+        assert!(typo.contains("missing required parameter 'action'"), "got: {typo}");
+
+        let multi = err(json!({"action": "list", "ws": "a", "threads": 2}), "palette_workspace");
+        assert!(multi.contains("'threads' (did you mean 'nthreads'?)"), "got: {multi}");
+        assert!(multi.contains("'ws' (did you mean 'workspace_id'?)"), "got: {multi}");
+
+        // Verify alias hint for 'code' -> 'source' on a schema that only exposes 'source'
+        let source_only = json!({
+            "type": "object",
+            "properties": {"source": {"type": "string"}, "workspace_id": {"type": "string"}},
+            "required": ["source"],
+            "additionalProperties": false
+        });
+        let code_hint = validate(&json!({"code": "1 + 1"}), &source_only).unwrap_err().message;
+        assert!(code_hint.contains("unknown parameter 'code'; did you mean 'source'?"), "got: {code_hint}");
+        assert!(code_hint.contains("missing required parameter 'source'"), "got: {code_hint}");
     }
 
     #[test]

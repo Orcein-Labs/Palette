@@ -126,7 +126,7 @@ fn parse(argv: &[String], stdin: &mut dyn FnMut() -> Result<String, String>) -> 
     if source.trim().is_empty() {
         return Ok(None);
     }
-    args.insert("code".into(), source.into());
+    args.insert("source".into(), source.into());
     if let Some(mode) = mode {
         args.insert("mode".into(), json!(mode));
     }
@@ -239,16 +239,16 @@ mod tests {
     fn parses_code_flags_and_tool_calls() {
         let r = parsed(&["-w", "ws", "-t", "30", "--full", "x", "+", "1"]);
         assert_eq!(r.tool, "palette");
-        assert_eq!(r.arguments, json!({"workspace_id": "ws", "timeout_s": 30.0, "view": "full", "code": "x + 1"}));
-        assert_eq!(parsed(&["-"]).arguments["code"], "from stdin");
-        assert_eq!(parsed(&["-f", "-"]).arguments["code"], "from stdin");
+        assert_eq!(r.arguments, json!({"workspace_id": "ws", "timeout_s": 30.0, "view": "full", "source": "x + 1"}));
+        assert_eq!(parsed(&["-"]).arguments["source"], "from stdin");
+        assert_eq!(parsed(&["-f", "-"]).arguments["source"], "from stdin");
         let t = parsed(&["--json", "-c", "ctx", "--tool", "palette_workspace", r#"{"action":"list"}"#]);
         assert_eq!(t, Request { tool: "palette_workspace".into(), arguments: json!({"action": "list", "context_id": "ctx"}), json: true });
         assert!(parse(&args(&["--bogus"]), &mut || Ok(String::new())).is_err());
         assert!(parse(&args(&["-f", "a.jl", "x"]), &mut || Ok(String::new())).is_err());
         assert!(parse(&args(&["--tool", "palette_workspace", "[1]"]), &mut || Ok(String::new())).is_err());
         // Code may itself start with a dash once code has begun, or after --.
-        assert_eq!(parsed(&["--", "-x"]).arguments["code"], "-x");
+        assert_eq!(parsed(&["--", "-x"]).arguments["source"], "-x");
     }
 
     #[test]
@@ -298,7 +298,7 @@ mod tests {
                     Some(1) => writeln!(w, "{}", json!({"jsonrpc": "2.0", "id": 1, "result": {}})).unwrap(),
                     Some(2) => {
                         writeln!(w, "{}", json!({"jsonrpc": "2.0", "method": "notifications/progress"})).unwrap();
-                        let echo = msg["params"]["arguments"]["code"].clone();
+                        let echo = msg["params"]["arguments"]["source"].clone();
                         writeln!(w, "{}", json!({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": echo}]}})).unwrap();
                         break;
                     }
@@ -307,7 +307,7 @@ mod tests {
             }
             seen
         });
-        let req = Request { tool: "palette".into(), arguments: json!({"code": "1 + 1"}), json: false };
+        let req = Request { tool: "palette".into(), arguments: json!({"source": "1 + 1"}), json: false };
         let result = call(&path, &req).unwrap();
         assert_eq!(text_of(&result), "1 + 1");
         assert_eq!(server.join().unwrap(), ["initialize", "notifications/initialized", "tools/call"]);

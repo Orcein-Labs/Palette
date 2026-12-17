@@ -1523,6 +1523,17 @@ preflight(f::Function, args...) = Palette.preflight(f, args...)
 sys_pulse(; kwargs...) = Palette.sys_pulse(; kwargs...)
 mem_guard(; kwargs...) = Palette.mem_guard(; kwargs...)
 gate_receipt(; kwargs...) = Palette.gate_receipt(; kwargs...)
+scan_certifier(path::AbstractString; kwargs...) = Palette.scan_certifier(path; kwargs...)
+perturb_certifier!(path::AbstractString; kwargs...) = Palette.perturb_certifier!(path; kwargs...)
+render_certified_report(template::AbstractString, tokens::AbstractDict{<:AbstractString, <:AbstractString}; kwargs...) =
+    Palette.render_certified_report(template, tokens; kwargs...)
+verify_certified_report(template::AbstractString, actual_report::AbstractString, tokens::AbstractDict{<:AbstractString, <:AbstractString}; kwargs...) =
+    Palette.verify_certified_report(template, actual_report, tokens; kwargs...)
+lean_codegraph(dir::AbstractString) = Palette.Pharos.lean_codegraph(dir)
+lean_cone(g, sym::AbstractString) = Palette.Pharos.lean_cone(g, sym)
+lean_decompile(g, sym_or_id) = Palette.Pharos.lean_decompile(g, sym_or_id)
+lean_twins(g; kwargs...) = Palette.Pharos.lean_twins(g; kwargs...)
+lean_hubs(g; kwargs...) = Palette.Pharos.lean_hubs(g; kwargs...)
 end
 
 # Bindings the kernel creates in every session module. They are not the
@@ -5367,6 +5378,7 @@ include("jobs.jl")
 include("v120_core.jl")
 include("workspace_checkpoints.jl")
 include("counterfactual_branches.jl")
+include("certifier_forge.jl")
 include("precompile_workload.jl")
 
 export KernelState, ExecutionRecord
@@ -5401,6 +5413,14 @@ export branch!, branches, active_branch, switch_branch!, diff_branch, counterfac
 export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
 export bench_compare, compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab, workspace_git_board, gguf_kv, gguf_summary
 export export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_guard, gate_receipt, register_gpu_vram_hook!
+export CertPinSite, CertScanResult, CertMutantOutcome, CertPerturbResult, CertReportVerifyResult
+export scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report
+export lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs
+lean_codegraph(dir::AbstractString) = Pharos.lean_codegraph(dir)
+lean_cone(g::Pharos.LeanProofGraph, sym::AbstractString) = Pharos.lean_cone(g, sym)
+lean_decompile(g::Pharos.LeanProofGraph, sym_or_id) = Pharos.lean_decompile(g, sym_or_id)
+lean_twins(g::Pharos.LeanProofGraph; kwargs...) = Pharos.lean_twins(g; kwargs...)
+lean_hubs(g::Pharos.LeanProofGraph; kwargs...) = Pharos.lean_hubs(g; kwargs...)
 
 """
     ephemeral_main(code)

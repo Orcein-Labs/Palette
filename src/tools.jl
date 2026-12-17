@@ -860,6 +860,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :gguf_kv => :code, :gguf_summary => :code,
     :check_files => :code, :patch_file => :code, :summary => :code,
     :neurallsp_available => :code, :lint => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
+    :lean_codegraph => :code, :lean_cone => :code, :lean_decompile => :code, :lean_twins => :code, :lean_hubs => :code,
     # :perf
     :bench => :perf, :bench_compare => :perf, Symbol("@bench") => :perf,
     Symbol("@alloc_barrier") => :perf, :alloc_breakdown => :perf,
@@ -883,6 +884,8 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :reset_bindings! => :oracle, :ephemeral! => :oracle, :unephemeral! => :oracle,
     :ephemerals => :oracle, Symbol("@ephemeral") => :oracle, :stress => :oracle,
     :physics_warp => :oracle, :orceincore_available => :oracle,
+    :scan_certifier => :oracle, :perturb_certifier! => :oracle,
+    :render_certified_report => :oracle, :verify_certified_report => :oracle,
     # :lab
     :lab => :lab, :help => :lab, :version => :lab, :pin => :lab, :unpin => :lab,
     :pinned => :lab, :bind_mmap => :lab, :map_budgeted => :lab,
@@ -994,6 +997,42 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
     :certify_kernel => (
         "Api.certify_kernel(f, (Vector{Float64},), x; allow_any=false, allow_alloc=false, allow_mut=false)",
         "Argument 2 is a type tuple Tuple{...} or (T1, T2); pass allow_mut=true for in-place kernels.",
+    ),
+    :scan_certifier => (
+        "Api.scan_certifier(\"certify_foo.jl\")",
+        "Zero-dep Meta.parseall AST scan listing _check pins, @assert, tolerance literals, RNG hazards, and formatters.",
+    ),
+    :perturb_certifier! => (
+        "Api.perturb_certifier!(\"certify_foo.jl\"; max_mutants=8, confirm_subprocess=true)",
+        "Never modifies the original file; synthesizes AST pin-invert/relop-flip/bound-perturb mutants in a temp copy and runs isolated modules.",
+    ),
+    :render_certified_report => (
+        "Api.render_certified_report(\"val={{cert:x_lo}} ({{cert:meta.receipt_sha256}})\", Dict(\"x_lo\" => \"0.811278\"))",
+        "Fail-closed: throws ArgumentError on any unknown {{cert:...}} token and seals tokens with a deterministic SHA-256 receipt.",
+    ),
+    :verify_certified_report => (
+        "Api.verify_certified_report(template, actual_md, tokens)",
+        "Re-renders canonically from tokens and reports exact line number on even a 1-ULP manual Markdown edit.",
+    ),
+    :lean_codegraph => (
+        "g = Api.lean_codegraph(\"/path/to/lean_dir\"); Api.lean_hubs(g); Api.lean_cone(g, \"v827334\")",
+        "Zero-dep Lean 4 proof-graph + Mathlib-anchor fingerprint decompiler; import-cone scoped for zero false cross-module cycles.",
+    ),
+    :lean_cone => (
+        "Api.lean_cone(g, \"v827334\")",
+        "Returns minimal transitive dependency cone, axiom/sorry/noncomputable/classical counts, and unindexed external w*/v* frontier.",
+    ),
+    :lean_decompile => (
+        "Api.lean_decompile(g, \"w988133\")",
+        "Zero-cheating semantic archetype prediction using only un-obfuscated Mathlib anchors, structure fields, and graph shape.",
+    ),
+    :lean_twins => (
+        "Api.lean_twins(g; min_cosine=0.92, limit=10)",
+        "Finds cross-module structurally isomorphic obfuscated declarations via 14-D fingerprint cosine similarity.",
+    ),
+    :lean_hubs => (
+        "Api.lean_hubs(g; limit=10)",
+        "Ranks highest in-degree Lean declarations with module, line, topological depth, and predicted archetype.",
     ),
     :warntype_summary => (
         "Api.warntype_summary(f, x)",
@@ -1180,7 +1219,12 @@ const _LAB_SYNONYMS = Dict{String, Vector{String}}(
     "revive" => ["export_state", "revive_verified", "revival", "checkpoint!"],
     "sandbox" => ["sandbox_env", "sandbox_eval", "pkg_test"],
     "memory" => ["sys_pulse", "mem_guard", "safe_summarysize", "alloc_breakdown"],
-    "receipt" => ["gate_receipt", "sys_pulse", "lint"],
+    "receipt" => ["gate_receipt", "sys_pulse", "lint", "render_certified_report", "verify_certified_report"],
+    "forge" => ["perturb_certifier!", "scan_certifier", "render_certified_report", "verify_certified_report"],
+    "mutant" => ["perturb_certifier!", "scan_certifier", "counterfactual_eval"],
+    "drift" => ["verify_certified_report", "render_certified_report", "diff_api"],
+    "lean" => ["lean_codegraph", "lean_cone", "lean_decompile", "lean_twins", "lean_hubs"],
+    "ghidra" => ["lean_codegraph", "lean_decompile", "lean_twins", "lean_cone"],
     "impact" => ["pharos_impact", "format_impact", "sniper_tests", "callers", "find_callers_across", "callgraph"],
     "sniper" => ["sniper_tests", "pharos_impact", "check_files", "pkg_test"],
     "duplicate" => ["dupes", "find_duplicates"],

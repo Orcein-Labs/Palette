@@ -1360,6 +1360,7 @@ const WAVE_TEST_FILES = (
     "test_v117.jl",
     "test_v118.jl",
     "test_v120.jl",
+    "test_certifier_forge_and_lean_ghidra.jl",
 )
 
 for (idx, tf) in enumerate(WAVE_TEST_FILES)

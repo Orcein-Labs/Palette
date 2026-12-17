@@ -6,7 +6,9 @@ export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
        fields, callgraph, impact, codegraph, format_impact, find_callers_across, dupes,
        selftest_security, oss_hygiene_scan, SniperPlan, sniper_tests, Reference, StructFieldInfo, DEFAULT_EXCLUDE,
-       file_entry, absolute_files, unreferenced_exports
+       file_entry, absolute_files, unreferenced_exports,
+       LeanDecl, LeanModule, LeanProofGraph, LeanCone, LeanSemanticPrediction, LeanStructuralTwin,
+       lean_codegraph, lean_cone, lean_fingerprint, lean_decompile, lean_twins, lean_hubs
 
 const INDEX_CACHE_FORMAT = 5
 
@@ -5712,5 +5714,7 @@ function diff_api(root_a::Union{AbstractString, CodeGraph}, root_b::Union{Abstra
         caller_deltas = caller_deltas,
     )
 end
+
+include("lean_ghidra.jl")
 
 end # module Pharos
