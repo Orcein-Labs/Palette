@@ -669,7 +669,7 @@ function sandbox_env(
             julia_bin = joinpath(Sys.BINDIR, "julia")
             off_stmt = offline ? "Pkg.offline(true); " : ""
             bootstrap = "using Pkg; $(off_stmt)Pkg.resolve(; io=devnull); " * String(code)
-            cmd = `$julia_bin --project=$tmp_dir --startup-file=no -e $bootstrap`
+            cmd = addenv(`$julia_bin --project=$tmp_dir --startup-file=no -e $bootstrap`, "JULIA_LOAD_PATH" => "@:@stdlib")
             res = _run_bounded_check(cmd; timeout_s = Float64(timeout_s))
             return (
                 ok = res.ok,

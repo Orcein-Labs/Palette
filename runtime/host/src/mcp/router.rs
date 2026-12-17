@@ -2092,7 +2092,9 @@ fn safe_socket_path(path: &str) -> Result<PathBuf, Fault> {
     if UnixStream::connect(&path).is_ok() {
         return Err(Fault::new("RuntimeError", "Palette daemon socket is already accepting connections"));
     }
-    eprintln!("palette-host: recovering stale daemon socket at {}", path.display());
+    if std::env::var_os("PALETTE_DEBUG_DAEMON").is_some() {
+        eprintln!("palette-host: recovering stale daemon socket at {}", path.display());
+    }
     fs::remove_file(&path).map_err(|e| Fault::os(&e, &path))?;
     let _ = recover_stale_pid_file(&path)?;
     Ok(path)
@@ -2142,11 +2144,13 @@ fn recover_stale_pid_file(sock: &Path) -> Result<bool, Fault> {
         if pid_is_alive(pid) {
             return Ok(false);
         }
-        eprintln!(
-            "palette-host: removing stale daemon pid file {} (dead pid {pid})",
-            pid_path.display()
-        );
-    } else {
+        if std::env::var_os("PALETTE_DEBUG_DAEMON").is_some() {
+            eprintln!(
+                "palette-host: removing stale daemon pid file {} (dead pid {pid})",
+                pid_path.display()
+            );
+        }
+    } else if std::env::var_os("PALETTE_DEBUG_DAEMON").is_some() {
         eprintln!(
             "palette-host: removing corrupt daemon pid file {}",
             pid_path.display()
