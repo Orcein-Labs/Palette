@@ -2181,7 +2181,26 @@ fn write_daemon_pid_file(sock: &Path) -> Result<PathBuf, Fault> {
     Ok(pid_path)
 }
 
-fn verify_listener_health(sock: &Path, listener: &UnixListener, owned_inode: u64) -> Result<(), Fault> {
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+fn verify_listener_health(
+    sock: &Path,
+    listener: &UnixListener,
+    owned_inode: u64,
+) -> Result<Vec<UnixStream>, Fault> {
     use std::os::unix::fs::FileTypeExt;
     let st = lstat(sock).map_err(|e| Fault::os(&e, sock))?;
     if !st.file_type().is_socket() || st.ino() != owned_inode {
@@ -2190,15 +2209,22 @@ fn verify_listener_health(sock: &Path, listener: &UnixListener, owned_inode: u64
     if st.uid() != uid() || st.permissions().mode() & 0o077 != 0 {
         return Err(Fault::permission("Palette daemon socket permissions are not private"));
     }
+    let self_pid = std::process::id();
     listener.set_nonblocking(true).map_err(|e| Fault::os(&e, sock))?;
-    let probe_res = (|| -> Result<(), Fault> {
+    let probe_res = (|| -> Result<Vec<UnixStream>, Fault> {
         let probe = UnixStream::connect(sock).map_err(|e| Fault::os(&e, sock))?;
-        let mut accepted = None;
+        let mut early_clients = Vec::new();
+        let mut self_accepted = false;
         for _ in 0..20 {
             match listener.accept() {
                 Ok((conn, _)) => {
-                    accepted = Some(conn);
-                    break;
+                    if peer_pid(&conn) == Some(self_pid) {
+                        self_accepted = true;
+                        break;
+                    }
+                    // Never drop a real client that connected during startup self-check.
+                    let _ = conn.set_nonblocking(false);
+                    early_clients.push(conn);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -2207,14 +2233,62 @@ fn verify_listener_health(sock: &Path, listener: &UnixListener, owned_inode: u64
             }
         }
         drop(probe);
-        if accepted.is_none() {
+        if !self_accepted {
             return Err(Fault::new("RuntimeError", "Palette daemon socket failed startup accept self-check"));
         }
-        Ok(())
+        Ok(early_clients)
     })();
     let restore = listener.set_nonblocking(false).map_err(|e| Fault::os(&e, sock));
-    probe_res?;
-    restore
+    let early_clients = probe_res?;
+    restore?;
+    Ok(early_clients)
+}
+
+fn bind_and_verify_listener(path: &Path) -> Result<(UnixListener, u64, Vec<UnixStream>), Fault> {
+    let init_path = path.parent().zip(path.file_name()).map(|(dir, name)| {
+        let mut tmp = std::ffi::OsString::from(".");
+        tmp.push(name);
+        tmp.push(format!(".init.{}", std::process::id()));
+        dir.join(tmp)
+    });
+
+    // Prefer binding to a private hidden staging socket, self-checking there (where no
+    // external client can connect), and atomically renaming into place.
+    if let Some(ref staging) = init_path {
+        if staging.as_os_str().len() <= 100 {
+            let _ = fs::remove_file(staging);
+            let old = unsafe { libc::umask(0o077) };
+            let listener = UnixListener::bind(staging);
+            unsafe { libc::umask(old) };
+            let listener = listener.map_err(|e| Fault::os(&e, staging))?;
+            let setup = (|| -> Result<u64, Fault> {
+                fs::set_permissions(staging, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| Fault::os(&e, staging))?;
+                let inode = fs::metadata(staging).map_err(|e| Fault::os(&e, staging))?.ino();
+                let _ = verify_listener_health(staging, &listener, inode)?;
+                fs::rename(staging, path).map_err(|e| Fault::os(&e, path))?;
+                Ok(inode)
+            })();
+            match setup {
+                Ok(inode) => return Ok((listener, inode, Vec::new())),
+                Err(e) => {
+                    let _ = fs::remove_file(staging);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    // Fallback for long socket paths (> 100 bytes) near sun_path limit: bind directly
+    // and preserve any non-self client accepted during verify_listener_health.
+    let old = unsafe { libc::umask(0o077) };
+    let listener = UnixListener::bind(path);
+    unsafe { libc::umask(old) };
+    let listener = listener.map_err(|e| Fault::os(&e, path))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| Fault::os(&e, path))?;
+    let owned_inode = fs::metadata(path).map_err(|e| Fault::os(&e, path))?.ino();
+    let early_clients = verify_listener_health(path, &listener, owned_inode)?;
+    Ok((listener, owned_inode, early_clients))
 }
 
 pub(crate) fn peer_uid(stream: &UnixStream) -> Option<u32> {
@@ -2252,13 +2326,7 @@ fn serve_connection(r: &Router, stream: UnixStream) {
 
 fn serve_socket(r: Arc<Router>, path: &str) -> Result<(), Fault> {
     let path = safe_socket_path(path)?;
-    let old = unsafe { libc::umask(0o077) };
-    let listener = UnixListener::bind(&path);
-    unsafe { libc::umask(old) };
-    let listener = listener.map_err(|e| Fault::os(&e, &path))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| Fault::os(&e, &path))?;
-    let owned_inode = fs::metadata(&path).map_err(|e| Fault::os(&e, &path))?.ino();
-    verify_listener_health(&path, &listener, owned_inode)?;
+    let (listener, owned_inode, early_clients) = bind_and_verify_listener(&path)?;
     let pid_file = write_daemon_pid_file(&path)?;
     let my_pid = std::process::id();
     let on_signal = Arc::clone(&r);
@@ -2278,6 +2346,10 @@ fn serve_socket(r: Arc<Router>, path: &str) -> Result<(), Fault> {
         }
     });
     eprintln!("Palette daemon listening on {}", path.display());
+    for stream in early_clients {
+        let r = Arc::clone(&r);
+        std::thread::spawn(move || serve_connection(&r, stream));
+    }
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -2738,18 +2810,23 @@ mod tests {
         assert!(!sock.exists(), "stale socket should be unlinked");
         assert!(!pid_file.exists(), "corrupt pid file should be unlinked");
 
-        // 3. Startup health self-check + PID file write pass on a freshly bound private socket.
-        let listener = UnixListener::bind(&sock).unwrap();
-        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
-        let inode = fs::metadata(&sock).unwrap().ino();
-        verify_listener_health(&sock, &listener, inode).unwrap();
+        // 3. Atomic staged bind + startup health self-check + PID file write.
+        let (listener, inode, early) = bind_and_verify_listener(&sock).unwrap();
+        assert!(early.is_empty());
+        assert_eq!(fs::metadata(&sock).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+        // No staging .init.* file left behind.
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".init."), "leftover staging socket: {name}");
+        }
         let written_pid = write_daemon_pid_file(&sock).unwrap();
         assert_eq!(written_pid, pid_file);
         assert_eq!(
             fs::read_to_string(&pid_file).unwrap().trim().parse::<u32>().unwrap(),
             std::process::id()
         );
-        // Listener remains healthy and accepting after self-check.
+        // Listener remains healthy and accepting after atomic rename + self-check.
         let _client = UnixStream::connect(&sock).unwrap();
         let (_server_conn, _) = listener.accept().unwrap();
 
