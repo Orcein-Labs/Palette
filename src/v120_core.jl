@@ -7,7 +7,7 @@
 #      - `preflight` (1-second dispatch & concreteness sanity check)
 #      - `sys_pulse` & `mem_guard` (/proc RSS/VmSwap + optional GPU VRAM)
 #      - `gate_receipt` (auto-stamped live verification receipt)
-#      - `lint(paths)` / `lint_summary(path_or_paths)` (stable NamedTuple)
+#      - `lint(paths)` (uniform NamedTuple via in-process no-Main loader)
 # ==============================================================================
 
 const _REVIVAL_SCHEMA_V1 = "palette.state.v1"
@@ -68,6 +68,13 @@ function _encode_state_value(val, depth::Int = 0)::Dict{String, Any}
         tname = get(_REVIVAL_SCALAR_TAGS, typeof(val), "BigInt")
         encoded = (tname == "Int128" || tname == "UInt128" || tname == "BigInt" || tname == "UInt64") ? string(val) : Int64(val)
         return Dict{String, Any}("kind" => "scalar", "type" => tname, "value" => encoded)
+    elseif val isa BigFloat
+        sval = isnan(val) ? "NaN" : (isinf(val) ? (signbit(val) ? "-Inf" : "Inf") : string(val))
+        return Dict{String, Any}(
+            "kind" => "bigfloat",
+            "precision" => Int(precision(val)),
+            "value" => sval,
+        )
     elseif val isa AbstractFloat
         tname = get(_REVIVAL_SCALAR_TAGS, typeof(val), "Float64")
         return Dict{String, Any}("kind" => "scalar", "type" => tname, "value" => _encode_float_val(val))
@@ -169,6 +176,16 @@ function _decode_state_value(obj::Dict{String, Any}, target_mod::Module, depth::
             return v isa AbstractString ? parse(T, v) : T(v)
         end
         throw(ArgumentError("cannot decode scalar type '$tname'"))
+    elseif kind == "bigfloat"
+        prec = Int(obj["precision"])
+        prec >= 2 || throw(ArgumentError("invalid BigFloat precision $prec"))
+        sval = String(obj["value"])
+        return setprecision(BigFloat, prec) do
+            sval == "NaN" && return BigFloat(NaN)
+            sval == "Inf" && return BigFloat(Inf)
+            sval == "-Inf" && return BigFloat(-Inf)
+            parse(BigFloat, sval)
+        end
     elseif kind == "rational"
         return _decode_state_value(obj["num"], target_mod, depth + 1) // _decode_state_value(obj["den"], target_mod, depth + 1)
     elseif kind == "complex"
@@ -197,27 +214,56 @@ function _decode_state_value(obj::Dict{String, Any}, target_mod::Module, depth::
         return Tuple(_decode_state_value(x, target_mod, depth + 1) for x in obj["values"])
     elseif kind == "struct"
         tname = Symbol(String(obj["type_name"]))
-        Base.invokelatest(isdefined, target_mod, tname) || throw(ArgumentError("struct type '$tname' not defined in target module"))
+        local_names = Base.invokelatest(Base.names, target_mod; all = true, imported = false)
+        (tname in local_names && Base.invokelatest(isdefined, target_mod, tname)) ||
+            throw(ArgumentError("struct type '$tname' not defined directly in target module"))
         T = Base.invokelatest(getfield, target_mod, tname)
-        (T isa DataType && isstructtype(T)) || throw(ArgumentError("'$tname' in target module is not a concrete struct type"))
+        (T isa DataType && isstructtype(T) && parentmodule(T) === target_mod) ||
+            throw(ArgumentError("'$tname' is not a concrete struct defined in target module"))
         vals = Any[_decode_state_value(x, target_mod, depth + 1) for x in obj["values"]]
         return Base.invokelatest(T, vals...)
     end
     throw(ArgumentError("unknown encoded value kind '$kind'"))
 end
 
+# Canonical sorted-key JSON serialization for hash-order-independent SHA-256 digests.
+function _write_canonical_json!(io::IOBuffer, val)
+    if val isa AbstractDict
+        write(io, '{')
+        ks = sort!(String[String(k) for k in keys(val)])
+        for (idx, k) in enumerate(ks)
+            idx > 1 && write(io, ',')
+            write(io, JSON.json(k))
+            write(io, ':')
+            _write_canonical_json!(io, val[k])
+        end
+        write(io, '}')
+    elseif val isa AbstractVector
+        write(io, '[')
+        for (idx, el) in enumerate(val)
+            idx > 1 && write(io, ',')
+            _write_canonical_json!(io, el)
+        end
+        write(io, ']')
+    else
+        write(io, JSON.json(val))
+    end
+    return nothing
+end
+
 function _binding_digest(name::AbstractString, encoded::AbstractDict)::String
-    payload = JSON.json(Dict{String, Any}("name" => String(name), "payload" => encoded))
-    return bytes2hex(sha256(payload))
+    io = IOBuffer()
+    _write_canonical_json!(io, Dict{String, Any}("name" => String(name), "payload" => encoded))
+    return bytes2hex(sha256(take!(io)))
 end
 
 """
     export_state(path=nothing; mod=get_kernel_state().eval_module, names=nothing)
 
 Export user bindings from `mod` into a versioned structural JSON bundle
-(`palette.state.v1`) with per-binding SHA-256 verification digests so workspaces
-can migrate cleanly across Julia minor/patch versions. If `path` is provided,
-writes atomically to `path`.
+(`palette.state.v1`) with per-binding canonical SHA-256 integrity digests so
+workspaces can migrate cleanly across Julia minor/patch versions. If `path` is
+provided, writes atomically to `path`.
 """
 function export_state(
     path::Union{Nothing, AbstractString} = nothing;
@@ -286,8 +332,10 @@ end
     revive_verified(bundle_or_path; mod=get_kernel_state().eval_module, overwrite=true, verify_digests=true)
 
 Restore bindings exported by `export_state` into `mod`, verifying each binding's
-SHA-256 digest before assignment. Returns exact `restored`, `skipped`, `failed`,
-and `digest_mismatch` vectors without ever silently restoring tampered data.
+canonical SHA-256 integrity digest before assignment. Returns exact `restored`,
+`skipped`, `failed`, and `digest_mismatch` vectors without ever silently restoring
+corrupted data. Struct restoration is restricted strictly to concrete structs
+defined directly in `mod`.
 """
 function revive_verified(
     bundle_or_path::Union{AbstractString, AbstractDict};
@@ -378,30 +426,101 @@ function _find_cargo_root(path::AbstractString)::Union{Nothing, String}
     return nothing
 end
 
-function _run_bounded_check(cmd::Cmd; timeout_s::Float64 = 5.0)
-    t0 = time_ns()
-    out_buf = IOBuffer()
-    err_buf = IOBuffer()
-    proc = try
-        run(pipeline(ignorestatus(cmd); stdout = out_buf, stderr = err_buf); wait = false)
-    catch err
-        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
-        return (ok = false, exit_code = -1, timed_out = false, output = sprint(showerror, err), elapsed_ms = round((time_ns() - t0) / 1.0e6; digits = 2))
-    end
-    deadline = time() + timeout_s
-    while process_running(proc) && time() < deadline
-        sleep(0.02)
-    end
-    timed_out = false
-    if process_running(proc)
-        timed_out = true
+function _kill_process_group(pgid::Cint, sig::Cint)
+    pgid <= 0 && return nothing
+    @static if Sys.isunix()
         try
-            kill(proc)
+            ccall(:kill, Cint, (Cint, Cint), -pgid, sig)
         catch err
             err isa InterruptException && rethrow()
         end
     end
-    wait(proc)
+    return nothing
+end
+
+function _drain_pipe_task(pipe_out::IO, buf::IOBuffer)::Task
+    return @async begin
+        try
+            while !eof(pipe_out)
+                chunk = readavailable(pipe_out)
+                isempty(chunk) ? break : write(buf, chunk)
+            end
+        catch err
+            err isa InterruptException && rethrow()
+        end
+    end
+end
+
+function _run_bounded_check(cmd::Cmd; timeout_s::Float64 = 5.0)
+    t0 = time_ns()
+    out_buf = IOBuffer()
+    err_buf = IOBuffer()
+    out_pipe = Pipe()
+    err_pipe = Pipe()
+    dcmd = Cmd(cmd; detach = true)
+    proc = try
+        run(pipeline(ignorestatus(dcmd); stdout = out_pipe, stderr = err_pipe); wait = false)
+    catch err
+        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+        try
+            close(out_pipe)
+            close(err_pipe)
+        catch cerr
+            cerr isa InterruptException && rethrow()
+        end
+        msg = sprint(showerror, err)
+        return (ok = false, exit_code = -1, timed_out = false, stdout = "", stderr = msg, output = msg, elapsed_ms = round((time_ns() - t0) / 1.0e6; digits = 2))
+    end
+    pgid = try
+        Cint(getpid(proc))
+    catch err
+        err isa InterruptException && rethrow()
+        Cint(0)
+    end
+    close(out_pipe.in)
+    close(err_pipe.in)
+    t_out = _drain_pipe_task(out_pipe.out, out_buf)
+    t_err = _drain_pipe_task(err_pipe.out, err_buf)
+
+    deadline = time() + timeout_s
+    while time() < deadline
+        if !process_running(proc) && istaskdone(t_out) && istaskdone(t_err)
+            break
+        end
+        sleep(0.01)
+    end
+
+    timed_out = process_running(proc) || !istaskdone(t_out) || !istaskdone(t_err)
+    if timed_out
+        _kill_process_group(pgid, Cint(15)) # SIGTERM whole group
+        grace_end = time() + 0.1
+        while (process_running(proc) || !istaskdone(t_out) || !istaskdone(t_err)) && time() < grace_end
+            sleep(0.01)
+        end
+        _kill_process_group(pgid, Cint(9)) # SIGKILL whole group
+        if process_running(proc)
+            try
+                kill(proc, Base.SIGKILL)
+            catch err
+                err isa InterruptException && rethrow()
+            end
+        end
+        try
+            close(out_pipe.out)
+            close(err_pipe.out)
+        catch err
+            err isa InterruptException && rethrow()
+        end
+        reap_end = time() + 0.2
+        while process_running(proc) && time() < reap_end
+            sleep(0.01)
+        end
+    else
+        wait(proc)
+        close(out_pipe.out)
+        close(err_pipe.out)
+    end
+
     elapsed_ms = round((time_ns() - t0) / 1.0e6; digits = 2)
     out_str = String(take!(out_buf))
     err_str = String(take!(err_buf))
@@ -410,13 +529,21 @@ function _run_bounded_check(cmd::Cmd; timeout_s::Float64 = 5.0)
     return (ok = (!timed_out && ec == 0), exit_code = ec, timed_out = timed_out, stdout = out_str, stderr = err_str, output = combined, elapsed_ms = elapsed_ms)
 end
 
+const _PY_NO_CACHE_COMPILE_SCRIPT = "import sys; p=sys.argv[1]; compile(open(p,'rb').read(), p, 'exec')"
+
 function _polyglot_check_file(ap::AbstractString; timeout_s::Float64 = 5.0)
+    if lowercase(strip(get(ENV, "PALETTE_POLYGLOT_CHECK", ""))) in ("0", "false", "no", "off")
+        return (tool = :none, skipped = true, ok = true, timed_out = false, summary = "", output = "", elapsed_ms = 0.0)
+    end
     lp = lowercase(String(ap))
     if endswith(lp, ".rs")
-        cargo_root = _find_cargo_root(ap)
+        use_cargo = lowercase(strip(get(ENV, "PALETTE_POLYGLOT_CARGO", ""))) in ("1", "true", "yes", "on")
+        cargo_root = use_cargo ? _find_cargo_root(ap) : nothing
         if cargo_root !== nothing && Sys.which("cargo") !== nothing
-            cmd = Cmd(`cargo check --message-format=short`; dir = cargo_root)
-            res = _run_bounded_check(cmd; timeout_s = timeout_s)
+            res = mktempdir() do d
+                cargo_cmd = addenv(Cmd(`cargo check --offline --frozen --message-format=short`; dir = cargo_root), "CARGO_TARGET_DIR" => d)
+                _run_bounded_check(cargo_cmd; timeout_s = timeout_s)
+            end
             first_ln = isempty(res.output) ? "" : first(split(res.output, '\n'))
             summ = res.ok ? "[cargo] $(basename(ap)): ok ($(res.elapsed_ms) ms)" :
                 (res.timed_out ? "[cargo] $(basename(ap)): timeout ($(res.elapsed_ms) ms)" :
@@ -454,7 +581,7 @@ function _polyglot_check_file(ap::AbstractString; timeout_s::Float64 = 5.0)
                  "[ruff] $(basename(ap)): fail — $(first(first_ln, 120)) ($(res.elapsed_ms) ms)")
             return (tool = :ruff, skipped = false, ok = res.ok, timed_out = res.timed_out, summary = summ, output = res.output, elapsed_ms = res.elapsed_ms)
         elseif Sys.which("python3") !== nothing
-            res = _run_bounded_check(`python3 -m py_compile $ap`; timeout_s = timeout_s)
+            res = _run_bounded_check(`python3 -I -B -c $_PY_NO_CACHE_COMPILE_SCRIPT $ap`; timeout_s = timeout_s)
             first_ln = isempty(res.output) ? "" : first(split(res.output, '\n'))
             summ = res.ok ? "[py] $(basename(ap)): ok ($(res.elapsed_ms) ms)" :
                 (res.timed_out ? "[py] $(basename(ap)): timeout ($(res.elapsed_ms) ms)" :
@@ -472,19 +599,24 @@ end
 const _TOML_NAME_RX = r"(?m)^\s*name\s*=\s*\"([^\"]+)\""
 const _TOML_UUID_RX = r"(?m)^\s*uuid\s*=\s*\"([^\"]+)\""
 
+@inline function _escape_toml_basic_string(s::AbstractString)::String
+    return replace(replace(String(s), "\\" => "\\\\"), "\"" => "\\\"")
+end
+
 """
-    sandbox_env(paths...; code=nothing, fn=nothing, timeout_s=120.0)
+    sandbox_env(paths...; code=nothing, fn=nothing, offline=true, timeout_s=120.0)
 
 Create an ephemeral temp-dir `Pkg` environment pointing at local package/worktree
 `paths` via `[deps]` + `[sources]` without mutating any repo's `Project.toml` or
-`Manifest.toml`. Supply either `fn(env_dir)` (runs in-process, restoring the prior
-active project in `finally`) or `code::AbstractString` (runs an isolated Julia
-subprocess against the temp env).
+`Manifest.toml`. Defaults to `offline=true` (`Pkg.offline(true)`) for fast offline
+resolution. Supply either `fn(env_dir)` (runs in-process, restoring `Base.ACTIVE_PROJECT[]`
+in `finally`) or `code::AbstractString` (runs an isolated Julia subprocess).
 """
 function sandbox_env(
     paths::AbstractString...;
     code::Union{Nothing, AbstractString} = nothing,
     fn::Union{Nothing, Function} = nothing,
+    offline::Bool = true,
     timeout_s::Real = 120.0,
 )
     (code === nothing && fn === nothing) && throw(ArgumentError("sandbox_env requires either `code=...` or `fn=...`"))
@@ -505,7 +637,7 @@ function sandbox_env(
         uu = String(mu.captures[1])
         push!(pkg_names, nm)
         push!(dep_lines, "$(nm) = \"$(uu)\"")
-        escaped_ap = replace(ap, "\\" => "\\\\")
+        escaped_ap = _escape_toml_basic_string(ap)
         push!(src_lines, "$(nm) = {path = \"$(escaped_ap)\"}")
     end
 
@@ -520,20 +652,23 @@ function sandbox_env(
     return mktempdir() do tmp_dir
         write(joinpath(tmp_dir, "Project.toml"), toml_str)
         if fn !== nothing
-            prev_proj = Base.active_project()
+            pkg_mod = Base.require(Base.PkgId(Base.UUID("44cfe95a-1eb2-52ea-b672-e2afdf69b78f"), "Pkg"))
+            prev_proj = Base.ACTIVE_PROJECT[]
+            prev_off = Base.invokelatest(getindex, Base.invokelatest(getproperty, pkg_mod, :OFFLINE_MODE))
             try
-                Pkg.activate(tmp_dir; io = devnull)
-                Pkg.resolve(; io = devnull)
+                Base.invokelatest(getproperty(pkg_mod, :offline), offline)
+                Base.invokelatest(getproperty(pkg_mod, :activate), tmp_dir; io = devnull)
+                Base.invokelatest(getproperty(pkg_mod, :resolve); io = devnull)
                 val = fn(tmp_dir)
                 return (ok = true, packages = pkg_names, value = val)
             finally
-                if prev_proj !== nothing
-                    Pkg.activate(prev_proj; io = devnull)
-                end
+                Base.invokelatest(getproperty(pkg_mod, :offline), prev_off)
+                Base.ACTIVE_PROJECT[] = prev_proj
             end
         else
             julia_bin = joinpath(Sys.BINDIR, "julia")
-            bootstrap = "using Pkg; Pkg.resolve(; io=devnull); " * String(code)
+            off_stmt = offline ? "Pkg.offline(true); " : ""
+            bootstrap = "using Pkg; $(off_stmt)Pkg.resolve(; io=devnull); " * String(code)
             cmd = `$julia_bin --project=$tmp_dir --startup-file=no -e $bootstrap`
             res = _run_bounded_check(cmd; timeout_s = Float64(timeout_s))
             return (
@@ -555,8 +690,8 @@ end
     preflight(f::Function, args...)
 
 1-second dispatch & concreteness preflight check (`hasmethod` + `which` + `code_typed`).
-Catches `MethodError` on `SubArray` views or abstract return types in milliseconds
-before launching long runs.
+Catches `MethodError` on `SubArray` views, `Union{}` always-throwing methods, or
+abstract return types in milliseconds before launching long runs.
 """
 function preflight(f::Function, argtypes::Type{<:Tuple})
     has_m = hasmethod(f, argtypes)
@@ -571,6 +706,7 @@ function preflight(f::Function, argtypes::Type{<:Tuple})
             is_concrete = false,
             has_any = false,
             has_union = false,
+            note = "no matching method",
         )
     end
     m = which(f, argtypes)
@@ -581,11 +717,12 @@ function preflight(f::Function, argtypes::Type{<:Tuple})
         Any[]
     end
     rt = isempty(ct) ? Any : ct[1][2]
-    is_conc = isconcretetype(rt) || rt === Nothing || rt === Union{}
+    never_returns = (rt === Union{})
+    is_conc = isconcretetype(rt) || rt === Nothing
     has_any = (rt === Any)
     has_union = (rt isa Union)
     return (
-        ok = true,
+        ok = !never_returns,
         has_method = true,
         method = string(m),
         file = String(m.file),
@@ -594,6 +731,7 @@ function preflight(f::Function, argtypes::Type{<:Tuple})
         is_concrete = is_conc,
         has_any = has_any,
         has_union = has_union,
+        note = never_returns ? "function never returns (return_type === Union{})" : "",
     )
 end
 
@@ -687,8 +825,8 @@ end
 """
     mem_guard(; max_rss_gib=14.0, max_vram_gib=6.5, require_zero_swap=false, query_gpu=false, throw_on_fail=false)
 
-Enforce host RSS, physical/process swap, and optional GPU VRAM ceilings.
-Returns `(ok::Bool, violations::Vector{String}, pulse::NamedTuple)`.
+Enforce process RSS (`VmRSS`), process swap (`VmSwap` when `require_zero_swap=true`),
+and optional GPU VRAM ceilings. Returns `(ok::Bool, violations::Vector{String}, pulse::NamedTuple)`.
 """
 function mem_guard(;
     max_rss_gib::Real = 14.0,
@@ -704,8 +842,8 @@ function mem_guard(;
     if p.rss_mib > max_rss_mib
         push!(violations, "RSS $(p.rss_mib) MiB exceeds max_rss_gib=$(max_rss_gib) ($(max_rss_mib) MiB)")
     end
-    if require_zero_swap && p.physical_swap_mib > 0.0
-        push!(violations, "physical_swap_mib=$(p.physical_swap_mib) MiB > 0")
+    if require_zero_swap && p.swap_mib > 0.0
+        push!(violations, "process swap_mib=$(p.swap_mib) MiB > 0")
     end
     if p.vram_used_mib !== nothing && p.vram_used_mib > max_vram_mib
         push!(violations, "VRAM $(p.vram_used_mib) MiB exceeds max_vram_gib=$(max_vram_gib) ($(max_vram_mib) MiB)")
@@ -720,22 +858,25 @@ end
 function _git_meta(root::AbstractString)
     ar = abspath(expanduser(String(root)))
     if !isdir(ar) || Sys.which("git") === nothing
-        return (head = "", branch = "", dirty = false)
+        return (head = "", branch = "", dirty = nothing)
     end
     h = _run_bounded_check(`git -C $ar rev-parse --short HEAD`; timeout_s = 2.0)
+    head_s = h.ok ? strip(h.stdout) : ""
+    isempty(head_s) && return (head = "", branch = "", dirty = nothing)
     b = _run_bounded_check(`git -C $ar rev-parse --abbrev-ref HEAD`; timeout_s = 2.0)
     s = _run_bounded_check(`git -C $ar status --porcelain`; timeout_s = 2.0)
     return (
-        head = h.ok ? strip(h.output) : "",
-        branch = b.ok ? strip(b.output) : "",
-        dirty = s.ok ? !isempty(strip(s.output)) : false,
+        head = head_s,
+        branch = b.ok ? strip(b.stdout) : "",
+        dirty = s.ok ? !isempty(strip(s.stdout)) : nothing,
     )
 end
 
 """
     gate_receipt(; tests=nothing, lint=nothing, paths=String[], root=default_codegraph_root())
 
-Auto-stamped verification receipt carrying live `VERSION`, `git` HEAD/branch/dirty,
+Auto-stamped verification receipt carrying live `VERSION`, `git` HEAD/branch/dirty
+(`git_dirty === nothing` when `root` is not a git repo or `git status` fails),
 `rss_mib`, `hwm_mib`, `swap_mib`, `tests`, `lint`, and per-file SHA-256 digests.
 """
 function gate_receipt(;
@@ -773,12 +914,13 @@ end
     lint(paths::AbstractVector{<:AbstractString}) -> NamedTuple
     Api.lint(paths::AbstractVector{<:AbstractString}) -> NamedTuple
 
-Run `NeuralLSP` over a list of files or directories via the isolated loader,
-returning a uniform NamedTuple `(ok, errors, warnings, hints, items)`.
+Run `NeuralLSP` over a list of files or directories via the in-process no-`Main`
+loader (`_try_load_neurallsp_no_main!`), returning a uniform NamedTuple
+`(ok, errors, warnings, hints, items, note)`.
 """
 function lint(paths::AbstractVector{<:AbstractString})
     isempty(paths) && throw(ArgumentError("lint paths must not be empty"))
-    _try_load_neurallsp_isolated!() || return (ok = false, errors = 0, warnings = 0, hints = 0, items = Any[], note = _NEURALLSP_MISSING_MSG)
+    _try_load_neurallsp_no_main!() || return (ok = false, errors = 0, warnings = 0, hints = 0, items = Any[], note = _NEURALLSP_MISSING_MSG)
     items = Any[]
     for raw_p in paths
         p = abspath(expanduser(String(raw_p)))
@@ -797,5 +939,5 @@ function lint(paths::AbstractVector{<:AbstractString})
     e = count(d -> getproperty(d, :severity) === :error, items)
     w = count(d -> getproperty(d, :severity) === :warning, items)
     h = count(d -> getproperty(d, :severity) === :hint, items)
-    return (ok = (e == 0 && w == 0), errors = e, warnings = w, hints = h, items = items)
+    return (ok = (e == 0 && w == 0), errors = e, warnings = w, hints = h, items = items, note = "")
 end

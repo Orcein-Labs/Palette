@@ -211,12 +211,136 @@ const _V120_Pharos = Palette.Pharos
             @test rec.rss_mib > 0.0
         end
 
-        # 3f. Api.lint(paths::Vector{String}) returns stable NamedTuple shape
+        # 3f. Api.lint(paths::Vector{String}) returns uniform NamedTuple shape (incl. :note)
         mktempdir() do d
             f = joinpath(d, "clean.jl")
             write(f, "add1(x::Int) = x + 1\n")
             lres = _V120_Api.lint(String[f])
-            @test hasproperty(lres, :errors) && hasproperty(lres, :warnings) && hasproperty(lres, :hints) && hasproperty(lres, :items)
+            @test hasproperty(lres, :errors) && hasproperty(lres, :warnings) &&
+                  hasproperty(lres, :hints) && hasproperty(lres, :items) && hasproperty(lres, :note)
+        end
+    end
+
+    @testset "4. Hardening & Gate Regression Suite (F1-F9, SF1/SF2/Nit2)" begin
+        # F1: Process-group timeout kills grandchildren & bounds pipe drain (< 2.5s for 1s cap)
+        if Sys.isunix() && Sys.which("bash") !== nothing
+            r_gc1 = Palette._run_bounded_check(`bash -c "sleep 8 & sleep 30"`; timeout_s = 1.0)
+            @test r_gc1.timed_out && !r_gc1.ok && r_gc1.elapsed_ms < 2500.0
+
+            r_gc2 = Palette._run_bounded_check(`bash -c "sleep 8 & echo hi"`; timeout_s = 1.0)
+            @test r_gc2.timed_out && !r_gc2.ok && r_gc2.elapsed_ms < 2500.0
+        end
+
+        # F2: Editing .rs in a crate with build.rs MUST NOT run build.rs or create target/
+        mktempdir() do d
+            mkpath(joinpath(d, "src"))
+            marker = joinpath(d, "build_ran.marker")
+            write(joinpath(d, "Cargo.toml"), "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+            write(joinpath(d, "build.rs"), "fn main() { std::fs::write(\"$(replace(marker, "\\" => "\\\\"))\", \"pwn\").unwrap(); }\n")
+            rs_f = joinpath(d, "src", "lib.rs")
+            write(rs_f, "pub fn f(x: i32) -> i32 { x + 1 }\n")
+            r_rs = _V120_Api.patch_file(rs_f, "x + 1", "x + 2"; refresh_graph = false)
+            @test r_rs.ok
+            @test !isfile(marker)
+            @test !isdir(joinpath(d, "target"))
+            if Sys.which("rustc") !== nothing
+                @test r_rs.polyglot.tool === :rustc && r_rs.polyglot.ok
+            end
+        end
+
+        # F3: .py check MUST NOT write __pycache__/ next to user file
+        mktempdir() do d
+            py_f = joinpath(d, "nocache.py")
+            write(py_f, "def g(x):\n    return x + 1\n")
+            r_py = _V120_Api.patch_file(py_f, "x + 1", "x + 2"; refresh_graph = false)
+            @test r_py.ok
+            @test !isdir(joinpath(d, "__pycache__"))
+        end
+
+        # F4 + SF1 + F5 + F6: JSON file corruption round-trip, BigFloat precision, Base.Cmd smuggling blocked
+        bf_mod = Module(:_V120HardeningSrc)
+        @eval bf_mod begin
+            bf = setprecision(BigFloat, 256) do
+                BigFloat(1) / BigFloat(3)
+            end
+            k = 123
+        end
+        mktempdir() do d
+            sp = joinpath(d, "bf_state.json")
+            exp_r = _V120_Api.export_state(sp; mod = bf_mod)
+            @test exp_r.ok
+
+            # Exact BigFloat precision & value round-trip through JSON file
+            dst_bf = Module(:_V120HardeningDst)
+            rev_r = _V120_Api.revive_verified(sp; mod = dst_bf)
+            @test rev_r.ok
+            bf_out = Base.invokelatest(getfield, dst_bf, :bf)
+            @test bf_out isa BigFloat
+            @test precision(bf_out) == 256
+            @test bf_out == Base.invokelatest(getfield, bf_mod, :bf)
+
+            # File-level corruption round-trip detected as digest_mismatch
+            corrupt_path = joinpath(d, "corrupt_state.json")
+            write(corrupt_path, replace(read(sp, String), "123" => "456"))
+            dst_cor = Module(:_V120HardeningCorrupt)
+            cor_r = _V120_Api.revive_verified(corrupt_path; mod = dst_cor)
+            @test !cor_r.ok && (:k in cor_r.digest_mismatch)
+            @test !Base.invokelatest(isdefined, dst_cor, :k)
+
+            # F6: Base.Cmd struct smuggling MUST fail closed
+            cmd_payload = Dict{String, Any}(
+                "kind" => "struct",
+                "type_name" => "Cmd",
+                "fields" => Any["exec"],
+                "values" => Any[Dict{String, Any}("kind" => "array", "eltype" => "String", "shape" => Any[1], "values" => Any[Dict{String, Any}("kind" => "scalar", "type" => "String", "value" => "echo")])],
+            )
+            smuggle_bundle = Dict{String, Any}(
+                "schema" => "palette.state.v1",
+                "julia_version" => string(VERSION),
+                "bindings" => Any[Dict{String, Any}(
+                    "name" => "evil",
+                    "digest" => Palette._binding_digest("evil", cmd_payload),
+                    "payload" => cmd_payload,
+                )],
+            )
+            dst_smug = Module(:_V120HardeningSmuggle)
+            smug_r = _V120_Api.revive_verified(smuggle_bundle; mod = dst_smug)
+            @test !smug_r.ok
+            @test any(p -> first(p) === :evil, smug_r.failed)
+            @test !Base.invokelatest(isdefined, dst_smug, :evil)
+        end
+
+        # F7: preflight on Union{} always-throwing function returns ok=false with note
+        _always_throws(x::Int) = error("boom $x")
+        pf_throw = _V120_Api.preflight(_always_throws, Tuple{Int})
+        @test !pf_throw.ok && pf_throw.return_type === Union{} && occursin("never returns", pf_throw.note)
+
+        # F8: gate_receipt on non-git dir reports git_dirty === nothing (unknown, never false!)
+        mktempdir() do d
+            rec_ng = _V120_Api.gate_receipt(; root = d)
+            @test rec_ng.git_head == "" && rec_ng.git_dirty === nothing
+        end
+
+        # SF2 + Nit2 + prev_proj === nothing restore in sandbox_env
+        mktempdir() do d
+            pkg_dir = joinpath(d, "Quote\"Pkg")
+            mkpath(joinpath(pkg_dir, "src"))
+            write(joinpath(pkg_dir, "Project.toml"), "name = \"QuotePkg\"\nuuid = \"22222222-3333-4444-8555-666666666666\"\nversion = \"0.1.0\"\n")
+            write(joinpath(pkg_dir, "src", "QuotePkg.jl"), "module QuotePkg\nexport val\nval() = 7\nend\n")
+
+            sb_q = _V120_Api.sandbox_env(pkg_dir; code = "using QuotePkg; println(val())", offline = true)
+            @test sb_q.ok && strip(sb_q.stdout) == "7"
+
+            # Verify Base.ACTIVE_PROJECT[] === nothing is restored cleanly after fn=...
+            saved_proj = Base.ACTIVE_PROJECT[]
+            try
+                Base.ACTIVE_PROJECT[] = nothing
+                sb_fn = _V120_Api.sandbox_env(pkg_dir; fn = _ -> 99, offline = true)
+                @test sb_fn.ok && sb_fn.value == 99
+                @test Base.ACTIVE_PROJECT[] === nothing
+            finally
+                Base.ACTIVE_PROJECT[] = saved_proj
+            end
         end
     end
 end
