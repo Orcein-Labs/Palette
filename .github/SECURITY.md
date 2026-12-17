@@ -14,5 +14,5 @@ Use the supervised Linux host for OS-isolated execution; the plain Julia API
 is not a sandbox. Keep snapshot state and transport credentials outside worker
 workspaces. Grant host write capabilities explicitly. Caller-chosen workspace
 routing keys are not authenticated identities. See
-[runtime authority](runtime/docs/authority.md) and
-[workspace contracts](runtime/docs/workspaces.md).
+[runtime authority](../runtime/docs/authority.md) and
+[workspace contracts](../runtime/docs/workspaces.md).

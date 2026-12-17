@@ -2,6 +2,7 @@
 
 Runtime and operator documentation lives in [`runtime/docs/`](../runtime/docs/).
 
+- [Field report (v1.2.0)](FIELD_REPORT.md): measured receipts from continuous multi-agent workloads (hot-RAM neural forensics, `1,665`-file C/CUDA indexing, `3.5 ms` inline co-compiler feedback, `200k`-input differential oracle fuzzing, and `Julia 1.12.6` / `1.13.5` parity).
 - [Operator briefing](brain-blast.md): optional model context on working in a persistent Julia world. Release bundles ship it as `BRAIN_BLAST.md`.
 
 ## Research

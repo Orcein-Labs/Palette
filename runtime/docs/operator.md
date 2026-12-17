@@ -26,6 +26,36 @@ For a complex script, send a tool payload and call `bash(PAYLOAD)`; payload is
 verbatim text for this call only. Standard Julia `run` and `read` also work within
 the session's authority envelope.
 
+| Shell door | `$` meaning | Use when |
+| --- | --- | --- |
+| `sh"cmd"` | Raw text, bash owns `$` | Shell-native commands, bash arithmetic |
+| `bash("cmd $var")` | `$var` is Julia interpolation | Splicing kernel bindings into a command |
+| `bash(PAYLOAD)` | Payload text goes to bash verbatim | Quoting, `$`, backticks, or user text |
+
+Top-level statements in a call see methods defined earlier in the same call. Inside
+a function body or `let` block, newly `eval`/`include`-defined methods need
+`Base.invokelatest(f, args...)` until the block returns. Redefining a struct with a
+new layout creates a new type, and Palette reports which existing values and methods
+still reference the old one.
+
+Revival labels are `restored`, `rebuilt`, `stale`, `lost`, and `uncertain`. Tasks,
+IO handles, raw pointers, and values from superseded struct layouts do not revive;
+files are the durable tier, and capability grants expire with the kernel generation.
+
+## Verification & sharded runs
+
+```sh
+julia --project=. -e 'using Pkg; Pkg.test()'
+julia --project=. scripts/run_sharded_tests.jl 2
+cargo test --manifest-path runtime/host/Cargo.toml --locked
+node runtime/scripts/check-test-policy.mjs
+cargo xtask verify --project-dir /absolute/path/to/test-env
+```
+
+`--shard I/N` splits the Linux process conformance gates across shards using recorded
+timings (`runtime/security/test-case-seconds.json`). The package manifest declares
+Julia 1.10+; CI and supervised runs target Julia 1.12 and Julia 1.13.5.
+
 ## Call costs
 
 `Palette.costs(call)` reports `execution_seconds` and `compile_seconds`, the part
