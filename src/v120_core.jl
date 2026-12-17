@@ -531,7 +531,7 @@ end
 
 const _PY_NO_CACHE_COMPILE_SCRIPT = "import sys; p=sys.argv[1]; compile(open(p,'rb').read(), p, 'exec')"
 
-function _polyglot_check_file(ap::AbstractString; timeout_s::Float64 = 5.0)
+function _polyglot_check_file(ap::AbstractString; timeout_s::Float64 = 10.0)
     if lowercase(strip(get(ENV, "PALETTE_POLYGLOT_CHECK", ""))) in ("0", "false", "no", "off")
         return (tool = :none, skipped = true, ok = true, timed_out = false, summary = "", output = "", elapsed_ms = 0.0)
     end
