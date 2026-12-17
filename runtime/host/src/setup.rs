@@ -702,7 +702,7 @@ pub fn main(argv: &[String]) -> Result<i32, String> {
     let host_commands = selected_file("host-commands", "host-commands.json").map(|p| util::resolve(&p)).filter(|p| p.is_file());
     let read_roots_file = selected_file("read-roots", "read-roots").map(|p| util::resolve(&p));
     let read_roots = match read_roots_file.as_ref().filter(|p| p.is_file()) {
-        Some(p) => read_roots_list(&p)?,
+        Some(p) => read_roots_list(p)?,
         None => Vec::new(),
     };
     let julia = util::which("julia").ok_or_else(|| "missing prerequisite on PATH: julia".to_string())?;

@@ -132,7 +132,7 @@ impl ConfigSnapshot {
             "PALETTE_OPERATOR_CEILING_JSON" => None,
             _ => var(key),
         };
-        let ceiling = provisioning::with_teamlab(provisioning::operator_ceiling(&config_var).map_err(Fault::value)?, &config_var)
+        let ceiling = provisioning::with_teamlab(provisioning::operator_ceiling(config_var).map_err(Fault::value)?, config_var)
             .map_err(Fault::value)?;
         let command_parents = provisioning::command_parents(&ceiling).map_err(Fault::value)?;
         let default_mode = var("PALETTE_MODE").unwrap_or_else(|| "operator".into());
@@ -447,11 +447,11 @@ impl Router {
         let idle = env("PALETTE_WORKSPACE_IDLE_SECONDS").unwrap_or_else(|| "900".into());
         let idle: f64 = idle.trim().parse().map_err(|_| Fault::value(format!(
             "could not convert string to float: {}", util::py_repr(&Value::String(idle.clone())))))?;
-        let limits = transport::turn_limits(&env).map_err(Fault::value)?;
+        let limits = transport::turn_limits(env).map_err(Fault::value)?;
         if idle <= 0.0 {
             return Err(Fault::value("Workspace limits must be positive"));
         }
-        let config = Arc::new(ConfigSnapshot::load(1, &env)?);
+        let config = Arc::new(ConfigSnapshot::load(1, env)?);
         disjoint(&[&base], &[&repo, &root, &legacy, &legacy_receipts, &scratch_root(&root)], NONE)?;
         disjoint(&[&root, &legacy, &legacy_receipts], &[&repo], NONE)?;
         disjoint(&[&legacy, &legacy_receipts], &[&root], NONE)?;
@@ -471,7 +471,7 @@ impl Router {
             reload_lock: Mutex::new(()),
         };
         let config = router.config_snapshot();
-        router.project_roots = router.configured_project_roots(&config, &env)?;
+        router.project_roots = router.configured_project_roots(&config, env)?;
         router.tools = tools(limits);
         Ok(router)
     }
@@ -943,7 +943,7 @@ impl Router {
             return Err(Fault::value("retain_state is only valid when closing a workspace"));
         }
         let attach_explicit = args.get("attach").is_some_and(patch::truthy);
-        let attach = args.get("attach").map_or(true, patch::truthy);
+        let attach = args.get("attach").is_none_or(patch::truthy);
         if action == "create" {
             let scope = args.get("scope").and_then(Value::as_str).unwrap_or("thread").to_string();
             if scope == "thread" && !has_context {
@@ -1525,7 +1525,7 @@ impl Worker {
         // The builtin generation's adapter is this binary; another
         // generation's is its own host.
         let launcher = if generation.id == "builtin" { PathBuf::from(child::current_exe()) } else { generation_host.clone() };
-        let mut protected = r.workspace_protected_paths(&config)?;
+        let mut protected = r.workspace_protected_paths(config)?;
         protected.extend([generation_repo.clone(), generation_host.clone(), util::resolve(&launcher)]);
         if workspace == r.base {
             protected.retain(|p| *p != r.base);
@@ -2060,7 +2060,7 @@ fn safe_socket_path(path: &str) -> Result<PathBuf, Fault> {
     for (index, st) in directories.iter().enumerate() {
         let mode = st.permissions().mode();
         if mode & 0o022 != 0 {
-            if mode & libc::S_ISVTX as u32 == 0 || index + 1 == directories.len() {
+            if mode & libc::S_ISVTX == 0 || index + 1 == directories.len() {
                 return Err(Fault::permission("Palette socket path has a writable non-sticky ancestor"));
             }
             let child = &directories[index + 1];
@@ -2075,7 +2075,10 @@ fn safe_socket_path(path: &str) -> Result<PathBuf, Fault> {
         return Err(Fault::permission("Palette socket parent must be owned by this user with private permissions"));
     }
     let st = match lstat(&path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let _ = recover_stale_pid_file(&path)?;
+            return Ok(path);
+        }
         r => r.map_err(|e| Fault::os(&e, &path))?,
     };
     use std::os::unix::fs::FileTypeExt;
@@ -2089,8 +2092,129 @@ fn safe_socket_path(path: &str) -> Result<PathBuf, Fault> {
     if UnixStream::connect(&path).is_ok() {
         return Err(Fault::new("RuntimeError", "Palette daemon socket is already accepting connections"));
     }
+    eprintln!("palette-host: recovering stale daemon socket at {}", path.display());
     fs::remove_file(&path).map_err(|e| Fault::os(&e, &path))?;
+    let _ = recover_stale_pid_file(&path)?;
     Ok(path)
+}
+
+fn daemon_pid_path(sock: &Path) -> PathBuf {
+    let mut os = sock.as_os_str().to_os_string();
+    os.push(".pid");
+    PathBuf::from(os)
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if !alive {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(rparen) = stat.rfind(')') {
+            if stat[rparen + 1..].trim_start().starts_with('Z') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn recover_stale_pid_file(sock: &Path) -> Result<bool, Fault> {
+    let pid_path = daemon_pid_path(sock);
+    let st = match lstat(&pid_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        r => r.map_err(|e| Fault::os(&e, &pid_path))?,
+    };
+    if !st.file_type().is_file() {
+        return Err(Fault::value("Palette daemon pid path exists and is not a regular file"));
+    }
+    if st.uid() != uid() {
+        return Err(Fault::permission("Palette daemon pid file is owned by another user"));
+    }
+    let text = fs::read_to_string(&pid_path).unwrap_or_default();
+    let parsed = text.trim().parse::<u32>().ok();
+    if let Some(pid) = parsed {
+        if pid_is_alive(pid) {
+            return Ok(false);
+        }
+        eprintln!(
+            "palette-host: removing stale daemon pid file {} (dead pid {pid})",
+            pid_path.display()
+        );
+    } else {
+        eprintln!(
+            "palette-host: removing corrupt daemon pid file {}",
+            pid_path.display()
+        );
+    }
+    fs::remove_file(&pid_path).map_err(|e| Fault::os(&e, &pid_path))?;
+    Ok(true)
+}
+
+fn write_daemon_pid_file(sock: &Path) -> Result<PathBuf, Fault> {
+    let pid_path = daemon_pid_path(sock);
+    let pid = std::process::id();
+    let tmp_path = pid_path.with_extension(format!("pid.tmp.{pid}"));
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| Fault::os(&e, &tmp_path))?;
+        writeln!(f, "{pid}").map_err(|e| Fault::os(&e, &tmp_path))?;
+        f.sync_all().map_err(|e| Fault::os(&e, &tmp_path))?;
+    }
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| Fault::os(&e, &tmp_path))?;
+    fs::rename(&tmp_path, &pid_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        Fault::os(&e, &pid_path)
+    })?;
+    Ok(pid_path)
+}
+
+fn verify_listener_health(sock: &Path, listener: &UnixListener, owned_inode: u64) -> Result<(), Fault> {
+    use std::os::unix::fs::FileTypeExt;
+    let st = lstat(sock).map_err(|e| Fault::os(&e, sock))?;
+    if !st.file_type().is_socket() || st.ino() != owned_inode {
+        return Err(Fault::new("RuntimeError", "Palette daemon socket changed during startup health check"));
+    }
+    if st.uid() != uid() || st.permissions().mode() & 0o077 != 0 {
+        return Err(Fault::permission("Palette daemon socket permissions are not private"));
+    }
+    listener.set_nonblocking(true).map_err(|e| Fault::os(&e, sock))?;
+    let probe_res = (|| -> Result<(), Fault> {
+        let probe = UnixStream::connect(sock).map_err(|e| Fault::os(&e, sock))?;
+        let mut accepted = None;
+        for _ in 0..20 {
+            match listener.accept() {
+                Ok((conn, _)) => {
+                    accepted = Some(conn);
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(Fault::os(&e, sock)),
+            }
+        }
+        drop(probe);
+        if accepted.is_none() {
+            return Err(Fault::new("RuntimeError", "Palette daemon socket failed startup accept self-check"));
+        }
+        Ok(())
+    })();
+    let restore = listener.set_nonblocking(false).map_err(|e| Fault::os(&e, sock));
+    probe_res?;
+    restore
 }
 
 pub(crate) fn peer_uid(stream: &UnixStream) -> Option<u32> {
@@ -2134,6 +2258,9 @@ fn serve_socket(r: Arc<Router>, path: &str) -> Result<(), Fault> {
     let listener = listener.map_err(|e| Fault::os(&e, &path))?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| Fault::os(&e, &path))?;
     let owned_inode = fs::metadata(&path).map_err(|e| Fault::os(&e, &path))?.ino();
+    verify_listener_health(&path, &listener, owned_inode)?;
+    let pid_file = write_daemon_pid_file(&path)?;
+    let my_pid = std::process::id();
     let on_signal = Arc::clone(&r);
     let socket = path.clone();
     child::exit_on_signal(move || {
@@ -2141,6 +2268,13 @@ fn serve_socket(r: Arc<Router>, path: &str) -> Result<(), Fault> {
         use std::os::unix::fs::FileTypeExt;
         if lstat(&socket).is_ok_and(|st| st.file_type().is_socket() && st.ino() == owned_inode) {
             let _ = fs::remove_file(&socket);
+        }
+        if fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            == Some(my_pid)
+        {
+            let _ = fs::remove_file(&pid_file);
         }
     });
     eprintln!("Palette daemon listening on {}", path.display());
@@ -2455,12 +2589,12 @@ mod tests {
             "PALETTE_MODE" => Some("sandbox".into()),
             _ => None,
         };
-        let original = Arc::new(ConfigSnapshot::load(1, &vars).unwrap());
-        r.project_roots = r.configured_project_roots(&original, &vars).unwrap();
+        let original = Arc::new(ConfigSnapshot::load(1, vars).unwrap());
+        r.project_roots = r.configured_project_roots(&original, vars).unwrap();
         *write_lock(&r.config) = original;
 
         fs::write(&roots_file, format!("{}\n", project_root.display())).unwrap();
-        let rejected = r.reload_config_with(&vars);
+        let rejected = r.reload_config_with(vars);
         assert_eq!(rejected["success"], false, "read roots cannot overlap a sandbox workspace root");
         assert_eq!(r.config_snapshot().revision, 1, "failed layout validation is atomic");
         fs::remove_dir_all(config_home).unwrap();
@@ -2483,7 +2617,7 @@ mod tests {
             "PALETTE_MODE" => Some("operator".into()),
             _ => None,
         };
-        let original = Arc::new(ConfigSnapshot::load(1, &vars).unwrap());
+        let original = Arc::new(ConfigSnapshot::load(1, vars).unwrap());
         *write_lock(&r.config) = original.clone();
         let entry = r.workspace_control(json!({"action": "create", "workspace_id": "patch-world", "scope": "open"})
             .as_object().unwrap()).unwrap();
@@ -2498,7 +2632,7 @@ mod tests {
         assert!(!first.protected_paths.contains(&util::resolve(&new_command)));
 
         fs::write(&commands_file, json!({"new": command(&new_command)}).to_string()).unwrap();
-        assert_eq!(r.reload_config_with(&vars)["success"], true);
+        assert_eq!(r.reload_config_with(vars)["success"], true);
         let after = session.patch_broker().unwrap();
         assert!(after.protected_paths.contains(&util::resolve(&new_command)), "new command path was not protected after reload");
         assert!(after.protected_paths.contains(&util::resolve(&old_command)), "live adapter's captured command path lost protection");
@@ -2573,6 +2707,52 @@ mod tests {
         }
         assert_eq!(stale.unwrap(), live);
         assert!(!live.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_socket_and_pid_file_recovery_and_health_check() {
+        let dir = util::mkdtemp("palette-router-stale-").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("daemon.sock");
+        let pid_file = daemon_pid_path(&sock);
+
+        // 1. Orphaned stale PID file (dead pid) with no socket is cleaned up.
+        fs::write(&pid_file, "99999999\n").unwrap();
+        assert_eq!(safe_socket_path(sock.to_str().unwrap()).unwrap(), sock);
+        assert!(!pid_file.exists(), "stale pid file should be removed");
+
+        // 2. Corrupt PID file + stale socket after unclean kill are both cleaned up.
+        let l = UnixListener::bind(&sock).unwrap();
+        drop(l);
+        fs::write(&pid_file, "not-a-pid\n").unwrap();
+        let mut recovered = safe_socket_path(sock.to_str().unwrap());
+        for _ in 0..50 {
+            if recovered.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            recovered = safe_socket_path(sock.to_str().unwrap());
+        }
+        assert_eq!(recovered.unwrap(), sock);
+        assert!(!sock.exists(), "stale socket should be unlinked");
+        assert!(!pid_file.exists(), "corrupt pid file should be unlinked");
+
+        // 3. Startup health self-check + PID file write pass on a freshly bound private socket.
+        let listener = UnixListener::bind(&sock).unwrap();
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = fs::metadata(&sock).unwrap().ino();
+        verify_listener_health(&sock, &listener, inode).unwrap();
+        let written_pid = write_daemon_pid_file(&sock).unwrap();
+        assert_eq!(written_pid, pid_file);
+        assert_eq!(
+            fs::read_to_string(&pid_file).unwrap().trim().parse::<u32>().unwrap(),
+            std::process::id()
+        );
+        // Listener remains healthy and accepting after self-check.
+        let _client = UnixStream::connect(&sock).unwrap();
+        let (_server_conn, _) = listener.accept().unwrap();
+
         fs::remove_dir_all(dir).unwrap();
     }
 

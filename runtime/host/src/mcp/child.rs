@@ -56,6 +56,7 @@ pub(crate) fn emit_with_buf(frame: &Value, buf: &mut Vec<u8>) {
     let _ = out.flush();
 }
 
+#[allow(dead_code)]
 pub(crate) fn emit(frame: &Value) {
     let mut buf = Vec::with_capacity(512);
     emit_with_buf(frame, &mut buf);
@@ -764,7 +765,7 @@ impl Adapter {
     }
 
     fn prepare_session(&mut self) -> Result<Value, Fault> {
-        eprintln!("{}", r#"{"phase": "preparation", "state": "preparing"}"#);
+        eprintln!("{{\"phase\": \"preparation\", \"state\": \"preparing\"}}");
         let started = Instant::now();
         let record = preparation::prepare(Path::new(&self.repo), Path::new(&self.repo), None, Path::new(&self.host), false,
                                           Some(transport::PREPARATION_TIMEOUT_SECS as f64))?;

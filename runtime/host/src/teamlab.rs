@@ -449,7 +449,7 @@ fn id_param<'a>(p: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>,
     }
 }
 
-fn required_id<'a>(p: &'a Map<String, Value>) -> Result<&'a str, Fail> {
+fn required_id(p: &Map<String, Value>) -> Result<&str, Fail> {
     id_param(p, "id")?.ok_or_else(|| Denied("teamlab requires a listing 'id' (see browse)".into()))
 }
 
