@@ -16,7 +16,8 @@ end
 # methods, such as JSON's parser and Base's show methods for common results.
 # A bare jl_generating_output block kept only Palette's own.
 @compile_workload begin
-    if !(lowercase(strip(get(ENV, "PALETTE_FAST_PRECOMPILE", ""))) in ("1", "true", "yes", "on"))
+    if !(lowercase(strip(get(ENV, "PALETTE_FAST_PRECOMPILE", ""))) in ("1", "true", "yes", "on")) &&
+       !(lowercase(strip(get(ENV, "PALETTE_SKIP_PRECOMPILE_WORKLOAD", ""))) in ("1", "true", "yes", "on"))
     try
         GLOBAL_STATE[] = KernelState(WorkloadScope)
         JSON.parse("""{"request_id":"1","kind":"EXECUTE","code":"1 + 1","payload":null,"timeout_s":60}"""; dicttype=Dict{String, Any})

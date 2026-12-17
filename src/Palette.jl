@@ -1510,10 +1510,19 @@ omniscient(args...; kwargs...) = Palette.omniscient(args...; kwargs...)
 physics_warp(args...; kwargs...) = Palette.physics_warp(args...; kwargs...)
 neurallsp_available() = Palette.neurallsp_available()
 lint(path::AbstractString=Palette.default_codegraph_root()) = Palette.lint(path)
+lint(paths::AbstractVector{<:AbstractString}) = Palette.lint(paths)
 lint_on_refresh(paths::AbstractVector{<:AbstractString}; target::AbstractString="pharos_refresh") =
     Palette.lint_on_refresh(paths; target)
 lint_file(path::AbstractString) = Palette.lint_file(path)
 lint_project(root::AbstractString=Palette.default_codegraph_root()) = Palette.lint_project(root)
+export_state(path::Union{Nothing, AbstractString}=nothing; kwargs...) = Palette.export_state(path; kwargs...)
+revive_verified(bundle_or_path::Union{AbstractString, AbstractDict}; kwargs...) = Palette.revive_verified(bundle_or_path; kwargs...)
+sandbox_env(paths::AbstractString...; kwargs...) = Palette.sandbox_env(paths...; kwargs...)
+diff_api(root_a, root_b; kwargs...) = Palette.Pharos.diff_api(root_a, root_b; kwargs...)
+preflight(f::Function, args...) = Palette.preflight(f, args...)
+sys_pulse(; kwargs...) = Palette.sys_pulse(; kwargs...)
+mem_guard(; kwargs...) = Palette.mem_guard(; kwargs...)
+gate_receipt(; kwargs...) = Palette.gate_receipt(; kwargs...)
 end
 
 # Bindings the kernel creates in every session module. They are not the
@@ -5355,6 +5364,7 @@ include("pharos.jl")
 Core.eval(Api, :(const Pharos = $(Pharos)))
 include("tools.jl")
 include("jobs.jl")
+include("v120_core.jl")
 include("workspace_checkpoints.jl")
 include("counterfactual_branches.jl")
 include("precompile_workload.jl")
@@ -5390,6 +5400,7 @@ export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!,
 export branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!
 export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
 export bench_compare, compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab, workspace_git_board, gguf_kv, gguf_summary
+export export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_guard, gate_receipt, register_gpu_vram_hook!
 
 """
     ephemeral_main(code)

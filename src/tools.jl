@@ -1111,6 +1111,42 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
         "res = Api.lint_project(\"path/to/repo\"); (res.report.ok, length(res.report.diagnostics), res.per_file_ms)",
         "Optional weakdep hook: runs NeuralLSP.lint_project when NeuralLSP is loaded; returns NamedTuple (report::LintReport, per_file_ms::Vector{Pair{String,Float64}}).",
     ),
+    :ffi => (
+        "lib = \"/path/to/libkernel.so\"; c_fn(x::Float64) = @ccall lib.my_fn(x::Cdouble)::Cdouble; Api.compare(ref_fn, c_fn, [0.0, 1.0, -3.5]; atol=1e-12)",
+        "Polyglot FFI & differential oracle recipe: build Rust (`rustc --crate-type cdylib -O`) or C (`cc -O3 -shared -fPIC`), call zero-overhead via `@ccall`, and fuzz parity against a pure-Julia oracle with `Api.compare` + `Api.xray`.",
+    ),
+    :export_state => (
+        "res = Api.export_state(\"state.json\")  # structural JSON + per-binding SHA-256",
+        "Export user workspace bindings with schema `palette.state.v1` and SHA-256 verification digests for cross-version migration.",
+    ),
+    :revive_verified => (
+        "Api.revive_verified(\"state.json\")  # verifies SHA-256 digests before restoring",
+        "Restore bindings exported by `Api.export_state`, reporting exact `restored`, `skipped`, `failed`, and `digest_mismatch`.",
+    ),
+    :sandbox_env => (
+        "Api.sandbox_env(\"/path/to/PkgA\", \"/path/to/PkgB\"; code=\"using PkgA; println(1)\")",
+        "Run code or a closure in an ephemeral temp-dir Pkg environment pointing at local worktrees without mutating any repo's Project.toml/Manifest.toml.",
+    ),
+    :diff_api => (
+        "Api.diff_api(\"/path/to/worktree_a\", \"/path/to/worktree_b\")",
+        "AST-level Pharos diff of added/removed exports, defs, changed struct fields, and caller deltas across two directories/worktrees.",
+    ),
+    :preflight => (
+        "Api.preflight(my_kernel, Tuple{SubArray{Float32,1,Vector{Float32},Tuple{UnitRange{Int}},true}})",
+        "1-second dispatch & concreteness check (`hasmethod` + `which` + `code_typed`) catching MethodError on views or abstract returns before long runs.",
+    ),
+    :sys_pulse => (
+        "Api.sys_pulse(; query_gpu=false)",
+        "Pure-Julia /proc/self/status + /proc/swaps memory telemetry (rss_mib, hwm_mib, swap_mib, physical_swap_mib) + optional GPU VRAM.",
+    ),
+    :mem_guard => (
+        "Api.mem_guard(; max_rss_gib=14.0, max_vram_gib=6.5, require_zero_swap=true)",
+        "Check live RSS, physical swap, and optional GPU VRAM against safety ceilings.",
+    ),
+    :gate_receipt => (
+        "Api.gate_receipt(; tests=(pass=100, fail=0), lint=(0,0,0), paths=[\"src/foo.jl\"])",
+        "Auto-stamped verification receipt carrying Julia VERSION, git HEAD/branch/dirty, RSS/swap, and per-file SHA-256s.",
+    ),
 )
 
 const _LAB_SYNONYMS = Dict{String, Vector{String}}(
@@ -1137,7 +1173,14 @@ const _LAB_SYNONYMS = Dict{String, Vector{String}}(
     "fork" => ["branch!", "counterfactual_eval", "switch_branch!", "merge_branch!"],
     "grep" => ["grep_defs", "definitions", "callers", "locate", "references"],
     "search" => ["grep_defs", "definitions", "callers", "locate", "references", "lab"],
-    "ast" => ["codegraph", "definitions", "callers", "grep_defs", "fields", "callgraph", "pharos_impact", "sniper_tests"],
+    "ast" => ["codegraph", "definitions", "callers", "grep_defs", "fields", "callgraph", "pharos_impact", "sniper_tests", "diff_api"],
+    "ffi" => ["ffi", "compare", "xray", "patch_file"],
+    "ccall" => ["ffi", "compare", "xray"],
+    "polyglot" => ["ffi", "patch_file", "codegraph"],
+    "revive" => ["export_state", "revive_verified", "revival", "checkpoint!"],
+    "sandbox" => ["sandbox_env", "sandbox_eval", "pkg_test"],
+    "memory" => ["sys_pulse", "mem_guard", "safe_summarysize", "alloc_breakdown"],
+    "receipt" => ["gate_receipt", "sys_pulse", "lint"],
     "impact" => ["pharos_impact", "format_impact", "sniper_tests", "callers", "find_callers_across", "callgraph"],
     "sniper" => ["sniper_tests", "pharos_impact", "check_files", "pkg_test"],
     "duplicate" => ["dupes", "find_duplicates"],
@@ -1571,6 +1614,10 @@ function lab(query::Union{Nothing, Symbol, AbstractString, Function, Module}=not
             idx = findfirst(e -> lowercase(string(e.name)) == lq || lowercase(string(e.name)) == "@" * lq, entries)
         end
         idx !== nothing && return _lab_tool_card(entries[idx])
+        if haskey(_LAB_RECIPES, query)
+            recipe, note = _LAB_RECIPES[query]
+            return "Palette Lab Recipe :$(query)\n  Recipe: $(recipe)\n  Notes:  $(note)"
+        end
         return _lab_search(string(query), entries; limit, header="No exact tool :$query — closest live matches:")
     else
         return _lab_search(String(query), entries; limit)

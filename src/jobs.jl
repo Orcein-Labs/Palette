@@ -729,6 +729,8 @@ function patch_file(path::AbstractString,
                     replacement::AbstractString;
                     dry_run::Bool=false,
                     check_syntax::Bool=true,
+                    check_polyglot::Bool=true,
+                    polyglot_timeout_s::Real=5.0,
                     refresh_graph::Bool=true,
                     allow_multiple::Bool=false,
                     graph=nothing,
@@ -767,6 +769,8 @@ function patch_file(path::AbstractString,
         reparsed = String[]
         nlsp_res = nothing
         nlsp_summary = ""
+        poly_res = nothing
+        poly_summary = ""
 
         if !dry_run && new_content != old_content
             fmode = try
@@ -825,6 +829,13 @@ function patch_file(path::AbstractString,
                     println(nlsp_res.terminal)
                 end
             end
+            if check_polyglot && !endswith(lowercase(ap), ".jl")
+                poly_res = _polyglot_check_file(ap; timeout_s = Float64(polyglot_timeout_s))
+                if !poly_res.skipped && !isempty(poly_res.summary)
+                    poly_summary = poly_res.summary
+                    println(poly_summary)
+                end
+            end
         end
 
         return (
@@ -840,6 +851,8 @@ function patch_file(path::AbstractString,
             diff_preview = preview,
             neurallsp = nlsp_res,
             nlsp_summary = nlsp_summary,
+            polyglot = poly_res,
+            polyglot_summary = poly_summary,
         )
     end)
 end

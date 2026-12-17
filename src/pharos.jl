@@ -852,6 +852,19 @@ function _run_refresh_lint_hook!(g::CodeGraph)
 end
 
 "Re-scan changed files. Unchanged stamps are skipped, touched files are re-hashed, and only changed bytes are parsed."
+function _parse_non_python_entry(
+    lang::Symbol,
+    rel::String,
+    text::String,
+    h::String,
+    stamp::NTuple{4,Float64},
+)::FileEntry
+    lang === :julia && return _julia_entry(rel, text, h, stamp)
+    lang === :rust && return _rust_entry(rel, text, h, stamp)
+    lang === :c && return _c_entry(rel, text, h, stamp)
+    return _wgsl_entry(rel, text, h, stamp)
+end
+
 function refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothing)
     _LAST_GRAPH[] = g
     _refresh!(g; files, full, exclude)
@@ -1052,20 +1065,8 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
                         push!(reparsed_paths, rel)
                         if lang === :python
                             push!(py_pending, (rel, abs, h, stamp, text))
-                        elseif lang === :julia
-                            ne = _julia_entry(rel, text, h, stamp)
-                            g.files[rel] = ne
-                            idx_new_entries !== nothing && push!(idx_new_entries, ne)
-                        elseif lang === :rust
-                            ne = _rust_entry(rel, text, h, stamp)
-                            g.files[rel] = ne
-                            idx_new_entries !== nothing && push!(idx_new_entries, ne)
-                        elseif lang === :c
-                            ne = _c_entry(rel, text, h, stamp)
-                            g.files[rel] = ne
-                            idx_new_entries !== nothing && push!(idx_new_entries, ne)
                         else
-                            ne = _wgsl_entry(rel, text, h, stamp)
+                            ne = _parse_non_python_entry(lang, rel, text, h, stamp)
                             g.files[rel] = ne
                             idx_new_entries !== nothing && push!(idx_new_entries, ne)
                         end
@@ -1134,14 +1135,8 @@ function _refresh!(g::CodeGraph; files=nothing, full::Bool=false, exclude=nothin
         push!(reparsed, rel)
         if lang === :python
             push!(pending, (rel, abs, h, stamp, text))
-        elseif lang === :julia
-            new[rel] = _julia_entry(rel, text, h, stamp)
-        elseif lang === :rust
-            new[rel] = _rust_entry(rel, text, h, stamp)
-        elseif lang === :c
-            new[rel] = _c_entry(rel, text, h, stamp)
         else
-            new[rel] = _wgsl_entry(rel, text, h, stamp)
+            new[rel] = _parse_non_python_entry(lang, rel, text, h, stamp)
         end
     end
     if !isempty(pending)
@@ -5614,6 +5609,108 @@ function unreferenced_exports(g::CodeGraph; include_tests::Bool = false)
         end
     end
     return sort!(out; by = x -> (x.file, x.line, x.symbol))
+end
+
+function _collect_graph_exports(g::CodeGraph)::Set{String}
+    exps = Set{String}()
+    for (rel, entry) in g.files
+        entry.language === :julia || continue
+        abs_path = joinpath(g.root, rel)
+        isfile(abs_path) || continue
+        src = try
+            read(abs_path, String)
+        catch e
+            _rethrow_fatal(e)
+            continue
+        end
+        ast = try
+            Meta.parseall(src; filename = abs_path)
+        catch e
+            _rethrow_fatal(e)
+            continue
+        end
+        (ast isa Expr && (ast.head === :error || ast.head === :incomplete)) && continue
+        file_exps = Tuple{String, Int}[]
+        _collect_ast_exports!(file_exps, ast, 1)
+        for (sym, _) in file_exps
+            push!(exps, sym)
+        end
+    end
+    return exps
+end
+
+function _collect_graph_defs_and_structs(g::CodeGraph)
+    def_kinds = Dict{String, Set{Symbol}}()
+    struct_fields = Dict{String, Vector{String}}()
+    for (_, entry) in g.files
+        for d in entry.definitions
+            ks = get!(def_kinds, d.name, Set{Symbol}())
+            push!(ks, d.kind)
+        end
+        for sf in entry.struct_fields
+            flist = get!(struct_fields, sf.struct_name, String[])
+            push!(flist, sf.field_name)
+        end
+    end
+    return def_kinds, struct_fields
+end
+
+"""
+    Pharos.diff_api(root_a, root_b; exclude=nothing)
+
+AST-level API diff between two directories/worktrees (or `CodeGraph`s), reporting
+added/removed exports, added/removed definitions, changed struct fields, and
+caller count deltas for modified/removed symbols.
+"""
+function diff_api(root_a::Union{AbstractString, CodeGraph}, root_b::Union{AbstractString, CodeGraph}; exclude=nothing)
+    ga = root_a isa CodeGraph ? root_a : (exclude === nothing ? codegraph(String(root_a)) : codegraph(String(root_a); exclude=exclude))
+    gb = root_b isa CodeGraph ? root_b : (exclude === nothing ? codegraph(String(root_b)) : codegraph(String(root_b); exclude=exclude))
+
+    exp_a = _collect_graph_exports(ga)
+    exp_b = _collect_graph_exports(gb)
+    added_exports = sort!(collect(setdiff(exp_b, exp_a)))
+    removed_exports = sort!(collect(setdiff(exp_a, exp_b)))
+
+    defs_a, structs_a = _collect_graph_defs_and_structs(ga)
+    defs_b, structs_b = _collect_graph_defs_and_structs(gb)
+
+    added_defs = sort!(collect(setdiff(keys(defs_b), keys(defs_a))))
+    removed_defs = sort!(collect(setdiff(keys(defs_a), keys(defs_b))))
+
+    changed_structs = Dict{String, NamedTuple{(:added_fields, :removed_fields), Tuple{Vector{String}, Vector{String}}}}()
+    for sname in intersect(keys(structs_a), keys(structs_b))
+        fa = structs_a[sname]
+        fb = structs_b[sname]
+        if fa != fb
+            sa = Set{String}(fa)
+            sb = Set{String}(fb)
+            changed_structs[sname] = (
+                added_fields = String[f for f in fb if !(f in sa)],
+                removed_fields = String[f for f in fa if !(f in sb)],
+            )
+        end
+    end
+
+    interesting = union(Set{String}(removed_exports), Set{String}(removed_defs), Set{String}(keys(changed_structs)))
+    caller_deltas = Dict{String, NamedTuple{(:before, :after), Tuple{Int, Int}}}()
+    for sym in sort!(collect(interesting))
+        cb = length(callers(ga, sym))
+        ca = length(callers(gb, sym))
+        if cb != ca || cb > 0
+            caller_deltas[sym] = (before = cb, after = ca)
+        end
+    end
+
+    return (
+        root_a = ga.root,
+        root_b = gb.root,
+        added_exports = added_exports,
+        removed_exports = removed_exports,
+        added_defs = added_defs,
+        removed_defs = removed_defs,
+        changed_structs = changed_structs,
+        caller_deltas = caller_deltas,
+    )
 end
 
 end # module Pharos
