@@ -1425,7 +1425,7 @@ end
     codegraph, codegraph!, use_codegraph!, codegraphs,
     definitions, callers, locate, grep_defs, audit_structs, find_duplicates, dupes, fields, callgraph,
     pharos_impact, format_impact, sniper_tests, find_callers_across, check_files,
-    workspace_git_board, gguf_kv, gguf_summary, help, lab,
+    workspace_git_board, gguf_kv, gguf_summary, find_text, find_files, help, lab,
     bind_mmap, pin, unpin, pinned, map_budgeted, ephemeral!, unephemeral!, ephemerals, safe_summarysize,
     isolate_module, reset_sandbox_module!, sandbox_modules, reinclude_module!, reset_bindings!, eval_isolated,
     depot_mode, enable_shared_depot!, reload_methods!, pin_cache!, get_cache, cache_get!, clear_cache!, summary,
@@ -5335,7 +5335,7 @@ export reinclude_module!, reset_bindings!, @alloc_barrier, warntype_summary_call
 export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!, drop_checkpoint!
 export branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!
 export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
-export bench_compare, compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab, workspace_git_board, gguf_kv, gguf_summary
+export bench_compare, compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab, workspace_git_board, gguf_kv, gguf_summary, find_text, find_files
 export export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_guard, gate_receipt, register_gpu_vram_hook!, warm_neurallsp!
 export CertPinSite, CertScanResult, CertMutantOutcome, CertPerturbResult, CertReportVerifyResult
 export scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report

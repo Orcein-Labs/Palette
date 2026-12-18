@@ -489,10 +489,37 @@ function _lean_resolve_internal_import(
     return nothing
 end
 
-function lean_codegraph(dir::AbstractString)::LeanProofGraph
+"""
+    lean_codegraph(dir::AbstractString; modules=nothing) -> LeanProofGraph
+
+Zero-dependency Pharos-style Lean 4 proof-graph indexer for `dir`.
+Parses `.lean` modules recursively (or only those matching `modules` when
+provided), constructs an import-cone & declaration-order scoped symbol
+dependency graph, computes Tarjan SCCs and topological layers, and tracks
+external unindexed obfuscated (`w*/v*`) frontier references.
+"""
+function _normalize_lean_module_filter(modules::AbstractVector{<:AbstractString})::Set{String}
+    out = Set{String}()
+    for raw in modules
+        s = replace(strip(String(raw)), '\\' => '/')
+        endswith(s, ".lean") && (s = first(splitext(s)))
+        m = replace(s, '/' => '.')
+        isempty(m) || push!(out, m)
+    end
+    return out
+end
+
+function lean_codegraph(
+    dir::AbstractString;
+    modules::Union{Nothing, AbstractVector{<:AbstractString}}=nothing,
+)::LeanProofGraph
     isdir(dir) || throw(ArgumentError("lean_codegraph: directory not found: $dir"))
     t0 = time_ns()
     file_pairs = _lean_collect_files(dir)
+    if modules !== nothing
+        mod_filter = _normalize_lean_module_filter(modules)
+        filter!(p -> _lean_rel_to_mod(p[1]) in mod_filter, file_pairs)
+    end
     known_mods = Set{String}()
     suffix_to_full = Dict{String, Vector{String}}()
     for (rel, _) in file_pairs

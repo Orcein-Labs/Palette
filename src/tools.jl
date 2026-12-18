@@ -710,6 +710,7 @@ const _HELP_TOOLS_SYMS = (
     :branch!, :branches, :switch_branch!, :diff_branch, :counterfactual_eval, :merge_branch!, :drop_branch!,
     :scan_certifier, :perturb_certifier!, :render_certified_report, :verify_certified_report,
     :slice, :outline, :bump_read_epoch!, :digest_test_output, :digest_stacktrace,
+    :find_text, :find_files,
     :warm_neurallsp!, :lint, :promote, :tools,
 )
 
@@ -735,21 +736,39 @@ Palette Execution Contexts:
     Api.help(topic=nothing) -> String
 
 Return concise documentation for a Palette topic (e.g. `Palette.help(:Pharos)`),
-or list available help topics when called with no arguments.
+a live `Api.lab` tool/bucket/query (e.g. `Api.help(:locate)`), or list available
+help topics when called with no arguments.
 """
-function help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing)
+function help(topic::Union{Nothing, Symbol, AbstractString, Module, Function}=nothing)
     if topic === nothing
         return """
         Palette.help(topic) — available topics: :Pharos, :contexts, :tools, :jobs
-        Example: Palette.help(:Pharos)
+        Example: Palette.help(:Pharos) or Api.help(:locate)
         Tip: use Api.lab() (pocket card), Api.lab("query") (live search), or Api.lab(:sym) (signature + recipe).
         """
     end
-    key = topic isa Module ? Symbol(lowercase(string(nameof(topic)))) :
-          Symbol(lowercase(strip(string(topic))))
+    if topic isa Function
+        return lab(topic)
+    end
+    raw_str = strip(String(topic isa Module ? nameof(topic) : topic))
+    key = Symbol(lowercase(raw_str))
     key === :tools && return _render_lab_help_topic("Palette Session & Code Tools", _HELP_TOOLS_SYMS)
     key === :jobs && return _render_lab_help_topic("Palette Async Detached Background Jobs & Subprocess Isolation", _HELP_JOBS_SYMS)
     haskey(_PALETTE_HELP_TOPICS, key) && return _PALETTE_HELP_TOPICS[key]
+
+    # R2 fallthrough: resolve exact lab tool, bucket, recipe, or non-empty search match
+    if !isempty(raw_str)
+        entries = _lab_index()
+        sym_exact = Symbol(raw_str)
+        sym_exact in _LAB_BUCKETS && return _lab_bucket_card(sym_exact, entries)
+        lq = lowercase(raw_str)
+        idx = findfirst(e -> e.name === sym_exact || lowercase(string(e.name)) == lq || lowercase(string(e.name)) == "@" * lq, entries)
+        idx !== nothing && return _lab_tool_card(entries[idx])
+        haskey(_LAB_RECIPES, sym_exact) && return lab(sym_exact)
+        search_res = _lab_search(raw_str, entries)
+        startswith(search_res, "Palette Lab search") && return search_res
+    end
+
     avail = join(sort!(Symbol[:contexts, :jobs, :pharos, :tools]), ", ")
     throw(ArgumentError("unknown help topic $(repr(topic)) (available: $avail; or search live tools with Api.lab($(repr(string(topic)))))"))
 end
@@ -797,6 +816,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :pharos_impact => :code, :format_impact => :code, :find_callers_across => :code,
     :sniper_tests => :code, :workspace_git_board => :code,
     :gguf_kv => :code, :gguf_summary => :code,
+    :find_text => :code, :find_files => :code,
     :check_files => :code, :patch_file => :code, :summary => :code,
     :neurallsp_available => :code, :warm_neurallsp! => :code, :lint => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
     :lean_codegraph => :code, :lean_cone => :code, :lean_decompile => :code, :lean_twins => :code, :lean_hubs => :code,
@@ -1155,6 +1175,14 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
         "Api.gate_receipt(; tests=(pass=100, fail=0), lint=(0,0,0), paths=[\"src/foo.jl\"])",
         "Auto-stamped verification receipt carrying Julia VERSION, git HEAD/branch/dirty, RSS/swap, and per-file SHA-256s.",
     ),
+    :find_text => (
+        "Api.find_text(root, r\"pattern\"; exts=[\".jl\", \".md\"], max_hits=20, max_file_bytes=2_000_000, context=0, timeout_s=30.0)",
+        "Bounded, symlink-safe plain-text/regex search over arbitrary trees with UTF-8 safe truncation and hard hit/byte/timeout caps.",
+    ),
+    :find_files => (
+        "Api.find_files(root, r\"\\.jl\$\"; max=50, timeout_s=30.0)",
+        "Bounded, symlink-safe file path search over arbitrary directory trees with hit and timeout caps.",
+    ),
 )
 
 const _LAB_SYNONYMS = Dict{String, Vector{String}}(
@@ -1179,8 +1207,9 @@ const _LAB_SYNONYMS = Dict{String, Vector{String}}(
     "rollback" => ["restore_checkpoint!", "checkpoint!", "branch!", "switch_branch!", "drop_branch!"],
     "snapshot" => ["checkpoint!", "checkpoints", "restore_checkpoint!", "revival", "pin"],
     "fork" => ["branch!", "counterfactual_eval", "switch_branch!", "merge_branch!"],
-    "grep" => ["grep_defs", "definitions", "callers", "locate", "references"],
-    "search" => ["grep_defs", "definitions", "callers", "locate", "references", "lab"],
+    "grep" => ["grep_defs", "definitions", "callers", "locate", "references", "find_text", "find_files"],
+    "search" => ["grep_defs", "definitions", "callers", "locate", "references", "find_text", "find_files", "lab"],
+    "find" => ["find_text", "find_files", "find_callers_across", "find_duplicates", "locate"],
     "ast" => ["codegraph", "definitions", "callers", "grep_defs", "fields", "callgraph", "pharos_impact", "sniper_tests", "diff_api"],
     "ffi" => ["ffi", "compare", "xray", "patch_file"],
     "ccall" => ["ffi", "compare", "xray"],
@@ -1953,4 +1982,355 @@ function gguf_summary(path::AbstractString; max_str_len::Int=4096)
     p = abspath(String(path))
     isfile(p) || throw(ArgumentError("GGUF file not found: $(p)"))
     return _timed_op("palette.gguf_summary", () -> _gguf_summary_impl(p, max_str_len))
+end
+
+#==============================================================================
+R1: Bounded, Symlink-Safe Arbitrary Tree Text & File Search (`find_text`, `find_files`)
+==============================================================================#
+
+const _FIND_SKIP_DIRS = Set([".git", ".hg", ".svn", ".lake", ".julia", "__pycache__"])
+
+function _path_within_root(candidate::AbstractString, real_root::String)::Bool
+    rp = try
+        realpath(candidate)
+    catch e
+        e isa InterruptException && rethrow()
+        return false
+    end
+    rp == real_root && return true
+    prefix = endswith(real_root, '/') || endswith(real_root, '\\') ? real_root : real_root * "/"
+    return startswith(rp, prefix)
+end
+
+function _normalize_find_roots(roots)::Vector{String}
+    raw_list = roots isa AbstractString ? String[String(roots)] : String[String(r) for r in roots]
+    isempty(raw_list) && throw(ArgumentError("roots must not be empty"))
+    out = String[]
+    for r in raw_list
+        isempty(strip(r)) && throw(ArgumentError("root path must not be empty"))
+        ispath(r) || throw(ArgumentError("root path not found: $(r)"))
+        push!(out, realpath(abspath(r)))
+    end
+    return out
+end
+
+function _normalize_find_exts(exts)::Union{Nothing, Set{String}}
+    exts === nothing && return nothing
+    out = Set{String}()
+    for raw in exts
+        s = lowercase(strip(String(raw)))
+        isempty(s) && continue
+        push!(out, startswith(s, ".") ? s : "." * s)
+    end
+    return out
+end
+
+function _truncate_utf8_line(line::AbstractString, max_chars::Int)::String
+    s = endswith(line, '\r') ? String(chop(line)) : String(line)
+    length(s) <= max_chars && return s
+    max_chars <= 1 && return String(first(s, max_chars))
+    return String(first(s, max_chars - 1)) * "…"
+end
+
+function _should_skip_find_dir(dp::AbstractString, dname::AbstractString, real_root::String)::Bool
+    (dname in Pharos.SKIP_DIRS || dname in _FIND_SKIP_DIRS) && return true
+    islink(dp) && return true
+    return !_path_within_root(dp, real_root)
+end
+
+function _read_text_file_bounded(fpath::String, real_root::String, max_file_bytes::Int)::Union{Nothing, String}
+    islink(fpath) && return nothing
+    _path_within_root(fpath, real_root) || return nothing
+    st = try
+        stat(fpath)
+    catch e
+        e isa InterruptException && rethrow()
+        return nothing
+    end
+    (!isfile(st) || st.size > max_file_bytes) && return nothing
+    raw = try
+        open(fpath, "r") do io
+            read(io, max_file_bytes + 1)
+        end
+    catch e
+        e isa InterruptException && rethrow()
+        return nothing
+    end
+    length(raw) > max_file_bytes && return nothing
+    any(==(0x00), raw) && return nothing
+    isvalid(String, raw) || return nothing
+    return String(raw)
+end
+
+function _scan_text_file!(
+    hits::Vector,
+    fpath::String,
+    real_root::String,
+    pattern::P,
+    exts_set::Union{Nothing, Set{String}},
+    max_hits::Int,
+    max_file_bytes::Int,
+    context::Int,
+    timeout_s::Float64,
+    max_line_chars::Int,
+    t0::UInt64,
+)::Tuple{Bool, Bool, Symbol} where {P<:Union{Regex, String}}
+    # Returns (scanned::Bool, stopped::Bool, reason::Symbol)
+    if exts_set !== nothing && !(lowercase(last(splitext(fpath))) in exts_set)
+        return (false, false, :none)
+    end
+    txt = _read_text_file_bounded(fpath, real_root, max_file_bytes)
+    txt === nothing && return (false, false, :none)
+    if context > 0
+        all_lines = collect(eachline(IOBuffer(txt)))
+        nlines = length(all_lines)
+        for i in 1:nlines
+            if (i & 255) == 0 && (time_ns() - t0) / 1.0e9 >= timeout_s
+                return (true, true, :timeout)
+            end
+            ln = all_lines[i]
+            occursin(pattern, ln) || continue
+            b_lo = max(1, i - context)
+            a_hi = min(nlines, i + context)
+            ctx_before = String[_truncate_utf8_line(s, max_line_chars) for s in @view(all_lines[b_lo:(i - 1)])]
+            ctx_after = String[_truncate_utf8_line(s, max_line_chars) for s in @view(all_lines[(i + 1):a_hi])]
+            push!(hits, (path=fpath, line=i, text=_truncate_utf8_line(ln, max_line_chars),
+                         context_before=ctx_before, context_after=ctx_after))
+            if length(hits) >= max_hits
+                return (true, true, :max_hits)
+            end
+        end
+    else
+        ln_num = 0
+        for ln in eachline(IOBuffer(txt))
+            ln_num += 1
+            if (ln_num & 255) == 0 && (time_ns() - t0) / 1.0e9 >= timeout_s
+                return (true, true, :timeout)
+            end
+            occursin(pattern, ln) || continue
+            push!(hits, (path=fpath, line=ln_num, text=_truncate_utf8_line(ln, max_line_chars)))
+            if length(hits) >= max_hits
+                return (true, true, :max_hits)
+            end
+        end
+    end
+    return (true, false, :none)
+end
+
+function _find_text_impl(
+    root_paths::Vector{String},
+    pattern::P,
+    exts_set::Union{Nothing, Set{String}},
+    max_hits::Int,
+    max_file_bytes::Int,
+    context::Int,
+    timeout_s::Float64,
+    max_line_chars::Int,
+) where {P<:Union{Regex, String}}
+    t0 = time_ns()
+    files_scanned = 0
+    files_skipped = 0
+    stopped_at_cap = false
+    reason = :none
+
+    HitPlain = NamedTuple{(:path, :line, :text), Tuple{String, Int, String}}
+    HitCtx = NamedTuple{(:path, :line, :text, :context_before, :context_after), Tuple{String, Int, String, Vector{String}, Vector{String}}}
+    hits = context > 0 ? HitCtx[] : HitPlain[]
+
+    if max_hits == 0
+        return (hits=hits, stopped_at_cap=true, reason=:max_hits, files_scanned=0, files_skipped=0,
+                elapsed_s=(time_ns() - t0) / 1.0e9)
+    end
+
+    for real_root in root_paths
+        if (time_ns() - t0) / 1.0e9 >= timeout_s
+            stopped_at_cap = true
+            reason = :timeout
+            break
+        end
+        if isfile(real_root)
+            scanned, stop_now, why = _scan_text_file!(
+                hits, real_root, real_root, pattern, exts_set, max_hits, max_file_bytes, context, timeout_s, max_line_chars, t0,
+            )
+            scanned ? (files_scanned += 1) : (files_skipped += 1)
+            if stop_now
+                stopped_at_cap = true
+                reason = why
+                break
+            end
+            continue
+        end
+
+        for (cur_dir, dirs, files) in walkdir(real_root; follow_symlinks=false, onerror=_ -> nothing)
+            if (time_ns() - t0) / 1.0e9 >= timeout_s
+                stopped_at_cap = true
+                reason = :timeout
+                break
+            end
+            filter!(d -> !_should_skip_find_dir(joinpath(cur_dir, d), d, real_root), dirs)
+            sort!(dirs)
+            sort!(files)
+            for fn in files
+                if (time_ns() - t0) / 1.0e9 >= timeout_s
+                    stopped_at_cap = true
+                    reason = :timeout
+                    break
+                end
+                fpath = joinpath(cur_dir, fn)
+                scanned, stop_now, why = _scan_text_file!(
+                    hits, fpath, real_root, pattern, exts_set, max_hits, max_file_bytes, context, timeout_s, max_line_chars, t0,
+                )
+                scanned ? (files_scanned += 1) : (files_skipped += 1)
+                if stop_now
+                    stopped_at_cap = true
+                    reason = why
+                    break
+                end
+            end
+            stopped_at_cap && break
+        end
+        stopped_at_cap && break
+    end
+
+    return (
+        hits = hits,
+        stopped_at_cap = stopped_at_cap,
+        reason = reason,
+        files_scanned = files_scanned,
+        files_skipped = files_skipped,
+        elapsed_s = (time_ns() - t0) / 1.0e9,
+    )
+end
+
+"""
+    Api.find_text(roots, pattern; exts=nothing, max_hits=20, max_file_bytes=2_000_000, context=0, timeout_s=30.0, max_line_chars=240) -> NamedTuple
+
+Bounded, symlink-safe plain-text/regex search over one or more directory trees or files.
+Returns `(hits, stopped_at_cap, reason, files_scanned, files_skipped, elapsed_s)`.
+Never follows symlinks out of `roots` (`walkdir(..., follow_symlinks=false)` + canonical `realpath` containment),
+skips files larger than `max_file_bytes` and binary/NUL files, and truncates lines UTF-8 safely.
+"""
+function find_text(
+    roots::Union{AbstractString, AbstractVector{<:AbstractString}},
+    pattern::Union{Regex, AbstractString};
+    exts=nothing,
+    max_hits::Integer=20,
+    max_file_bytes::Integer=2_000_000,
+    context::Integer=0,
+    timeout_s::Real=30.0,
+    max_line_chars::Integer=240,
+)
+    max_hits >= 0 || throw(ArgumentError("max_hits must be >= 0"))
+    max_file_bytes >= 0 || throw(ArgumentError("max_file_bytes must be >= 0"))
+    context >= 0 || throw(ArgumentError("context must be >= 0"))
+    timeout_s > 0 || throw(ArgumentError("timeout_s must be > 0"))
+    max_line_chars >= 1 || throw(ArgumentError("max_line_chars must be >= 1"))
+
+    root_paths = _normalize_find_roots(roots)
+    exts_set = _normalize_find_exts(exts)
+    pat = pattern isa Regex ? pattern : String(pattern)
+    mh = Int(max_hits)
+    mfb = Int(max_file_bytes)
+    ctx = Int(context)
+    ts = Float64(timeout_s)
+    mlc = Int(max_line_chars)
+    return _timed_op("palette.find_text", () -> _find_text_impl(root_paths, pat, exts_set, mh, mfb, ctx, ts, mlc))
+end
+
+function _find_files_impl(
+    root_paths::Vector{String},
+    pattern::P,
+    max_files::Int,
+    timeout_s::Float64,
+) where {P<:Union{Regex, String}}
+    t0 = time_ns()
+    files_out = String[]
+    dirs_scanned = 0
+    stopped_at_cap = false
+    reason = :none
+
+    if max_files == 0
+        return (files=files_out, stopped_at_cap=true, reason=:max_files, dirs_scanned=0,
+                elapsed_s=(time_ns() - t0) / 1.0e9)
+    end
+
+    for real_root in root_paths
+        if (time_ns() - t0) / 1.0e9 >= timeout_s
+            stopped_at_cap = true
+            reason = :timeout
+            break
+        end
+        if isfile(real_root)
+            bn = basename(real_root)
+            if occursin(pattern, bn)
+                push!(files_out, real_root)
+                if length(files_out) >= max_files
+                    stopped_at_cap = true
+                    reason = :max_files
+                    break
+                end
+            end
+            continue
+        end
+        for (cur_dir, dirs, files) in walkdir(real_root; follow_symlinks=false, onerror=_ -> nothing)
+            if (time_ns() - t0) / 1.0e9 >= timeout_s
+                stopped_at_cap = true
+                reason = :timeout
+                break
+            end
+            dirs_scanned += 1
+            filter!(d -> !_should_skip_find_dir(joinpath(cur_dir, d), d, real_root), dirs)
+            sort!(dirs)
+            sort!(files)
+            for fn in files
+                if (time_ns() - t0) / 1.0e9 >= timeout_s
+                    stopped_at_cap = true
+                    reason = :timeout
+                    break
+                end
+                fpath = joinpath(cur_dir, fn)
+                (islink(fpath) || !_path_within_root(fpath, real_root)) && continue
+                rel = replace(relpath(fpath, real_root), '\\' => '/')
+                occursin(pattern, rel) || continue
+                push!(files_out, fpath)
+                if length(files_out) >= max_files
+                    stopped_at_cap = true
+                    reason = :max_files
+                    break
+                end
+            end
+            stopped_at_cap && break
+        end
+        stopped_at_cap && break
+    end
+
+    return (
+        files = files_out,
+        stopped_at_cap = stopped_at_cap,
+        reason = reason,
+        dirs_scanned = dirs_scanned,
+        elapsed_s = (time_ns() - t0) / 1.0e9,
+    )
+end
+
+"""
+    Api.find_files(roots, pattern; max=50, timeout_s=30.0) -> NamedTuple
+
+Bounded, symlink-safe file path search over one or more directory trees or files.
+Returns `(files, stopped_at_cap, reason, dirs_scanned, elapsed_s)`.
+Never follows symlinks out of `roots`.
+"""
+function find_files(
+    roots::Union{AbstractString, AbstractVector{<:AbstractString}},
+    pattern::Union{Regex, AbstractString};
+    max::Integer=50,
+    timeout_s::Real=30.0,
+)
+    max >= 0 || throw(ArgumentError("max must be >= 0"))
+    timeout_s > 0 || throw(ArgumentError("timeout_s must be > 0"))
+    root_paths = _normalize_find_roots(roots)
+    pat = pattern isa Regex ? pattern : String(pattern)
+    mf = Int(max)
+    ts = Float64(timeout_s)
+    return _timed_op("palette.find_files", () -> _find_files_impl(root_paths, pat, mf, ts))
 end
