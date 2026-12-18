@@ -734,7 +734,9 @@ function patch_file(path::AbstractString,
                     refresh_graph::Bool=true,
                     allow_multiple::Bool=false,
                     graph=nothing,
-                    root=nothing)
+                    root=nothing,
+                    verify::Union{Nothing, Function, AbstractString, Cmd}=nothing,
+                    verify_timeout_s::Real=30.0)
     return _timed_op("palette.patch_file", () -> begin
         ap = abspath(expanduser(String(path)))
         isfile(ap) || throw(ArgumentError("patch_file: file not found: $ap"))
@@ -771,6 +773,8 @@ function patch_file(path::AbstractString,
         nlsp_summary = ""
         poly_res = nothing
         poly_summary = ""
+        verify_ok = true
+        verify_summary = "skip"
 
         if !dry_run && new_content != old_content
             fmode = try
@@ -836,10 +840,40 @@ function patch_file(path::AbstractString,
                     println(poly_summary)
                 end
             end
+            if verify !== nothing
+                if verify isa Function
+                    verify_ok, verify_summary = try
+                        res_v = verify(ap)
+                        ok_v = res_v isa Bool ? res_v : true
+                        (ok_v, ok_v ? "PASS" : "FAIL")
+                    catch err
+                        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+                        (false, digest_stacktrace("ERROR: " * sprint(showerror, err)))
+                    end
+                elseif verify isa AbstractString
+                    sv = sandbox_eval(String(verify); timeout_s = Float64(verify_timeout_s))
+                    verify_ok = sv.ok
+                    raw_v = isempty(sv.stderr) ? sv.stdout : (sv.stdout * "\n" * sv.stderr)
+                    verify_summary = digest_test_output(raw_v)
+                else
+                    cv = _run_bounded_check(verify; timeout_s = Float64(verify_timeout_s))
+                    verify_ok = cv.ok
+                    raw_v = isempty(cv.stderr) ? cv.stdout : (cv.stdout * "\n" * cv.stderr)
+                    verify_summary = digest_test_output(raw_v)
+                end
+            end
         end
 
+        nlsp_ok = nlsp_res === nothing || nlsp_res.error_count == 0
+        overall_ok = nlsp_ok && verify_ok
+        nlsp_tag = nlsp_res === nothing ? "n/a" : "$(nlsp_res.error_count)e/$(nlsp_res.warning_count)w"
+        ver_tag = verify === nothing ? "skip" : (verify_ok ? "PASS" : "FAIL")
+        sha16 = String(SubString(after_sha, 1, 16))
+        act_tag = dry_run ? "DRY-RUN" : "APPLIED"
+        compact_verdict = "$(overall_ok ? "OK" : "FAIL") | $(act_tag) $(basename(ap)) (sha=$(sha16), delta=$(ncodeunits(new_content) - ncodeunits(old_content))B) | nlsp=$(nlsp_tag) | verify=$(ver_tag)"
+
         return (
-            ok = true,
+            ok = overall_ok,
             applied = !dry_run,
             changed = (new_content != old_content),
             path = ap,
@@ -853,6 +887,9 @@ function patch_file(path::AbstractString,
             nlsp_summary = nlsp_summary,
             polyglot = poly_res,
             polyglot_summary = poly_summary,
+            verify_ok = verify_ok,
+            verify_summary = verify_summary,
+            compact_verdict = compact_verdict,
         )
     end)
 end

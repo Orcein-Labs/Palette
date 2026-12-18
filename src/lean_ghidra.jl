@@ -153,7 +153,7 @@ end
 # Zero-Alloc / Zero-Dep Lean 4 Lexing & Structural Helpers
 # ------------------------------------------------------------------------------
 
-const _LEAN_RE_IMPORT = r"^(?:(?:public|private|meta)\s+)?import(?:\s+all)?\s+([A-Za-z0-9_\.]+)"
+const _LEAN_RE_IMPORT = r"^(?:(?:public|private)\s+)?(?:meta\s+)?import(?:\s+all)?\s+([A-Za-z0-9_\.]+)"
 const _LEAN_RE_NAMESPACE = r"^namespace\s+([A-Za-z0-9_\.]+)"
 const _LEAN_RE_END_NS = r"^end(?:\s+([A-Za-z0-9_\.]+))?\s*$"
 const _LEAN_RE_DECL = r"^(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local|@\[[^\]]+\])\s+)*(def|theorem|lemma|structure|class|axiom|abbrev|inductive|instance|opaque|constant)\b(.*)$"
@@ -394,18 +394,64 @@ Parses all `.lean` modules recursively, constructs an import-cone & declaration-
 scoped symbol dependency graph, computes Tarjan SCCs and topological layers, and
 tracks external unindexed obfuscated (`w*/v*`) frontier references.
 """
+function _lean_rel_to_mod(rel::AbstractString)::String
+    norm = replace(String(rel), '\\' => '/')
+    stem = first(splitext(norm))
+    return replace(stem, '/' => '.')
+end
+
+function _lean_resolve_internal_import(
+    target::String,
+    known_mods::Set{String},
+    suffix_to_full::Dict{String, Vector{String}},
+)::Union{Nothing, String}
+    target in known_mods && return target
+    # Try progressively shorter dot-suffixes (handles subdirectory roots like `FLT/FLT/` or Alpöge `P/M64137` -> `M64137`)
+    pos = firstindex(target)
+    last_i = lastindex(target)
+    while pos <= last_i
+        dot = findnext('.', target, pos)
+        dot === nothing && break
+        nxt = nextind(target, dot)
+        nxt > last_i && break
+        sub = String(SubString(target, nxt, last_i))
+        cands = get(suffix_to_full, sub, nothing)
+        if cands !== nothing && length(cands) == 1
+            return cands[1]
+        end
+        pos = nxt
+    end
+    cands = get(suffix_to_full, target, nothing)
+    if cands !== nothing && length(cands) == 1
+        return cands[1]
+    end
+    return nothing
+end
+
 function lean_codegraph(dir::AbstractString)::LeanProofGraph
     isdir(dir) || throw(ArgumentError("lean_codegraph: directory not found: $dir"))
     t0 = time_ns()
     file_pairs = _lean_collect_files(dir)
-    known_mods = Set{String}(first(splitext(basename(rel))) for (rel, _) in file_pairs)
+    known_mods = Set{String}()
+    suffix_to_full = Dict{String, Vector{String}}()
+    for (rel, _) in file_pairs
+        mfull = _lean_rel_to_mod(rel)
+        push!(known_mods, mfull)
+        # Index all dot-suffixes so unambiguous imports resolve regardless of root prefix
+        parts = split(mfull, '.')
+        for idx in eachindex(parts)
+            suf = join(@view(parts[idx:end]), ".")
+            vec = get!(Vector{String}, suffix_to_full, suf)
+            push!(vec, mfull)
+        end
+    end
 
     modules = Dict{String, LeanModule}()
     decls = LeanDecl[]
     name_to_ids = Dict{String, Vector{Int}}()
 
     for (rel, fpath) in file_pairs
-        mod_name = first(splitext(basename(rel)))
+        mod_name = _lean_rel_to_mod(rel)
         raw_src = read(fpath, String)
         n_bytes = ncodeunits(raw_src)
         clean_lines = _lean_strip_comments(raw_src)
@@ -418,21 +464,26 @@ function lean_codegraph(dir::AbstractString)::LeanProofGraph
         file_noncomp_section = false
         starts = Tuple{Int, Symbol, String, String, Bool, Bool}[]
         prev_open_classical = false
+        in_import_header = true
 
         for (ln, raw_line) in enumerate(clean_lines)
             s = strip(raw_line)
             isempty(s) && continue
 
-            m_imp = match(_LEAN_RE_IMPORT, s)
-            if m_imp !== nothing
-                target = String(m_imp.captures[1])
-                short_mod = String(last(split(target, '.')))
-                if short_mod in known_mods
-                    push!(imp_int, short_mod)
-                else
-                    push!(imp_ext, target)
+            if in_import_header
+                m_imp = match(_LEAN_RE_IMPORT, s)
+                if m_imp !== nothing
+                    target = String(m_imp.captures[1])
+                    resolved = _lean_resolve_internal_import(target, known_mods, suffix_to_full)
+                    if resolved !== nothing
+                        push!(imp_int, resolved)
+                    else
+                        push!(imp_ext, target)
+                    end
+                    continue
                 end
-                continue
+                _lt_is_header_directive(s) && continue
+                in_import_header = false
             end
 
             if startswith(s, "noncomputable section")
@@ -841,6 +892,7 @@ const _LT_PAT_OFREDUCE = codeunits("ofReduceBool")
 const _LT_PAT_TRUSTC = codeunits("trustCompiler")
 const _LT_PAT_CCHOICE = codeunits("Classical.choice")
 const _LT_PAT_SKIPKTC = codeunits("skipKernelTC")
+const _LT_RE_UNSAFE_DECL = r"\bunsafe\s+(?:(?:private|protected|noncomputable|partial|scoped|local)\s+)*(?:def|axiom|theorem|lemma|structure|inductive|instance|opaque|abbrev|class|constant)\b"
 
 @inline function _lt_is_ident_byte(b::UInt8)::Bool
     return (UInt8('A') <= b <= UInt8('Z')) ||
@@ -941,27 +993,29 @@ end
 function _lt_parse_import(s::AbstractString)::Union{Nothing, String}
     t = strip(s)
     isempty(t) && return nothing
-    rest = if startswith(t, "public import all ")
-        strip(SubString(t, 19))
-    elseif startswith(t, "private import all ")
-        strip(SubString(t, 20))
-    elseif startswith(t, "public import ")
-        strip(SubString(t, 15))
-    elseif startswith(t, "private import ")
-        strip(SubString(t, 16))
-    elseif startswith(t, "meta import ")
-        strip(SubString(t, 13))
-    elseif startswith(t, "import all ")
-        strip(SubString(t, 12))
-    elseif startswith(t, "import ")
-        strip(SubString(t, 8))
-    else
-        return nothing
+    if startswith(t, "public ")
+        t = lstrip(SubString(t, 8))
+    elseif startswith(t, "private ")
+        t = lstrip(SubString(t, 9))
+    end
+    if startswith(t, "meta ")
+        t = lstrip(SubString(t, 6))
+    end
+    startswith(t, "import ") || return nothing
+    rest = lstrip(SubString(t, 8))
+    if startswith(rest, "all ")
+        rest = lstrip(SubString(rest, 5))
     end
     isempty(rest) && return nothing
     sp = findfirst(c -> c == ' ' || c == '\t' || c == '\r', rest)
     mod = sp === nothing ? String(rest) : String(SubString(rest, firstindex(rest), prevind(rest, sp)))
     return isempty(mod) ? nothing : mod
+end
+
+@inline function _lt_is_header_directive(t::AbstractString)::Bool
+    return isempty(t) || t == "module" || t == "prelude" ||
+           startswith(t, "module ") || startswith(t, "module\t") ||
+           startswith(t, "prelude ") || startswith(t, "prelude\t")
 end
 
 function _lt_short_snippet(s::String, maxlen::Int = 110)::String
@@ -1009,6 +1063,7 @@ function _lt_scan_file!(
     mod_imps = String[]
     block_depth = 0
     ln = 0
+    in_import_header = collect_imports
     io = open(full, "r")
     try
         while !eof(io)
@@ -1019,12 +1074,15 @@ function _lt_scan_file!(
             clean = String(copy(buf))
             cu = codeunits(clean)
 
-            if collect_imports && ln <= 64
+            if in_import_header
                 imp = _lt_parse_import(clean)
                 if imp !== nothing
                     push!(mod_imps, imp)
                     continue
                 end
+                t = strip(clean)
+                _lt_is_header_directive(t) && continue
+                in_import_header = false
             end
 
             _lt_has_word_bytes(cu, _LT_PAT_AXIOM) && _lt_record!(hit_counts, hits, :axiom, mod_name, rel, ln, clean, max_store)
@@ -1034,7 +1092,8 @@ function _lt_scan_file!(
             _lt_has_word_bytes(cu, _LT_PAT_OPAQUE) && _lt_record!(hit_counts, hits, :opaque, mod_name, rel, ln, clean, max_store)
             _lt_has_sub_bytes(cu, _LT_PAT_EXTERN) && _lt_record!(hit_counts, hits, :attr_extern, mod_name, rel, ln, clean, max_store)
             _lt_has_sub_bytes(cu, _LT_PAT_IMPLBY) && _lt_record!(hit_counts, hits, :attr_implemented_by, mod_name, rel, ln, clean, max_store)
-            _lt_has_word_bytes(cu, _LT_PAT_UNSAFE) && _lt_record!(hit_counts, hits, :unsafe, mod_name, rel, ln, clean, max_store)
+            (_lt_has_word_bytes(cu, _LT_PAT_UNSAFE) && occursin(_LT_RE_UNSAFE_DECL, clean)) &&
+                _lt_record!(hit_counts, hits, :unsafe, mod_name, rel, ln, clean, max_store)
             _lt_has_word_bytes(cu, _LT_PAT_PARTIAL) && _lt_record!(hit_counts, hits, :partial, mod_name, rel, ln, clean, max_store)
             _lt_has_word_bytes(cu, _LT_PAT_NATDEC) && _lt_record!(hit_counts, hits, :native_decide, mod_name, rel, ln, clean, max_store)
             _lt_has_word_bytes(cu, _LT_PAT_OFREDUCE) && _lt_record!(hit_counts, hits, :ofReduceBool, mod_name, rel, ln, clean, max_store)
@@ -1084,7 +1143,7 @@ function lean_trust_audit(
     sizehint!(buf, 1024)
 
     for (rel, full) in file_pairs
-        mod_name = replace(first(splitext(rel)), '/' => '.')
+        mod_name = _lean_rel_to_mod(rel)
         n_bytes += filesize(full)
         ln, mod_imps = _lt_scan_file!(full, mod_name, rel, buf, hit_counts, hits, max_hits_per_cat, true)
         n_lines += ln

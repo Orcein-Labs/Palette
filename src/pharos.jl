@@ -9,7 +9,8 @@ export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs,
        file_entry, absolute_files, unreferenced_exports,
        LeanDecl, LeanModule, LeanProofGraph, LeanCone, LeanSemanticPrediction, LeanStructuralTwin,
        LeanTrustHit, LeanTrustAuditResult,
-       lean_codegraph, lean_cone, lean_fingerprint, lean_decompile, lean_twins, lean_hubs, lean_trust_audit
+       lean_codegraph, lean_cone, lean_fingerprint, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
+       SymbolSlice, OutlineItem, SliceResult, outline, slice, bump_read_epoch!, read_epoch
 
 const INDEX_CACHE_FORMAT = 5
 
@@ -5691,6 +5692,245 @@ function diff_api(root_a::Union{AbstractString, CodeGraph}, root_b::Union{Abstra
         changed_structs = changed_structs,
         caller_deltas = caller_deltas,
     )
+end
+
+# ------------------------------------------------------------------------------
+# Palette v1.4 Tight-Beam AST Symbol Slicer (`outline`, `slice`, `bump_read_epoch!`)
+# Compaction-safe ETag contract: never silently suppresses slices unless the
+# caller explicitly supplies a matching `if_none_match` ETag and `force=false`.
+# ------------------------------------------------------------------------------
+
+const _JS = Base.JuliaSyntax
+const _SLICE_EMPTY_NODES = _JS.SyntaxNode[]
+const _READ_EPOCH = Ref{Int}(1)
+
+read_epoch()::Int = _READ_EPOCH[]
+
+"""
+    bump_read_epoch!() -> Int
+    Api.bump_read_epoch!() -> Int
+
+Advance the session read-epoch counter (e.g. after context compaction or rewind)
+so all prior `Api.slice` ETags fail `if_none_match` and re-emit full source text.
+"""
+function bump_read_epoch!()::Int
+    _READ_EPOCH[] += 1
+    return _READ_EPOCH[]
+end
+
+struct OutlineItem
+    name::String
+    kind::Symbol
+    start_line::Int
+    end_line::Int
+    signature::String
+end
+
+struct SymbolSlice
+    file::String
+    name::String
+    kind::Symbol
+    start_line::Int
+    end_line::Int
+    signature::String
+    source::String
+    total_file_lines::Int
+end
+
+struct SliceResult
+    file::String
+    symbol::String
+    unchanged::Bool
+    etag::String
+    epoch::Int
+    slices::Vector{SymbolSlice}
+    text::String
+end
+
+@inline function _sl_children(node::_JS.SyntaxNode)::Vector{_JS.SyntaxNode}
+    cs = _JS.children(node)
+    return cs === nothing ? _SLICE_EMPTY_NODES : cs
+end
+
+@inline function _sl_view(src::String, node::_JS.SyntaxNode)::SubString{String}
+    rng = _JS.byte_range(node)
+    lo = first(rng)
+    hi = last(rng)
+    (lo < 1 || hi < lo || lo > ncodeunits(src)) && return SubString(src, 1, 0)
+    hi_clamped = min(hi, ncodeunits(src))
+    hi_valid = prevind(src, hi_clamped + 1)
+    hi_valid < lo && return SubString(src, 1, 0)
+    return SubString(src, lo, hi_valid)
+end
+
+function _sl_dotted_name(src::String, node::_JS.SyntaxNode)::String
+    k = _JS.kind(node)
+    if k == _JS.K"Identifier"
+        return String(_sl_view(src, node))
+    elseif k == _JS.K"."
+        cs = _sl_children(node)
+        if length(cs) == 2
+            lhs = _sl_dotted_name(src, cs[1])
+            rhs = _sl_dotted_name(src, cs[2])
+            return isempty(lhs) ? rhs : (isempty(rhs) ? lhs : lhs * "." * rhs)
+        end
+    elseif k == _JS.K"quote"
+        cs = _sl_children(node)
+        length(cs) == 1 && return _sl_dotted_name(src, cs[1])
+    end
+    return ""
+end
+
+function _sl_head_name(src::String, sig::_JS.SyntaxNode)::String
+    k = _JS.kind(sig)
+    if k == _JS.K"where" || k == _JS.K"::" || k == _JS.K"<:" || k == _JS.K"curly"
+        cs = _sl_children(sig)
+        return isempty(cs) ? "" : _sl_head_name(src, cs[1])
+    elseif k == _JS.K"call"
+        cs = _sl_children(sig)
+        isempty(cs) && return ""
+        d = _sl_dotted_name(src, cs[1])
+        idx = findlast('.', d)
+        return idx === nothing ? d : String(SubString(d, nextind(d, idx)))
+    elseif k == _JS.K"Identifier"
+        return String(_sl_view(src, sig))
+    end
+    return ""
+end
+
+function _sl_first_sig(src::String, node::_JS.SyntaxNode; maxlen::Int = 110)::String
+    txt = _sl_view(src, node)
+    nl = findfirst('\n', txt)
+    first_ln = nl === nothing ? strip(txt) : strip(SubString(txt, firstindex(txt), prevind(txt, nl)))
+    s = replace(String(first_ln), r"\s+" => " ")
+    return length(s) <= maxlen ? s : String(first(s, maxlen - 3)) * "..."
+end
+
+function _sl_collect_defs!(
+    out::Vector{Tuple{String, Symbol, Int, Int, String}},
+    sf::_JS.SourceFile,
+    src::String,
+    node::_JS.SyntaxNode,
+    depth::Int = 0,
+)
+    depth > 48 && return nothing
+    k = _JS.kind(node)
+    cs = _sl_children(node)
+    if k == _JS.K"function" && !isempty(cs)
+        nm = _sl_head_name(src, cs[1])
+        if !isempty(nm)
+            push!(out, (nm, :function, Int(_JS.source_line(sf, _JS.first_byte(node))),
+                        Int(_JS.source_line(sf, _JS.last_byte(node))), _sl_first_sig(src, cs[1])))
+        end
+        return nothing
+    elseif k == _JS.K"macro" && !isempty(cs)
+        nm = _sl_head_name(src, cs[1])
+        if !isempty(nm)
+            push!(out, ("@" * nm, :macro, Int(_JS.source_line(sf, _JS.first_byte(node))),
+                        Int(_JS.source_line(sf, _JS.last_byte(node))), _sl_first_sig(src, cs[1])))
+        end
+        return nothing
+    elseif k == _JS.K"struct" && !isempty(cs)
+        head_idx = (_JS.kind(cs[1]) == _JS.K"mutable" && length(cs) >= 2) ? 2 : 1
+        nm = _sl_head_name(src, cs[head_idx])
+        if !isempty(nm)
+            push!(out, (nm, :struct, Int(_JS.source_line(sf, _JS.first_byte(node))),
+                        Int(_JS.source_line(sf, _JS.last_byte(node))), _sl_first_sig(src, node)))
+        end
+        return nothing
+    elseif k == _JS.K"const" && !isempty(cs)
+        assign = cs[1]
+        acs = _sl_children(assign)
+        if _JS.kind(assign) == _JS.K"=" && !isempty(acs) && _JS.kind(acs[1]) == _JS.K"Identifier"
+            nm = String(_sl_view(src, acs[1]))
+            push!(out, (nm, :const, Int(_JS.source_line(sf, _JS.first_byte(node))),
+                        Int(_JS.source_line(sf, _JS.last_byte(node))), _sl_first_sig(src, node)))
+        end
+        return nothing
+    elseif k == _JS.K"=" && length(cs) == 2
+        lhs_k = _JS.kind(cs[1])
+        if lhs_k == _JS.K"call" || lhs_k == _JS.K"where" || lhs_k == _JS.K"::"
+            nm = _sl_head_name(src, cs[1])
+            if !isempty(nm)
+                push!(out, (nm, :function, Int(_JS.source_line(sf, _JS.first_byte(node))),
+                            Int(_JS.source_line(sf, _JS.last_byte(node))), _sl_first_sig(src, cs[1])))
+                return nothing
+            end
+        end
+    end
+    for c in cs
+        _sl_collect_defs!(out, sf, src, c, depth + 1)
+    end
+    return nothing
+end
+
+"""
+    outline(path::AbstractString) -> Vector{OutlineItem}
+    Api.outline(path) -> Vector{OutlineItem}
+
+Return a compact 1-entry-per-symbol table of contents (`name`, `kind`, `start_line`,
+`end_line`, `signature`) for a Julia source file via zero-dep `Base.JuliaSyntax`.
+"""
+function outline(path::AbstractString)::Vector{OutlineItem}
+    ap = abspath(expanduser(String(path)))
+    isfile(ap) || throw(ArgumentError("Pharos.outline: file not found: $(ap)"))
+    src = read(ap, String)
+    sf = _JS.SourceFile(src)
+    tree = _JS.parseall(_JS.SyntaxNode, src; ignore_errors = true)
+    raw = Tuple{String, Symbol, Int, Int, String}[]
+    _sl_collect_defs!(raw, sf, src, tree, 0)
+    sort!(raw; by = x -> (x[3], x[4], x[1]))
+    return OutlineItem[OutlineItem(r[1], r[2], r[3], r[4], r[5]) for r in raw]
+end
+
+"""
+    slice(path::AbstractString, sym::Union{AbstractString, Symbol};
+          context_lines=0, if_none_match=nothing, force=false) -> SliceResult
+    Api.slice(path, sym; context_lines=0, if_none_match=nothing, force=false) -> SliceResult
+
+Extract only the target Julia symbol's exact line-numbered definition(s) instead of
+dumping an entire file. Compaction-safe: returns `unchanged=true` ONLY when caller
+explicitly passes a matching `if_none_match` ETag (`"e<epoch>:<sha16>"`) and `force=false`.
+"""
+function slice(
+    path::AbstractString,
+    sym::Union{AbstractString, Symbol};
+    context_lines::Int = 0,
+    if_none_match::Union{Nothing, AbstractString} = nothing,
+    force::Bool = false,
+)::SliceResult
+    ap = abspath(expanduser(String(path)))
+    isfile(ap) || throw(ArgumentError("Pharos.slice: file not found: $(ap)"))
+    src = read(ap, String)
+    lines = split(src, '\n')
+    n_lines = length(lines)
+    sf = _JS.SourceFile(src)
+    tree = _JS.parseall(_JS.SyntaxNode, src; ignore_errors = true)
+    raw = Tuple{String, Symbol, Int, Int, String}[]
+    _sl_collect_defs!(raw, sf, src, tree, 0)
+    want = String(sym)
+    slices = SymbolSlice[]
+    io = IOBuffer()
+    for (nm, kd, l1, l2, sig) in raw
+        (nm == want || (startswith(nm, "@") && SubString(nm, 2) == want)) || continue
+        a = max(1, l1 - context_lines)
+        b = min(n_lines, l2 + context_lines)
+        sbuf = IOBuffer()
+        for ln in a:b
+            println(sbuf, ln, ": ", lines[ln])
+        end
+        stxt = String(take!(sbuf))
+        push!(slices, SymbolSlice(ap, nm, kd, a, b, sig, stxt, n_lines))
+        println(io, "# $(basename(ap)):L$(a)-L$(b) ($(b - a + 1)/$(n_lines) lines) [$(kd) $(nm)]")
+        print(io, stxt)
+    end
+    full_text = isempty(slices) ? "0 matching symbols for `$(want)` in $(basename(ap))" : String(take!(io))
+    ep = _READ_EPOCH[]
+    etag = "e$(ep):" * String(SubString(bytes2hex(sha256(full_text)), 1, 16))
+    if !force && if_none_match !== nothing && String(if_none_match) == etag
+        return SliceResult(ap, want, true, etag, ep, SymbolSlice[], "UNCHANGED $(basename(ap)):$(want) (etag=$(etag))")
+    end
+    return SliceResult(ap, want, false, etag, ep, slices, full_text)
 end
 
 include("lean_ghidra.jl")

@@ -201,7 +201,7 @@ pub(crate) fn timeout_schema(limits: (f64, f64)) -> Value {
 /// The palette tool's arguments, as both the adapter and the router list them.
 pub(crate) fn palette_properties(limits: (f64, f64)) -> Map<String, Value> {
     let mut props = json!({
-        "code": {"type": "string"}, "source": {"type": "string"}, "view": {"enum": ["quiet", "full"]},
+        "code": {"type": "string"}, "source": {"type": "string"}, "view": {"enum": ["quiet", "full", "compact"]},
         "payload": {"oneOf": [{"type": "string"}, {"type": "object", "additionalProperties": {"type": "string"}}]},
         "ephemeral": {"type": "boolean"}, "timeout_s": timeout_schema(limits),
     });

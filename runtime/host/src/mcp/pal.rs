@@ -66,6 +66,7 @@ fn parse(argv: &[String], stdin: &mut dyn FnMut() -> Result<String, String>) -> 
                 if special_action.replace("reload_config").is_some() { return Err("--status and --reload are mutually exclusive".into()); }
             }
             "--full" => { args.insert("view".into(), "full".into()); }
+            "--compact" => { args.insert("view".into(), "compact".into()); }
             "--ephemeral" => { args.insert("ephemeral".into(), true.into()); }
             "--json" => json = true,
             "--tool" => tool = Some(value(&mut it, a)?),

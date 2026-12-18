@@ -2052,6 +2052,8 @@ impl Session<'_> {
             // durable world's adapter adopts the new validated snapshot.
             worker.stop_proc(r);
         }
+        let compact_view = name == "palette"
+            && forwarded.get("view").and_then(Value::as_str) == Some("compact");
         let result = worker.call(r, name, forwarded)?;
         let (mut value, is_error) = extract_child_event(result)?;
         let Some(fields) = value.as_object_mut() else { return Err(patch::no_attribute(&value, "update")) };
@@ -2059,14 +2061,21 @@ impl Session<'_> {
             Some(id) => id,
             None => r.generations.current_id()?,
         };
-        fields.insert("workspace_id".into(), entry["workspace_id"].clone());
-        fields.insert("workspace_scope".into(), entry["scope"].clone());
-        fields.insert("project_root_id".into(), entry["project_root_id"].clone());
-        fields.insert("lineage_id".into(), entry.get("lineage_id").cloned().unwrap_or(Value::Null));
-        fields.insert("generation_id".into(), json!(generation_id));
-        fields.insert("workspace_dir".into(), entry["workspace_dir"].clone());
-        fields.insert("legacy_shared".into(), entry.get("legacy").cloned().unwrap_or(json!(false)));
-        fields.insert("mode".into(), json!(worker.mode));
+        if compact_view {
+            let call_num = fields.get("call").and_then(Value::as_u64).unwrap_or(0);
+            if call_num <= 1 || is_error {
+                fields.insert("workspace_id".into(), entry["workspace_id"].clone());
+            }
+        } else {
+            fields.insert("workspace_id".into(), entry["workspace_id"].clone());
+            fields.insert("workspace_scope".into(), entry["scope"].clone());
+            fields.insert("project_root_id".into(), entry["project_root_id"].clone());
+            fields.insert("lineage_id".into(), entry.get("lineage_id").cloned().unwrap_or(Value::Null));
+            fields.insert("generation_id".into(), json!(generation_id));
+            fields.insert("workspace_dir".into(), entry["workspace_dir"].clone());
+            fields.insert("legacy_shared".into(), entry.get("legacy").cloned().unwrap_or(json!(false)));
+            fields.insert("mode".into(), json!(worker.mode));
+        }
         if name == "palette_control" && control_action.as_deref() == Some("status") {
             let active_config = r.config_snapshot();
             let effective_revision = worker.config_revision().unwrap_or_else(|| active_config.revision.to_string());

@@ -181,3 +181,174 @@ function with_digest(output::AbstractString)
     length(ordered) > length(shown) && push!(lines, "  … and $(length(ordered) - length(shown)) more")
     return join(lines, "\n") * "\n\n" * text
 end
+
+# ------------------------------------------------------------------------------
+# Palette v1.4 Tight-Beam Digesters: Julia Test Receipts & Workspace Stacktraces
+# ------------------------------------------------------------------------------
+
+const _TB_RE_FRAME_NUM = r"\A\s*\[(\d+)\]\s*(.+)\z"
+const _TB_RE_FRAME_LOC = r"\A\s*@\s*(?:([^\s]+)\s+)?(.+?):(\d+)(?:\s+\[[^\]]+\])?\s*\z"
+const _TB_RE_SHARD_SUM = r"===\s*SHARD SUMMARY:.*==="
+const _TB_RE_SWAPS = r"Swaps:\s*(\d+)"
+const _TB_RE_RSS = r"Maximum resident set size \(kbytes\):\s*(\d+)"
+const _TB_RE_ELAPSED = r"Elapsed \(wall clock\) time \([^)]*\):\s*([^\r\n]+)"
+const _TB_RE_STDLIB_PATH = r"(?:/\.julia/juliaup/|/share/julia/stdlib/|\./(?:Base|loading|boot|essentials|client|error|task)\.jl)"
+const _TB_RE_NOISE_LINE = r"\A\s*(?:Updating\s|Status\s|Precompiling|Compiling\s|\[\w{8}\]|Info:\s+Precompiling|\d+\s+dependenc|Progress\s|✓)"
+
+function _tb_is_workspace_frame(loc::AbstractString, repo_root::String)::Bool
+    occursin(_TB_RE_STDLIB_PATH, loc) && return false
+    isempty(repo_root) && return true
+    return occursin(repo_root, loc)
+end
+
+"""
+    digest_stacktrace(raw::AbstractString; repo_root="", max_frames=8) -> String
+    Api.digest_stacktrace(raw; repo_root="", max_frames=8) -> String
+
+Collapse noisy Julia error/test stacktraces into error headers plus workspace-only
+stack frames (stripping stdlib/Base/Pkg frames with an explicit omission count).
+"""
+function digest_stacktrace(raw::AbstractString; repo_root::AbstractString = "", max_frames::Int = 8)::String
+    text = strip_ansi(raw)
+    lines = split(text, '\n')
+    root_s = String(repo_root)
+    io = IOBuffer()
+    err_lines = String[]
+    kept_frames = String[]
+    omitted_stdlib = 0
+    in_trace = false
+    i = 1
+    n = length(lines)
+    while i <= n
+        sln = strip(lines[i])
+        if startswith(sln, "ERROR:") || occursin("Test Failed at", sln) ||
+           occursin("Error During Test at", sln) || occursin("Expression:", sln) || occursin("Evaluated:", sln)
+            push!(err_lines, String(sln))
+        elseif occursin("Stacktrace:", sln)
+            in_trace = true
+        elseif in_trace
+            mf = match(_TB_RE_FRAME_NUM, sln)
+            if mf !== nothing
+                fn_sig = strip(String(mf.captures[2]))
+                loc_str = ""
+                if i < n
+                    ml = match(_TB_RE_FRAME_LOC, strip(lines[i + 1]))
+                    if ml !== nothing
+                        loc_str = String(ml.captures[2]) * ":" * String(ml.captures[3])
+                        i += 1
+                    end
+                end
+                if _tb_is_workspace_frame(loc_str, root_s) && length(kept_frames) < max_frames
+                    push!(kept_frames, "  [$(mf.captures[1])] $(fn_sig) @ $(isempty(loc_str) ? "<inline>" : loc_str)")
+                else
+                    omitted_stdlib += 1
+                end
+            elseif isempty(sln)
+                in_trace = false
+            end
+        end
+        i += 1
+    end
+    for el in err_lines
+        println(io, el)
+    end
+    if !isempty(kept_frames) || omitted_stdlib > 0
+        println(io, "Frames (workspace only):")
+        for fr in kept_frames
+            println(io, fr)
+        end
+        omitted_stdlib > 0 && println(io, "  (+$(omitted_stdlib) stdlib/Base/Pkg frames omitted)")
+    end
+    out = strip(String(take!(io)))
+    return isempty(out) ? strip(text) : out
+end
+
+"""
+    digest_test_output(raw::AbstractString; repo_root="") -> String
+    Api.digest_test_output(raw; repo_root="") -> String
+
+Compress verbose `Pkg.test()`, sharded test, or certifier logs into a deterministic
+3-line pass receipt or a workspace-frames-only failure card (preserving `Swaps`/RSS).
+"""
+function digest_test_output(raw::AbstractString; repo_root::AbstractString = "")::String
+    s = strip_ansi(raw)
+    lines = split(s, '\n')
+    has_fail = occursin("Test Failed", s) || occursin("Error During Test", s) ||
+               occursin("ERROR:", s) || occursin("Some tests did not pass", s)
+
+    shard_line = ""
+    for ln in lines
+        m = match(_TB_RE_SHARD_SUM, ln)
+        m !== nothing && (shard_line = strip(String(ln)))
+    end
+
+    pass_tot = 0
+    fail_tot = 0
+    suites = 0
+    for ln in lines
+        occursin("Test Summary:", ln) && continue
+        occursin("|", ln) || continue
+        occursin("Pass", ln) && occursin("Total", ln) && continue
+        parts = split(ln, '|')
+        length(parts) == 2 || continue
+        nums = [tryparse(Int, String(tok)) for tok in split(strip(parts[2]))]
+        valid = Int[x for x in nums if x !== nothing]
+        if length(valid) == 2 && valid[1] == valid[2]
+            pass_tot += valid[1]
+            suites += 1
+        elseif length(valid) >= 3
+            pass_tot += valid[1]
+            fail_tot += valid[2]
+            suites += 1
+        end
+    end
+
+    m_sw = match(_TB_RE_SWAPS, s)
+    m_rss = match(_TB_RE_RSS, s)
+    m_el = match(_TB_RE_ELAPSED, s)
+    res_parts = String[]
+    m_el !== nothing && push!(res_parts, "elapsed=" * strip(String(m_el.captures[1])))
+    if m_rss !== nothing
+        rk = something(tryparse(Int, String(m_rss.captures[1])), 0)
+        push!(res_parts, "rss=$(round(rk / 1048576.0; digits = 2))GiB")
+    end
+    m_sw !== nothing && push!(res_parts, "Swaps:" * String(m_sw.captures[1]))
+
+    io = IOBuffer()
+    if !has_fail
+        if !isempty(shard_line)
+            println(io, "PASS | ", shard_line)
+        elseif suites > 0
+            println(io, "PASS | suites=$(suites) pass=$(pass_tot)/$(pass_tot) fail=0")
+        else
+            kept = String[]
+            for ln in lines
+                t = strip(ln)
+                isempty(t) && continue
+                occursin(_TB_RE_NOISE_LINE, t) && continue
+                if occursin("PASS", t) || occursin("CERTIFIED", t) || occursin("ALL ", t) || occursin("VERDICT", uppercase(t))
+                    push!(kept, String(t))
+                end
+            end
+            if isempty(kept)
+                non_noise = String[String(strip(ln)) for ln in lines if !isempty(strip(ln)) && !occursin(_TB_RE_NOISE_LINE, ln)]
+                tail_n = min(3, length(non_noise))
+                for ln in @view non_noise[(end - tail_n + 1):end]
+                    println(io, ln)
+                end
+            else
+                println(io, "PASS | ", length(kept), " verified lines:")
+                for ln in @view kept[1:min(5, length(kept))]
+                    println(io, "  ", ln)
+                end
+            end
+        end
+        isempty(res_parts) || println(io, "RES  | ", join(res_parts, " · "))
+        return strip(String(take!(io)))
+    end
+
+    println(io, "FAIL | suites=$(suites) pass=$(pass_tot) fail=$(max(fail_tot, 1))")
+    isempty(res_parts) || println(io, "RES  | ", join(res_parts, " · "))
+    println(io, digest_stacktrace(s; repo_root = repo_root))
+    return strip(String(take!(io)))
+end

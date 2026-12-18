@@ -1314,3 +1314,18 @@ function xray(n::Integer)
         "receipts" => "palette_control {\"action\":\"receipts\",\"call\":$n} returns the host's receipts for this call",
         "limits" => "Compile time, GC time and allocation are process-wide: work other tasks did during the call is counted. run = execution - compile - GC. Dispatch is recorded only in the traced context, memo hits only in the memoized one, replaced methods only in the reference one; each covers the outermost call of every top-level statement (dispatch, memo) or the whole call (references).")
 end
+
+"""
+    compact_turn_costs(costs::AbstractDict) -> Dict{String, Any}
+
+Return a compact numeric projection of a `TURN_COSTS` dictionary without the
+static 466-byte `limits` prose paragraph or null fields (used by `view="compact"`).
+"""
+function compact_turn_costs(costs::AbstractDict)::Dict{String, Any}
+    out = Dict{String, Any}()
+    for k in ("call", "execution_seconds", "compile_seconds", "gc_seconds", "allocated_bytes", "failed_phase")
+        v = get(costs, k, nothing)
+        v !== nothing && (out[k] = v)
+    end
+    return out
+end

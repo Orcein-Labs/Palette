@@ -709,6 +709,7 @@ const _HELP_TOOLS_SYMS = (
     :checkpoint!, :checkpoints, :diff_checkpoint, :restore_checkpoint!, :drop_checkpoint!,
     :branch!, :branches, :switch_branch!, :diff_branch, :counterfactual_eval, :merge_branch!, :drop_branch!,
     :scan_certifier, :perturb_certifier!, :render_certified_report, :verify_certified_report,
+    :slice, :outline, :bump_read_epoch!, :digest_test_output, :digest_stacktrace,
     :warm_neurallsp!, :lint, :promote, :tools,
 )
 
@@ -799,7 +800,8 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :check_files => :code, :patch_file => :code, :summary => :code,
     :neurallsp_available => :code, :warm_neurallsp! => :code, :lint => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
     :lean_codegraph => :code, :lean_cone => :code, :lean_decompile => :code, :lean_twins => :code, :lean_hubs => :code,
-    :lean_trust_audit => :code,
+    :lean_trust_audit => :code, :slice => :code, :outline => :code, :bump_read_epoch! => :code, :read_epoch => :code,
+    :digest_test_output => :code, :digest_stacktrace => :code,
     # :perf
     :bench => :perf, :bench_compare => :perf, Symbol("@bench") => :perf,
     Symbol("@alloc_barrier") => :perf, :alloc_breakdown => :perf,
@@ -976,6 +978,26 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
     :lean_trust_audit => (
         "Api.lean_trust_audit(\"/path/to/src\"; roots=[\"Statements.Main\"])",
         "Streaming O(1)-file-RAM scanner (~195k lines/s) for axiom/sorry/admit/unsafe/native_decide/extern + exact transitive import cone.",
+    ),
+    :slice => (
+        "res = Api.slice(\"src/foo.jl\", :my_fn; if_none_match=prev_etag, force=false)",
+        "AST symbol slicer (8x-29x smaller than read_file); compaction-safe ETag only returns unchanged=true when caller supplies matching if_none_match.",
+    ),
+    :outline => (
+        "Api.outline(\"src/foo.jl\")",
+        "1-line-per-symbol table of contents (#Lstart-Lend + signature) via zero-dep Base.JuliaSyntax.",
+    ),
+    :bump_read_epoch! => (
+        "Api.bump_read_epoch!()",
+        "Advances the session read epoch after context compaction/rewind so prior Api.slice ETags force full re-emission.",
+    ),
+    :digest_test_output => (
+        "Api.digest_test_output(raw_log; repo_root=\"/path/to/repo\")",
+        "Compresses verbose Pkg.test()/certifier output into a 3-line PASS receipt or workspace-only FAIL card (10x-103x smaller).",
+    ),
+    :digest_stacktrace => (
+        "Api.digest_stacktrace(raw_err; repo_root=\"/path/to/repo\")",
+        "Strips noisy Julia stdlib/Base/Pkg stack frames and keeps workspace frames + exact omission count.",
     ),
     :warm_neurallsp! => (
         "Api.warm_neurallsp!(; path=nothing)",

@@ -236,8 +236,35 @@ pub(crate) fn round3(x: f64) -> f64 {
 /// A tool reply's quiet form: changed bindings instead of the inventory,
 /// and none of the empty or bookkeeping fields. `view` is the bindings
 /// seen in this epoch so far, as (name, row) in first-seen order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ViewMode {
+    Quiet,
+    Full,
+    Compact,
+}
+
+fn compact_costs_value(costs: &Value) -> Value {
+    let Some(obj) = costs.as_object() else { return costs.clone() };
+    let mut out = Map::new();
+    for key in ["call", "execution_seconds", "compile_seconds", "gc_seconds", "allocated_bytes", "failed_phase"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() {
+                out.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 pub(crate) fn project_result(event: &Map<String, Value>, full: bool, ephemeral: bool,
                              view: &mut (Vec<(String, Value)>, Value)) -> Map<String, Value> {
+    project_result_mode(event, if full { ViewMode::Full } else { ViewMode::Quiet }, ephemeral, view)
+}
+
+pub(crate) fn project_result_mode(event: &Map<String, Value>, mode: ViewMode, ephemeral: bool,
+                                  view: &mut (Vec<(String, Value)>, Value)) -> Map<String, Value> {
+    let full = mode == ViewMode::Full;
+    let compact = mode == ViewMode::Compact;
     let mut result = event.clone();
     if let (Some(Value::Array(rows)), false) = (event.get("bindings"), ephemeral) {
         let mut current: Vec<(String, Value)> = Vec::new();
@@ -268,7 +295,14 @@ pub(crate) fn project_result(event: &Map<String, Value>, full: bool, ephemeral: 
         if !full {
             result.remove("bindings");
             if !changed.is_empty() || !absent.is_empty() {
-                result.insert("binding_changes".into(), json!({"new_or_changed": changed, "no_longer_listed": absent}));
+                if compact {
+                    let mut bc = Map::new();
+                    if !changed.is_empty() { bc.insert("changed".into(), Value::Array(changed)); }
+                    if !absent.is_empty() { bc.insert("removed".into(), Value::Array(absent)); }
+                    result.insert("binding_changes".into(), Value::Object(bc));
+                } else {
+                    result.insert("binding_changes".into(), json!({"new_or_changed": changed, "no_longer_listed": absent}));
+                }
             }
             if rows.len() >= 200 {
                 result.insert("binding_observation".into(), json!("Inventory lists at most 200 bindings; no longer listed does not prove deletion. Inspect varinfo() for the full world."));
@@ -284,10 +318,29 @@ pub(crate) fn project_result(event: &Map<String, Value>, full: bool, ephemeral: 
     }
     if result.contains_key("costs") && result.get("success") != Some(&Value::Bool(false)) {
         result.remove("costs");
+    } else if compact {
+        if let Some(c) = result.get("costs").cloned() {
+            let trimmed = compact_costs_value(&c);
+            if trimmed.as_object().is_some_and(|m| !m.is_empty()) {
+                result.insert("costs".into(), trimmed);
+            } else {
+                result.remove("costs");
+            }
+        }
     }
     for key in ["display", "error", "output", "revival", "reloads", "retired_snapshot", "call", "costs", "context", "transport_shortened"] {
         if matches!(result.get(key), None | Some(Value::Null)) || result.get(key) == Some(&json!("")) {
             result.remove(key);
+        }
+    }
+    if compact {
+        if result.get("data").is_some_and(Value::is_null) {
+            result.remove("data");
+        }
+        result.remove("epoch");
+        result.remove("session");
+        if result.get("revival").and_then(|v| v.get("state")).and_then(Value::as_str) == Some("fresh_empty_world") {
+            result.remove("revival");
         }
     }
     if result.get("interrupted") == Some(&Value::Bool(false)) {
@@ -877,10 +930,11 @@ impl Adapter {
     }
 
     fn execute(&mut self, mut args: Map<String, Value>) -> Result<Map<String, Value>, Fault> {
-        let full = match args.remove("view").unwrap_or_else(|| json!("quiet")).as_str() {
-            Some("quiet") => false,
-            Some("full") => true,
-            _ => return Err(Fault::value("view must be quiet or full")),
+        let view_mode = match args.remove("view").unwrap_or_else(|| json!("quiet")).as_str() {
+            Some("quiet") => ViewMode::Quiet,
+            Some("full") => ViewMode::Full,
+            Some("compact") => ViewMode::Compact,
+            _ => return Err(Fault::value("view must be quiet, full, or compact")),
         };
         let rid = util::hex(32);
         let ephemeral = args.get("ephemeral") == Some(&Value::Bool(true));
@@ -924,10 +978,12 @@ impl Adapter {
                     // the next independent call starts a session from the saved state.
                     self.stop();
                 }
-                let mut result = project_result(&event, full, ephemeral, &mut self.bindings);
-                result.insert("mode".into(), json!(self.effective_mode()));
-                if let Some(revision) = self.effective_config_revision() {
-                    result.insert("config_revision".into(), json!(revision));
+                let mut result = project_result_mode(&event, view_mode, ephemeral, &mut self.bindings);
+                if view_mode != ViewMode::Compact {
+                    result.insert("mode".into(), json!(self.effective_mode()));
+                    if let Some(revision) = self.effective_config_revision() {
+                        result.insert("config_revision".into(), json!(revision));
+                    }
                 }
                 if clamped {
                     result.insert("timeout_clamped".into(), json!(true));
@@ -1592,5 +1648,43 @@ mod tests {
         let _ = decoy.kill();
         let _ = decoy.wait();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compact_view_strips_limits_prose_and_boilerplate_while_full_is_lossless() {
+        let Value::Object(event) = json!({
+            "call": 4,
+            "success": false,
+            "output": "hi\n",
+            "error": "boom",
+            "data": null,
+            "epoch": "ep-1",
+            "session": {"state": "prepared"},
+            "revival": {"state": "fresh_empty_world", "lost": []},
+            "costs": {
+                "call": 4,
+                "execution_seconds": 0.012,
+                "compile_seconds": 0.002,
+                "allocated_bytes": 4096,
+                "failed_phase": "execution",
+                "limits": "Execution includes parsing, lowering, import/compilation and bookkeeping..."
+            }
+        }) else { unreachable!() };
+        let mut b_full = (Vec::new(), Value::Null);
+        let full_res = project_result_mode(&event, ViewMode::Full, false, &mut b_full);
+        assert!(full_res["costs"].get("limits").is_some());
+        assert!(full_res.contains_key("revival"));
+        assert!(full_res.contains_key("epoch"));
+
+        let mut b_compact = (Vec::new(), Value::Null);
+        let compact_res = project_result_mode(&event, ViewMode::Compact, false, &mut b_compact);
+        assert_eq!(compact_res["output"], json!("hi\n"));
+        assert_eq!(compact_res["error"], json!("boom"));
+        assert!(compact_res["costs"].get("limits").is_none());
+        assert_eq!(compact_res["costs"]["execution_seconds"], json!(0.012));
+        assert!(!compact_res.contains_key("data"));
+        assert!(!compact_res.contains_key("revival"));
+        assert!(!compact_res.contains_key("epoch"));
+        assert!(!compact_res.contains_key("session"));
     }
 }
