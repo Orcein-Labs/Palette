@@ -460,6 +460,8 @@ function refresh_active_codegraph!(; files=nothing, full::Bool=false)
     return _cite_codegraph!(g, key)
 end
 
+refresh_active_codegraph!(g::Pharos.CodeGraph; files=nothing, full::Bool=false) = Pharos.refresh!(g; files, full)
+
 """
     codegraph!(root::AbstractString) -> Pharos.CodeGraph
     codegraph!(nothing) -> Nothing
@@ -494,18 +496,13 @@ end
 codegraph!() = default_codegraph_root()
 
 """
-    use_codegraph!(g::Pharos.CodeGraph) -> Pharos.CodeGraph
-    use_codegraph!(root::AbstractString) -> Pharos.CodeGraph
+    use_codegraph!(g_or_root) -> Pharos.CodeGraph
     use_codegraph!(nothing) -> Nothing
 
-Bind `g` (e.g. returned by `Palette.codegraph(external_path)`) or `root` as the
-active session `CodeGraph` so parameterless `Api.definitions(name)` and
-`Api.callers(name)` resolve against it instead of falling back to `WORKSPACE_ROOT[]`.
+Alias for `codegraph!`: binds an external `CodeGraph` or root path as the active session
+graph so parameterless `Api.definitions`/`Api.callers` resolve against it.
 """
-use_codegraph!(g::Pharos.CodeGraph) = codegraph!(g)
-use_codegraph!(root::AbstractString) = codegraph!(root)
-use_codegraph!(::Nothing) = codegraph!(nothing)
-use_codegraph!() = codegraph!()
+const use_codegraph! = codegraph!
 
 import .Pharos: definitions, callers, locate, grep_defs, audit_structs, find_duplicates, fields, callgraph, format_impact, find_callers_across, dupes
 
@@ -689,57 +686,35 @@ function summary(target::Union{Nothing, AbstractString}=nothing; max_files::Int=
     return Pharos._summarize_graph(g; max_files)
 end
 
-Api.definitions(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; match::Symbol=:exact, kwargs...) =
-    definitions(g, name; match, kwargs...)
-Api.definitions(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
-    definitions(g, name; match, kwargs...)
-Api.callers(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; match::Symbol=:exact, kwargs...) =
-    callers(g, name; match, kwargs...)
-Api.callers(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
-    callers(g, name; match, kwargs...)
-Api.locate(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; match::Symbol=:exact, kwargs...) =
-    locate(g, name; match, kwargs...)
-Api.locate(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; match::Symbol=:exact, kwargs...) =
-    locate(g, name; match, kwargs...)
-Api.references(g::Pharos.CodeGraph, name::Union{AbstractString, Symbol}; kwargs...) =
-    references(g, name; kwargs...)
-Api.references(name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; kwargs...) =
-    references(g, name; kwargs...)
-Api.fields(g::Pharos.CodeGraph, struct_name::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact) =
-    fields(struct_name, g; path_prefix, match)
-Api.fields(struct_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; path_prefix::AbstractString="", match::Symbol=:exact) =
-    fields(struct_name, g; path_prefix, match)
-Api.callgraph(g::Pharos.CodeGraph, fn_name::Union{AbstractString, Symbol}; depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
-    callgraph(fn_name, g; depth, direction, path_prefix, max_nodes, include_operators)
-Api.callgraph(fn_name::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
-    callgraph(fn_name, g; depth, direction, path_prefix, max_nodes, include_operators)
-Api.pharos_impact(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
-    pharos_impact(g, sym; max_depth, path_prefix, kwargs...)
-Api.pharos_impact(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
-    pharos_impact(g, sym; max_depth, path_prefix, kwargs...)
-Api.sniper_tests(root::AbstractString; kwargs...) = sniper_tests(root; kwargs...)
-Api.sniper_tests(g::Pharos.CodeGraph; kwargs...) = sniper_tests(g; kwargs...)
-Api.find_callers_across(g::Pharos.CodeGraph, sym::Union{AbstractString, Symbol}; path_prefix::AbstractString="", match::Symbol=:exact) =
-    find_callers_across(g, sym; path_prefix, match)
-Api.find_callers_across(sym::Union{AbstractString, Symbol}, g::Pharos.CodeGraph; path_prefix::AbstractString="", match::Symbol=:exact) =
-    find_callers_across(g, sym; path_prefix, match)
-Api.dupes(g::Pharos.CodeGraph; kwargs...) = Pharos.dupes(g; kwargs...)
-Api.dupes(gs::AbstractVector{Pharos.CodeGraph}; kwargs...) = Pharos.dupes(gs; kwargs...)
-Api.grep_defs(g::Pharos.CodeGraph, pattern::Union{AbstractString, Regex}; path_prefix::AbstractString="", exts=nothing, kwargs...) =
-    grep_defs(g, pattern; path_prefix, exts, kwargs...)
-Api.grep_defs(pattern::Union{AbstractString, Regex}, g::Pharos.CodeGraph; path_prefix::AbstractString="", exts=nothing, kwargs...) =
-    grep_defs(g, pattern; path_prefix, exts, kwargs...)
-Api.audit_structs(g::Pharos.CodeGraph; path_prefix::AbstractString="") =
-    Pharos.audit_structs(g; path_prefix)
-Api.audit_structs(root::AbstractString; path_prefix::AbstractString="") =
-    Pharos.audit_structs(codegraph(root); path_prefix)
-Api.find_duplicates(g::Pharos.CodeGraph; kwargs...) = Pharos.find_duplicates(g; kwargs...)
-Api.find_duplicates(gs::AbstractVector{Pharos.CodeGraph}; kwargs...) = Pharos.find_duplicates(gs; kwargs...)
-Api.summary(g::Pharos.CodeGraph; max_files::Int=50) = summary(g; max_files)
-Api.codegraph(g::Pharos.CodeGraph) = codegraph(g)
-Api.codegraph!(g::Pharos.CodeGraph) = codegraph!(g)
-Api.use_codegraph!(g::Pharos.CodeGraph) = use_codegraph!(g)
-Api.refresh!(g::Pharos.CodeGraph; files=nothing, full::Bool=false) = Pharos.refresh!(g; files, full)
+function _render_lab_help_topic(title::String, syms::Tuple{Vararg{Symbol}})::String
+    io = IOBuffer()
+    println(io, title, ":")
+    for s in syms
+        rec = get(_LAB_RECIPES, s, nothing)
+        if rec !== nothing
+            println(io, "  ", rec[1], "  — ", rec[2])
+        else
+            println(io, "  Api.", s, "(...)")
+        end
+    end
+    return String(take!(io))
+end
+
+const _HELP_TOOLS_SYMS = (
+    :pin, :map_budgeted, :bench, :bench_compare, :alloc_breakdown,
+    :inspect_ir, :inspect_ircode, :inspect_effects, :certify_kernel, :warntype_summary,
+    :use_codegraph!, :pharos_impact, :find_callers_across, :dupes, :definitions, :patch_file,
+    :sandbox_eval, :pkg_test, :revival_summary_mode!, :prune_completed_processes!,
+    :clear_scratch!, :reinclude_module!, :reset_bindings!,
+    :checkpoint!, :checkpoints, :diff_checkpoint, :restore_checkpoint!, :drop_checkpoint!,
+    :branch!, :branches, :switch_branch!, :diff_branch, :counterfactual_eval, :merge_branch!, :drop_branch!,
+    :scan_certifier, :perturb_certifier!, :render_certified_report, :verify_certified_report,
+    :warm_neurallsp!, :lint, :promote, :tools,
+)
+
+const _HELP_JOBS_SYMS = (
+    :sandbox_eval, :pkg_test, :spawn_job, :poll_job, :read_job_log, :wait_job, :kill_job, :list_jobs,
+)
 
 const _PALETTE_HELP_TOPICS = Dict{Symbol, String}(
     :pharos => Pharos._PHAROS_HELP_TEXT,
@@ -751,45 +726,6 @@ Palette Execution Contexts:
   context="memoized"   Memoizes top-level statement calls across identical inputs.
   context="budgeted"   Enforces `budget={"seconds": s, "bytes": n}`.
   Palette.context!(name; seconds=..., bytes=...) sets a session default; `nothing` clears it.
-""",
-    :tools => """
-Palette Session & Code Tools:
-  Api.pin(fn, :name; lazy=false)   Zero-byte snapshot pin (rebuilt lazily on revival).
-  Api.map_budgeted(f, xs; budget_s=20.0, chunk=16)  Yielding chunked map with soft budget cutoff.
-  Api.bench(f, args...) / @bench   Warmup + median/min/alloc benchmark.
-  Api.bench_compare(f_before, f_after, args...; samples=21, warmup=2, check_parity=true, atol=0.0, rtol=0.0, mutate_reset=nothing)
-                                   Interleaved A/B timing, alloc & semantic parity gate.
-  Api.alloc_breakdown(f, args...; warmup=1) Post-warmup @allocated, wall_ns, return_type & value.
-  Api.inspect_ir(f, tt; llvm=false) Compact IRCode + Effects + EscapeAnalysis (+ optional LLVM SIMD/GC certifier).
-  Api.inspect_ircode(f, tt)        Structured IR audit (any_ssa_indices, dynamic_call_sites, alloc_sites).
-  Api.inspect_effects(f, tt)       Decoded Julia 1.12 infer_effects flags & is_pure_read_only.
-  Api.certify_kernel(f, tt, args...; allow_any=false, allow_alloc=false, allow_mut=false, warmup=1)
-  Api.warntype_summary(f, args...) Compact Type/Union/Any inference check.
-  Api.use_codegraph!(g_or_root)    Bind an external CodeGraph as active for parameterless Api.definitions/callers.
-  Api.pharos_impact(sym; root=nothing, max_depth=3, all=false, timeout_s=10.0) / Api.format_impact(res)
-  Api.find_callers_across(sym; ...) / Api.dupes(; min_copies=2) / Api.definitions(sym; snippet_lines=8)
-  Api.patch_file(path, target, replacement; dry_run=false, check_syntax=true) Atomic exact-match edit + Pharos refresh.
-  Api.sandbox_eval(code; ...) / Api.pkg_test(pkg_dir; ...)  Clean subprocess verification & package tests (see :jobs).
-  Api.revival_summary_mode!(:compact|:full)  Configure 1-line compact or full revival summary.
-  Api.prune_completed_processes!() Drop exited Base.Process / ProcessChain handles in workspace.
-  Api.clear_scratch!(; include_jobs=false, dry_run=false) Clean workspace scratch safely (protects running jobs).
-  Api.reinclude_module!(path)      Isolated reload without polluting Main/eval_module.
-  Api.reset_bindings!(:x, ...)     Remove stale bindings cleanly.
-  Api.checkpoint!(:name) / Api.checkpoints(:workspace|:world) / Api.diff_checkpoint(:a, :b) / Api.restore_checkpoint!(:name) / Api.drop_checkpoint!(:name)  Structural CoW workspace snapshots.
-  Api.branch!(:hyp; from=active) / Api.branches() / Api.switch_branch!(:hyp) / Api.diff_branch(:hyp, :main) / Api.counterfactual_eval(:hyp, code; keep=false) / Api.merge_branch!(:hyp; dry_run=true) / Api.drop_branch!(:hyp)  Persistent O(1)-fork Merkle HAMT counterfactual branches (Treg Laws 1 & 4 isolated, explicit opt-in merge).
-  Api.promote(:f) / Api.tools()    Promote session helper to `.palette/tools/`.
-""",
-    :jobs => """
-Palette Async Detached Background Jobs & Subprocess Isolation:
-  Api.sandbox_eval(code; check_bounds=:auto, max_threads=1, nthreads=1, timeout_s=30.0, project=nothing, env=Dict())
-  Api.pkg_test(pkg_dir; offline=true, max_threads=1, timeout_s=600)
-  Api.spawn_job(code_or_file; name="", project=nothing, nthreads=1, blas_threads=1)
-  Api.spawn_job(cmd::Cmd; name="", cwd=pwd(), env=nothing)
-  Api.poll_job(job_id; tail_lines=20)
-  Api.read_job_log(job_id; offset=0, max_bytes=16384, tail_lines=nothing)
-  Api.wait_job(job_id; timeout_s=30.0, interval_s=0.1)
-  Api.kill_job(job_id; grace_s=2.0)
-  Api.list_jobs(; include_finished=true)
 """,
 )
 
@@ -810,8 +746,10 @@ function help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing)
     end
     key = topic isa Module ? Symbol(lowercase(string(nameof(topic)))) :
           Symbol(lowercase(strip(string(topic))))
+    key === :tools && return _render_lab_help_topic("Palette Session & Code Tools", _HELP_TOOLS_SYMS)
+    key === :jobs && return _render_lab_help_topic("Palette Async Detached Background Jobs & Subprocess Isolation", _HELP_JOBS_SYMS)
     haskey(_PALETTE_HELP_TOPICS, key) && return _PALETTE_HELP_TOPICS[key]
-    avail = join(sort!(collect(keys(_PALETTE_HELP_TOPICS))), ", ")
+    avail = join(sort!(Symbol[:contexts, :jobs, :pharos, :tools]), ", ")
     throw(ArgumentError("unknown help topic $(repr(topic)) (available: $avail; or search live tools with Api.lab($(repr(string(topic)))))"))
 end
 
@@ -859,7 +797,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :sniper_tests => :code, :workspace_git_board => :code,
     :gguf_kv => :code, :gguf_summary => :code,
     :check_files => :code, :patch_file => :code, :summary => :code,
-    :neurallsp_available => :code, :lint => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
+    :neurallsp_available => :code, :warm_neurallsp! => :code, :lint => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
     :lean_codegraph => :code, :lean_cone => :code, :lean_decompile => :code, :lean_twins => :code, :lean_hubs => :code,
     :lean_trust_audit => :code,
     # :perf
@@ -1038,6 +976,10 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
     :lean_trust_audit => (
         "Api.lean_trust_audit(\"/path/to/src\"; roots=[\"Statements.Main\"])",
         "Streaming O(1)-file-RAM scanner (~195k lines/s) for axiom/sorry/admit/unsafe/native_decide/extern + exact transitive import cone.",
+    ),
+    :warm_neurallsp! => (
+        "Api.warm_neurallsp!(; path=nothing)",
+        "Warm-loads optional NeuralLSP once in-process (auto-detecting LOAD_PATH, PALETTE_NEURALLSP_PATH, or sibling NeuralLSP) for sub-50ms lints.",
     ),
     :warntype_summary => (
         "Api.warntype_summary(f, x)",
@@ -1337,8 +1279,22 @@ function _lab_signatures(sym::Symbol, @nospecialize(val))::Vector{String}
     elseif startswith(s, "@")
         return String["$s expr  (or Api.$s)"]
     elseif val isa Function
+        target_fn = val
+        ms = collect(methods(val))
+        if length(ms) == 1 && occursin("args...; kwargs...", sprint(show, ms[1]))
+            alias = get(_LAB_DOC_ALIASES, sym, sym)
+            for (mmod, s_try) in ((Palette, sym), (Palette, alias), (Pharos, sym), (Pharos, alias))
+                if isdefined(mmod, s_try)
+                    cand = getfield(mmod, s_try)
+                    if cand isa Function && cand !== val
+                        target_fn = cand
+                        break
+                    end
+                end
+            end
+        end
         sigs = String[]
-        for m in methods(val)
+        for m in methods(target_fn)
             sig = _lab_clean_method_sig(m, sym)
             sig in sigs || push!(sigs, sig)
             length(sigs) >= 4 && break

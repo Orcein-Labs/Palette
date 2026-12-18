@@ -112,12 +112,14 @@ isdefined(@__MODULE__, :Pharos) || (const Pharos = Palette.Pharos)
     end
 
     @testset "W2-3: PaletteNeuralLSPExt unloaded contract, weakdep Project.toml & live refresh/patch_file hook" begin
-        @test !Palette.neurallsp_available()
-        @test !Api.neurallsp_available()
-        expected_msg = "Load NeuralLSP (using NeuralLSP) to enable automatic NeuralLSP diagnostics"
-        @test Palette.lint_on_refresh(String[]) == expected_msg
-        @test Api.lint_file("nonexistent.jl") == expected_msg
-        @test Api.lint_project(".") == expected_msg
+        withenv("PALETTE_NEURALLSP_PATH" => "0") do
+            @test !Palette.neurallsp_available()
+            @test !Api.neurallsp_available()
+            expected_msg = "Load NeuralLSP (using NeuralLSP) to enable automatic NeuralLSP diagnostics"
+            @test Palette.lint_on_refresh(String[]) == expected_msg
+            @test Api.lint_file("nonexistent.jl") == expected_msg
+            @test Api.lint_project(".") == expected_msg
+        end
 
         proj = Base.parsed_toml(joinpath(dirname(@__DIR__), "Project.toml"))
         @test !haskey(get(proj, "deps", Dict{String, Any}()), "NeuralLSP")

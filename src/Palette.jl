@@ -168,21 +168,99 @@ is loaded in the current Julia session, or `false` when unloaded.
 neurallsp_available()::Bool = _NEURALLSP_BINDER[] !== nothing
 
 const _NEURALLSP_PKGID = Base.PkgId(Base.UUID("e7b3c9d1-4a2f-4e8b-9c10-2d6f8a1e3b5c"), "NeuralLSP")
+const _NEURALLSP_UUID_STR = "e7b3c9d1-4a2f-4e8b-9c10-2d6f8a1e3b5c"
+const _NEURALLSP_SOURCE = Ref{String}("")
+const _NEURALLSP_DISABLED_VALS = ("0", "false", "off", "none")
 
-# In-process loader for NeuralLSP: loads the package into `Base.loaded_modules` via
-# `Base.require` (triggering `PaletteNeuralLSPExt.__init__`) in the current Julia
-# process WITHOUT importing `NeuralLSP` exports into `Main` or the user's session
-# module, avoiding namespace collisions while keeping warm sub-10ms lint calls.
-function _try_load_neurallsp_no_main!()::Bool
-    neurallsp_available() && return true
-    Base.locate_package(_NEURALLSP_PKGID) === nothing && return false
-    try
-        Base.require(_NEURALLSP_PKGID)
+function _is_valid_neurallsp_dir(dir::AbstractString)::Bool
+    pt = joinpath(String(dir), "Project.toml")
+    isfile(pt) || return false
+    txt = try
+        read(pt, String)
     catch err
         (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
         return false
     end
+    return occursin(_NEURALLSP_UUID_STR, txt)
+end
+
+function _discover_neurallsp_dir(; path::Union{Nothing, AbstractString} = nothing)::String
+    if path !== nothing
+        p = abspath(expanduser(String(path)))
+        return _is_valid_neurallsp_dir(p) ? p : ""
+    end
+    env_raw = strip(get(ENV, "PALETTE_NEURALLSP_PATH", get(ENV, "PALETTE_NLSP_ROOT", "")))
+    if !isempty(env_raw)
+        lowercase(env_raw) in _NEURALLSP_DISABLED_VALS && return ""
+        p = abspath(expanduser(env_raw))
+        return _is_valid_neurallsp_dir(p) ? p : ""
+    end
+    pkg_root = dirname(@__DIR__)
+    for rel in (
+        joinpath(pkg_root, "..", "NeuralLSP"),
+        joinpath(pkg_root, "..", "Orcein Stack", "NeuralLSP"),
+        joinpath(pkg_root, "..", "..", "Orcein Stack", "NeuralLSP"),
+    )
+        cand = normpath(rel)
+        _is_valid_neurallsp_dir(cand) && return cand
+    end
+    return ""
+end
+
+# In-process warm loader for NeuralLSP: loads the package into `Base.loaded_modules` via
+# `Base.require` (triggering `PaletteNeuralLSPExt.__init__` and reusing precompiled `.ji`
+# caches) WITHOUT importing `NeuralLSP` exports into `Main` or the user's session module.
+# Auto-discovers `ENV["PALETTE_NEURALLSP_PATH"]` or a sibling `NeuralLSP` checkout when not
+# already on `LOAD_PATH`, and gracefully returns `false` when disabled or absent.
+function _try_load_neurallsp_no_main!(; path::Union{Nothing, AbstractString} = nothing)::Bool
+    neurallsp_available() && return true
+    if path === nothing
+        env_raw = lowercase(strip(get(ENV, "PALETTE_NEURALLSP_PATH", "")))
+        env_raw in _NEURALLSP_DISABLED_VALS && return false
+    end
+    if path === nothing && Base.locate_package(_NEURALLSP_PKGID) !== nothing
+        try
+            Base.require(_NEURALLSP_PKGID)
+            neurallsp_available() && (_NEURALLSP_SOURCE[] = "load_path")
+        catch err
+            (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+            return false
+        end
+        return neurallsp_available()
+    end
+    nlsp_dir = _discover_neurallsp_dir(; path = path)
+    isempty(nlsp_dir) && return false
+    pushed = !(nlsp_dir in Base.LOAD_PATH)
+    pushed && push!(Base.LOAD_PATH, nlsp_dir)
+    try
+        Base.require(_NEURALLSP_PKGID)
+        neurallsp_available() && (_NEURALLSP_SOURCE[] = nlsp_dir)
+    catch err
+        (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
+        return false
+    finally
+        if pushed
+            idx = findlast(==(nlsp_dir), Base.LOAD_PATH)
+            idx !== nothing && deleteat!(Base.LOAD_PATH, idx)
+        end
+    end
     return neurallsp_available()
+end
+
+"""
+    warm_neurallsp!(; path=nothing) -> NamedTuple{(:available, :elapsed_ms, :source), Tuple{Bool, Float64, String}}
+    Api.warm_neurallsp!(; path=nothing)
+
+Warm-load the optional `NeuralLSP` weakdep once in the persistent worker (auto-detecting
+`LOAD_PATH`, `ENV["PALETTE_NEURALLSP_PATH"]`, or sibling `../NeuralLSP`), eliminating the
+cold-subprocess lint tax while keeping standalone `Palette` zero-dependency when absent.
+"""
+function warm_neurallsp!(; path::Union{Nothing, AbstractString} = nothing)
+    t0 = time_ns()
+    ok = _try_load_neurallsp_no_main!(; path = path)
+    dt_ms = (time_ns() - t0) / 1.0e6
+    src = ok ? (isempty(_NEURALLSP_SOURCE[]) ? "loaded" : _NEURALLSP_SOURCE[]) : ""
+    return (available = ok, elapsed_ms = dt_ms, source = src)
 end
 
 function _register_neurallsp_extension!(
@@ -1277,35 +1355,32 @@ authority. It is not the whole package: a model exploring that would find
 """
 module Api
 import ..Palette
-host_request(rtype::AbstractString, payload::AbstractDict=Dict{String,Any}()) = Palette.host_request(rtype, payload)
-runtime(action::AbstractString, payload::AbstractDict=Dict{String,Any}()) = Palette.runtime(action, payload)
+
+macro _api_forward(target, syms_expr)
+    syms_expr isa Expr && syms_expr.head === :tuple || error("@_api_forward expects a tuple of symbols")
+    blk = Expr(:block)
+    for s in syms_expr.args
+        s isa Symbol || error("@_api_forward entries must be symbols, got $(s)")
+        push!(blk.args, :($(esc(s))(args...; kwargs...) = $(esc(target)).$(s)(args...; kwargs...)))
+    end
+    return blk
+end
+
+macro _api_forward_alias(target, pairs_expr)
+    pairs_expr isa Expr && pairs_expr.head === :tuple || error("@_api_forward_alias expects a tuple of `alias => orig` pairs")
+    blk = Expr(:block)
+    for pr in pairs_expr.args
+        (pr isa Expr && pr.head === :call && length(pr.args) == 3 && pr.args[1] === :(=>)) ||
+            error("@_api_forward_alias expects `alias => orig`, got $(pr)")
+        a, orig = pr.args[2], pr.args[3]
+        push!(blk.args, :($(esc(a))(args...; kwargs...) = $(esc(target)).$(orig)(args...; kwargs...)))
+    end
+    return blk
+end
+
 const rlm = Palette.rlm
-request_capability(category::String, params::Dict=Dict{String,Any}(); kwargs...) =
-    Palette.request_capability(category, params; kwargs...)
-host_command(name::AbstractString, args::AbstractString...; kwargs...) = Palette.host_command(name, args...; kwargs...)
-host_command(name::AbstractString, args::AbstractVector{<:AbstractString}; kwargs...) =
-    Palette.host_command(name, args; kwargs...)
-host_command_poll(job::AbstractString) = Palette.host_command_poll(job)
-host_command_wait(job::AbstractString; kw...) = Palette.host_command_wait(job; kw...)
-host_command_cancel(job::AbstractString) = Palette.host_command_cancel(job)
-host_jobs(; kwargs...) = Palette.host_jobs(; kwargs...)
-host_commands(; kwargs...) = Palette.host_commands(; kwargs...)
-fs_digest(paths::Vector{String}) = Palette.fs_digest(paths)
 reloads() = deepcopy(Palette.RELOAD_REPORTS)
 revival() = deepcopy(Palette.REVIVAL_OBSERVATION[])
-revival_mode() = Palette.revival_mode()
-revival_mode!(mode::Union{Symbol, AbstractString}) = Palette.revival_mode!(mode)
-revival_summary_mode() = Palette.revival_summary_mode()
-revival_summary_mode!(mode::Union{Nothing, Symbol, AbstractString}) = Palette.revival_summary_mode!(mode)
-materialize_revival!(; revival_summary::Union{Nothing, Symbol, AbstractString}=nothing) =
-    Palette.materialize_revival!(; revival_summary)
-prune_completed_processes!(mod::Module=Palette.get_kernel_state().eval_module) =
-    Palette.prune_completed_processes!(mod)
-fitness_report(; path::AbstractString=Palette.telemetry_path()) = Palette.fitness_report(; path)
-telemetry_path(; create::Bool=false) = Palette.telemetry_path(; create)
-version(; workspace_root::AbstractString=Palette.WORKSPACE_ROOT[]) = Palette.version(; workspace_root)
-with_reference(f, args...; kw...) = Palette.with_reference(f, args...; kw...)
-checkpoint(name::AbstractString; note::AbstractString="") = Palette.checkpoint(name; note)
 checkpoints() = (Palette.WORKSPACE_CHECKPOINTS_USED[] || isempty(Palette.STATE_DIR[])) ?
     Palette.workspace_checkpoints() : Palette.checkpoints()
 function checkpoints(which::Symbol)
@@ -1313,181 +1388,13 @@ function checkpoints(which::Symbol)
     which === :world && return Palette.checkpoints()
     throw(ArgumentError("unknown checkpoints view :$which (expected :workspace or :world)"))
 end
-forget_checkpoint(name::AbstractString) = Palette.forget_checkpoint(name)
-checkpoint!(name::Symbol; mod::Union{Nothing, Module}=nothing) = Palette.checkpoint!(name; mod)
-diff_checkpoint(from::Symbol, to::Union{Nothing, Symbol}=nothing; mod::Union{Nothing, Module}=nothing) =
-    Palette.diff_checkpoint(from, to; mod)
-restore_checkpoint!(name::Symbol; mod::Union{Nothing, Module}=nothing) = Palette.restore_checkpoint!(name; mod)
-drop_checkpoint!(name::Symbol) = Palette.drop_checkpoint!(name)
-branch!(name::Symbol; from::Union{Nothing, Symbol}=nothing, switch::Bool=false, mod::Union{Nothing, Module}=nothing) =
-    Palette.branch!(name; from, switch, mod)
-branches(; mod::Union{Nothing, Module}=nothing) = Palette.branches(; mod)
-active_branch(; mod::Union{Nothing, Module}=nothing) = Palette.active_branch(; mod)
-switch_branch!(name::Symbol; mod::Union{Nothing, Module}=nothing) = Palette.switch_branch!(name; mod)
-diff_branch(branch_name::Symbol, base_name::Symbol=:main; mod::Union{Nothing, Module}=nothing) =
-    Palette.diff_branch(branch_name, base_name; mod)
-counterfactual_eval(branch_name::Symbol, code::AbstractString; from::Union{Nothing, Symbol}=nothing,
-                    keep::Bool=false, mod::Union{Nothing, Module}=nothing) =
-    Palette.counterfactual_eval(branch_name, code; from, keep, mod)
-merge_branch!(source::Symbol; into::Union{Nothing, Symbol}=nothing, dry_run::Bool=true, mod::Union{Nothing, Module}=nothing) =
-    Palette.merge_branch!(source; into, dry_run, mod)
-drop_branch!(name::Symbol; mod::Union{Nothing, Module}=nothing) = Palette.drop_branch!(name; mod)
-jobs() = Palette.task_observations()
-taskinfo(t::Task) = Palette.task_observation(t)
-environment(name::AbstractString) = Palette.package_environment(name)
-provenance(name::Symbol; strong::Bool=false) = Palette.binding_provenance(name; strong)
 world() = Palette.get_kernel_state().eval_module
 worldinfo() = Dict("module" => string(nameof(world())), "epoch" => Palette.TASK_EPOCH[], "main_is_world" => Palette.latest_global(world(), :Main) === world(), "host_main_is_world" => world() === Main)
-bash(script::AbstractString) = Palette.run_bash(script)
-sh_quote(s::AbstractString) = Palette.sh_quote(s)
-sh_timeout(cmd::AbstractString, secs::Real) = Palette.sh_timeout(cmd, secs)
-sh_timeout(cmd::Cmd, secs::Real) = Palette.sh_timeout(cmd, secs)
-read_artifact(path::AbstractString; kwargs...) = Palette.read_artifact(path; kwargs...)
-changes(; acknowledge::Bool=false) = Palette.changes_since_ack(; acknowledge)
 costs() = deepcopy(Palette.TURN_COSTS)
-xray(n::Integer) = Palette.xray(n)
-xray(f::Function, args...; ir::Bool=false) = Palette.xray(f, args...; ir)
-compare(f_ref, f_cand, inputs; atol::Real=0.0, rtol::Real=0.0) = Palette.compare(f_ref, f_cand, inputs; atol, rtol)
-context!(name; kw...) = Palette.context!(name; kw...)
-reference!(f, sig::Type{<:Tuple}, impl) = Palette.reference!(f, sig, impl)
-references() = Palette.references()
-references(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kind::Union{Nothing, Symbol}=nothing, exts=nothing, kwargs...) =
-    Palette.references(name; graph, root, match, kind, exts, kwargs...)
-forget_reference!(f, sig::Type{<:Tuple}) = Palette.forget_reference!(f, sig)
-promote(name::Symbol; doc::Union{Nothing, AbstractString}=nothing) = Palette.promote_tool(name; doc)
-tools() = Palette.tool_index()
-trust(name::Symbol) = Palette.trust_request(name)
-codegraph(root::AbstractString=Palette.default_codegraph_root(); kwargs...) = Palette.codegraph(root; kwargs...)
-codegraph!(root::Union{Nothing, AbstractString}) = Palette.codegraph!(root)
-codegraph!() = Palette.codegraph!()
-use_codegraph!(root::Union{Nothing, AbstractString}) = Palette.use_codegraph!(root)
-use_codegraph!() = Palette.use_codegraph!()
-codegraphs() = Palette.codegraphs()
-refresh!(; files=nothing, full::Bool=false) = Palette.refresh_active_codegraph!(; files, full)
-definitions(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
-    Palette.definitions(name; graph, root, match, kwargs...)
-callers(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
-    Palette.callers(name; graph, root, match, kwargs...)
-locate(name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, match::Symbol=:exact, kwargs...) =
-    Palette.locate(name; graph, root, match, kwargs...)
-grep_defs(pattern::Union{AbstractString, Regex}; graph=nothing, path_prefix::AbstractString="", root=nothing, exts=nothing, kwargs...) =
-    Palette.grep_defs(pattern; graph, path_prefix, root, exts, kwargs...)
-audit_structs(; graph=nothing, root=nothing, path_prefix::AbstractString="") =
-    Palette.audit_structs(; graph, root, path_prefix)
-find_duplicates(; graph=nothing, root=nothing, kwargs...) =
-    Palette.find_duplicates(; graph, root, kwargs...)
-dupes(; graph=nothing, root=nothing, kwargs...) =
-    Palette.dupes(; graph, root, kwargs...)
-fields(struct_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, path_prefix::AbstractString="", match::Symbol=:exact) =
-    Palette.fields(struct_name; graph, root, path_prefix, match)
-callgraph(fn_name::Union{AbstractString, Symbol}; graph=nothing, root=nothing, depth::Int=2, direction::Symbol=:both, path_prefix::AbstractString="", max_nodes::Int=64, include_operators::Bool=false) =
-    Palette.callgraph(fn_name; graph, root, depth, direction, path_prefix, max_nodes, include_operators)
-pharos_impact(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, max_depth::Int=3, path_prefix::AbstractString="", kwargs...) =
-    Palette.pharos_impact(sym; graph, root, max_depth, path_prefix, kwargs...)
-format_impact(res) = Palette.format_impact(res)
-sniper_tests(; graph=nothing, root=nothing, kwargs...) = Palette.sniper_tests(; graph, root, kwargs...)
-find_callers_across(sym::Union{AbstractString, Symbol}; graph=nothing, root=nothing, path_prefix::AbstractString="", match::Symbol=:exact) =
-    Palette.find_callers_across(sym; graph, root, path_prefix, match)
-check_files(paths; graph=nothing, root=nothing) =
-    Palette.check_files(paths; graph, root)
-workspace_git_board(roots::AbstractVector{<:AbstractString}) = Palette.workspace_git_board(roots)
-workspace_git_board(root::AbstractString=Palette.default_codegraph_root()) = Palette.workspace_git_board(root)
-gguf_kv(path::AbstractString, key::AbstractString; default=nothing) = Palette.gguf_kv(path, key; default)
-gguf_summary(path::AbstractString; max_str_len::Int=4096) = Palette.gguf_summary(path; max_str_len)
-help(topic::Union{Nothing, Symbol, AbstractString, Module}=nothing) = Palette.help(topic)
-lab(query::Union{Nothing, Symbol, AbstractString, Function, Module}=nothing; limit::Int=8) = Palette.lab(query; limit)
-bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, dims::Tuple{Vararg{Integer}}; offset::Integer=0) where {T} =
-    Palette.bind_mmap(name, path, T, dims; offset)
-bind_mmap(name::Symbol, path::AbstractString, ::Type{T}, len::Integer; offset::Integer=0) where {T} =
-    Palette.bind_mmap(name, path, T, len; offset)
-pin(fn::Function, name::Symbol; lazy::Bool=false) = Palette.pin(fn, name; lazy)
-pin(name::Symbol, fn::Function; lazy::Bool=false) = Palette.pin(fn, name; lazy)
-pin(name::Symbol) = Palette.pin(name)
-unpin(name::Symbol) = Palette.unpin(name)
-pinned() = Palette.pinned()
-map_budgeted(f, xs; budget_s::Real=20.0, chunk::Integer=16) =
-    Palette.map_budgeted(f, xs; budget_s, chunk)
-ephemeral!(sym::Symbol) = Palette.ephemeral!(sym)
-ephemeral!(syms::Symbol...) = Palette.ephemeral!(syms...)
-unephemeral!(sym::Symbol) = Palette.unephemeral!(sym)
-ephemerals() = Palette.ephemerals()
-safe_summarysize(x; kwargs...) = Palette.safe_summarysize(x; kwargs...)
-macro ephemeral(ex)
-    return Palette._ephemeral_macro_expand(ex)
-end
-isolate_module(name::Symbol, path::AbstractString; reset::Bool=true) =
-    Palette.isolate_module(name, path; reset)
-reset_sandbox_module!(name::Symbol) = Palette.reset_sandbox_module!(name)
-sandbox_modules() = Palette.sandbox_modules()
-reinclude_module!(path::AbstractString; mod_name::Union{Nothing, Symbol}=nothing, into::Union{Nothing, Module}=nothing) =
-    Palette.reinclude_module!(path; mod_name, into)
-reinclude_module!(mod_name::Symbol, path::AbstractString; into::Union{Nothing, Module}=nothing) =
-    Palette.reinclude_module!(mod_name, path; into)
-reset_bindings!(syms::Symbol...; mod::Union{Nothing, Module}=nothing) =
-    Palette.reset_bindings!(syms...; mod)
-reset_bindings!(syms::AbstractVector{Symbol}; mod::Union{Nothing, Module}=nothing) =
-    Palette.reset_bindings!(syms; mod)
-eval_isolated(code::AbstractString; entry::Union{Nothing, Symbol}=nothing, args=(), kwargs=NamedTuple(), tests::Union{Nothing, AbstractString}=nothing) =
-    Palette.eval_isolated(code; entry, args, kwargs, tests)
-depot_mode() = Palette.depot_mode()
-enable_shared_depot!(path::AbstractString=joinpath(homedir(), ".julia")) = Palette.enable_shared_depot!(path)
-reload_methods!(path::AbstractString; mod::Module=Palette.get_kernel_state().eval_module) =
-    Palette.reload_methods!(path; mod)
-pin_cache!(key::Union{Symbol, AbstractString}, val; kwargs...) = Palette.pin_cache!(key, val; kwargs...)
-get_cache(key::Union{Symbol, AbstractString}; kwargs...) = Palette.get_cache(key; kwargs...)
-cache_get!(builder::Function, key::Union{Symbol, AbstractString}; kwargs...) =
-    Palette.cache_get!(builder, key; kwargs...)
-clear_cache!(; kwargs...) = Palette.clear_cache!(; kwargs...)
-clear_cache!(key::Union{Symbol, AbstractString}; kwargs...) = Palette.clear_cache!(key; kwargs...)
-summary(target::Union{Nothing, AbstractString}=nothing; max_files::Int=50) =
-    Palette.summary(target; max_files)
-bench(f::F, args::Vararg{Any, N}; warmup::Int=2, samples::Int=11) where {F, N} =
-    Palette.bench(f, args...; warmup, samples)
-bench_compare(f_before::F1, f_after::F2, args::Vararg{Any, N};
-              samples::Int=21, warmup::Int=2, check_parity::Bool=true,
-              atol::Union{Symbol, Real}=0.0, rtol::Union{Symbol, Real}=0.0, mutate_reset=nothing) where {F1, F2, N} =
-    Palette.bench_compare(f_before, f_after, args...; samples, warmup, check_parity, atol, rtol, mutate_reset)
-macro bench(ex, opts...)
-    return Palette._bench_macro_expand(ex, opts)
-end
-macro alloc_barrier(ex)
-    return Palette._alloc_barrier_macro_expand(ex)
-end
-warntype_summary(f, args...) = Palette.warntype_summary(f, args...)
-warntype_summary_call(f, args...) = Palette.warntype_summary_call(f, args...)
-inspect_ir(f, args...; kwargs...) = Palette.inspect_ir(f, args...; kwargs...)
-inspect_ircode(f, args...) = Palette.inspect_ircode(f, args...)
-inspect_effects(f, args...) = Palette.inspect_effects(f, args...)
-alloc_breakdown(f, args...; warmup::Int=1) = Palette.alloc_breakdown(f, args...; warmup)
-certify_kernel(f, tt, args...; allow_any::Bool=false, allow_alloc::Bool=false, allow_mut::Bool=false, warmup::Int=1) =
-    Palette.certify_kernel(f, tt, args...; allow_any, allow_alloc, allow_mut, warmup)
-scratch_dir(; create::Bool=true) = Palette.scratch_dir(; create)
-jobs_dir(; create::Bool=true) = Palette.jobs_dir(; create)
-clear_scratch!(; kwargs...) = Palette.clear_scratch!(; kwargs...)
-spawn_job(cmd::Cmd; kwargs...) = Palette.spawn_job(cmd; kwargs...)
-spawn_job(code_or_file::AbstractString; kwargs...) = Palette.spawn_job(code_or_file; kwargs...)
-poll_job(job_id::AbstractString; kwargs...) = Palette.poll_job(job_id; kwargs...)
-read_job_log(job_id::AbstractString; kwargs...) = Palette.read_job_log(job_id; kwargs...)
-kill_job(job_id::AbstractString; kwargs...) = Palette.kill_job(job_id; kwargs...)
-wait_job(job_id::AbstractString; kwargs...) = Palette.wait_job(job_id; kwargs...)
-list_jobs(; kwargs...) = Palette.list_jobs(; kwargs...)
-patch_file(path::AbstractString, target::AbstractString, replacement::AbstractString; kwargs...) =
-    Palette.patch_file(path, target, replacement; kwargs...)
-sandbox_eval(code::AbstractString; kwargs...) = Palette.sandbox_eval(code; kwargs...)
-pkg_test(pkg_dir::AbstractString; kwargs...) = Palette.pkg_test(pkg_dir; kwargs...)
-set_blas_threads!(n::Integer) = Palette.set_blas_threads!(n)
-get_blas_threads() = Palette.get_blas_threads()
-serve_unix_socket(handler::Function, path::AbstractString; kwargs...) =
-    Palette.serve_unix_socket(handler, path; kwargs...)
-stop!(handle) = Palette.stop!(handle)
-check_private_isolation(; kwargs...) = Palette.check_private_isolation(; kwargs...)
-private_lab_root() = Palette.private_lab_root()
-configure_private_lab!(; kwargs...) = Palette.configure_private_lab!(; kwargs...)
 function costs(n::Integer)
     haskey(Palette.TURN_COSTS, n) || error("no phase observations retained for call $n")
     return deepcopy(Palette.TURN_COSTS[n])
 end
-
 """
     Palette.output(n) -> String
 
@@ -1497,44 +1404,58 @@ function output(n::Integer)
     haskey(Palette.OUTPUTS, n) && return Palette.OUTPUTS[n]
     error("call $n printed nothing, or is older than the last $(Palette.KEEP_OUTPUTS) calls")
 end
+macro ephemeral(ex)
+    return Palette._ephemeral_macro_expand(ex)
+end
+macro bench(ex, opts...)
+    return Palette._bench_macro_expand(ex, opts)
+end
+macro alloc_barrier(ex)
+    return Palette._alloc_barrier_macro_expand(ex)
+end
 
-"""
-    Palette.stress(cmd; n = 200, jobs = 8, seconds = 45)
+@_api_forward Palette (
+    host_request, runtime, request_capability,
+    host_command, host_command_poll, host_command_wait, host_command_cancel, host_jobs, host_commands,
+    fs_digest, revival_mode, revival_mode!, revival_summary_mode, revival_summary_mode!,
+    materialize_revival!, prune_completed_processes!, fitness_report, telemetry_path, version,
+    with_reference, checkpoint, forget_checkpoint, checkpoint!, diff_checkpoint, restore_checkpoint!, drop_checkpoint!,
+    branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!,
+    sh_quote, sh_timeout, read_artifact, xray, compare, context!, reference!, references, forget_reference!,
+    codegraph, codegraph!, use_codegraph!, codegraphs,
+    definitions, callers, locate, grep_defs, audit_structs, find_duplicates, dupes, fields, callgraph,
+    pharos_impact, format_impact, sniper_tests, find_callers_across, check_files,
+    workspace_git_board, gguf_kv, gguf_summary, help, lab,
+    bind_mmap, pin, unpin, pinned, map_budgeted, ephemeral!, unephemeral!, ephemerals, safe_summarysize,
+    isolate_module, reset_sandbox_module!, sandbox_modules, reinclude_module!, reset_bindings!, eval_isolated,
+    depot_mode, enable_shared_depot!, reload_methods!, pin_cache!, get_cache, cache_get!, clear_cache!, summary,
+    bench, bench_compare, warntype_summary, warntype_summary_call, inspect_ir, inspect_ircode, inspect_effects,
+    alloc_breakdown, certify_kernel, scratch_dir, jobs_dir, clear_scratch!,
+    spawn_job, poll_job, read_job_log, kill_job, wait_job, list_jobs, patch_file, sandbox_eval, pkg_test,
+    set_blas_threads!, get_blas_threads, serve_unix_socket, stop!,
+    check_private_isolation, private_lab_root, configure_private_lab!, stress,
+    orceincore_available, omniscient, physics_warp,
+    neurallsp_available, warm_neurallsp!, lint, lint_on_refresh, lint_file, lint_project,
+    export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_guard, gate_receipt,
+    scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report,
+)
 
-Run the shell command `cmd` `n` times, `jobs` at a time, and report the exit
-codes and the first failing run; run `i` sees `STRESS_RUN=i`.
-"""
-stress(cmd::AbstractString; kwargs...) = Palette.stress(cmd; kwargs...)
-orceincore_available() = Palette.orceincore_available()
-omniscient(args...; kwargs...) = Palette.omniscient(args...; kwargs...)
-physics_warp(args...; kwargs...) = Palette.physics_warp(args...; kwargs...)
-neurallsp_available() = Palette.neurallsp_available()
-lint(path::AbstractString=Palette.default_codegraph_root()) = Palette.lint(path)
-lint(paths::AbstractVector{<:AbstractString}) = Palette.lint(paths)
-lint_on_refresh(paths::AbstractVector{<:AbstractString}; target::AbstractString="pharos_refresh") =
-    Palette.lint_on_refresh(paths; target)
-lint_file(path::AbstractString) = Palette.lint_file(path)
-lint_project(root::AbstractString=Palette.default_codegraph_root()) = Palette.lint_project(root)
-export_state(path::Union{Nothing, AbstractString}=nothing; kwargs...) = Palette.export_state(path; kwargs...)
-revive_verified(bundle_or_path::Union{AbstractString, AbstractDict}; kwargs...) = Palette.revive_verified(bundle_or_path; kwargs...)
-sandbox_env(paths::AbstractString...; kwargs...) = Palette.sandbox_env(paths...; kwargs...)
-diff_api(root_a, root_b; kwargs...) = Palette.Pharos.diff_api(root_a, root_b; kwargs...)
-preflight(f::Function, args...) = Palette.preflight(f, args...)
-sys_pulse(; kwargs...) = Palette.sys_pulse(; kwargs...)
-mem_guard(; kwargs...) = Palette.mem_guard(; kwargs...)
-gate_receipt(; kwargs...) = Palette.gate_receipt(; kwargs...)
-scan_certifier(path::AbstractString; kwargs...) = Palette.scan_certifier(path; kwargs...)
-perturb_certifier!(path::AbstractString; kwargs...) = Palette.perturb_certifier!(path; kwargs...)
-render_certified_report(template::AbstractString, tokens::AbstractDict{<:AbstractString, <:AbstractString}; kwargs...) =
-    Palette.render_certified_report(template, tokens; kwargs...)
-verify_certified_report(template::AbstractString, actual_report::AbstractString, tokens::AbstractDict{<:AbstractString, <:AbstractString}; kwargs...) =
-    Palette.verify_certified_report(template, actual_report, tokens; kwargs...)
-lean_codegraph(dir::AbstractString) = Palette.Pharos.lean_codegraph(dir)
-lean_cone(g, sym::AbstractString) = Palette.Pharos.lean_cone(g, sym)
-lean_decompile(g, sym_or_id) = Palette.Pharos.lean_decompile(g, sym_or_id)
-lean_twins(g; kwargs...) = Palette.Pharos.lean_twins(g; kwargs...)
-lean_hubs(g; kwargs...) = Palette.Pharos.lean_hubs(g; kwargs...)
-lean_trust_audit(dir::AbstractString; kwargs...) = Palette.Pharos.lean_trust_audit(dir; kwargs...)
+@_api_forward_alias Palette (
+    jobs => task_observations,
+    taskinfo => task_observation,
+    environment => package_environment,
+    provenance => binding_provenance,
+    bash => run_bash,
+    changes => changes_since_ack,
+    promote => promote_tool,
+    tools => tool_index,
+    trust => trust_request,
+    refresh! => refresh_active_codegraph!,
+)
+
+@_api_forward Pharos (
+    diff_api, lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
+)
 end
 
 # Bindings the kernel creates in every session module. They are not the
@@ -5413,16 +5334,11 @@ export checkpoint!, workspace_checkpoints, diff_checkpoint, restore_checkpoint!,
 export branch!, branches, active_branch, switch_branch!, diff_branch, counterfactual_eval, merge_branch!, drop_branch!
 export CounterfactualViolation, BranchConflictError, check_counterfactual_source!
 export bench_compare, compare, pharos_impact, format_impact, find_callers_across, dupes, sniper_tests, lab, workspace_git_board, gguf_kv, gguf_summary
-export export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_guard, gate_receipt, register_gpu_vram_hook!
+export export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_guard, gate_receipt, register_gpu_vram_hook!, warm_neurallsp!
 export CertPinSite, CertScanResult, CertMutantOutcome, CertPerturbResult, CertReportVerifyResult
 export scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report
+import .Pharos: lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit
 export lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit
-lean_codegraph(dir::AbstractString) = Pharos.lean_codegraph(dir)
-lean_cone(g::Pharos.LeanProofGraph, sym::AbstractString) = Pharos.lean_cone(g, sym)
-lean_decompile(g::Pharos.LeanProofGraph, sym_or_id) = Pharos.lean_decompile(g, sym_or_id)
-lean_twins(g::Pharos.LeanProofGraph; kwargs...) = Pharos.lean_twins(g; kwargs...)
-lean_hubs(g::Pharos.LeanProofGraph; kwargs...) = Pharos.lean_hubs(g; kwargs...)
-lean_trust_audit(dir::AbstractString; kwargs...) = Pharos.lean_trust_audit(dir; kwargs...)
 
 """
     ephemeral_main(code)

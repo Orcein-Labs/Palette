@@ -2848,35 +2848,12 @@ function find_duplicates(gs::AbstractVector{CodeGraph};
                          kinds=_DUP_DEFAULT_KINDS,
                          path_prefix::AbstractString="",
                          across_files::Bool=true)
-    kind_set = Set{Symbol}(kinds)
-    prefix = _norm_relpath(path_prefix)
+    res = dupes(gs; min_copies=2, kinds=kinds, path_prefix=path_prefix, unique_files_only=across_files)
     Loc = NamedTuple{(:root, :file, :line, :location, :kind), Tuple{String, String, Int, String, Symbol}}
-    groups = Dict{Tuple{Symbol, String}, Vector{Loc}}()
-    for g in gs
-        for (path, e) in g.files
-            _prefix_match(path, prefix) || continue
-            norm_path = _norm_relpath(path)
-            for d in e.definitions
-                d.kind in kind_set || continue
-                cat = _dup_kind_category(d.kind)
-                locs = get!(Vector{Loc}, groups, (cat, d.name))
-                push!(locs, (
-                    root=g.root,
-                    file=norm_path,
-                    line=d.line,
-                    location="$(norm_path):$(d.line)",
-                    kind=d.kind,
-                ))
-            end
-        end
-    end
-    out = NamedTuple{(:name, :kind, :count, :locations), Tuple{String, Symbol, Int, Vector{Loc}}}[]
-    for ((cat, name), locs) in groups
-        sort!(locs; by=l -> (l.root, l.file, l.line))
-        n_distinct = across_files ? length(unique((l.root, l.file) for l in locs)) : length(locs)
-        n_distinct > 1 || continue
-        push!(out, (name=name, kind=cat, count=length(locs), locations=locs))
-    end
+    out = NamedTuple{(:name, :kind, :count, :locations), Tuple{String, Symbol, Int, Vector{Loc}}}[
+        (name=item.name, kind=item.kind, count=item.count, locations=item.locations)
+        for item in res.duplicate_symbols
+    ]
     return sort!(out; by=t -> (-t.count, string(t.kind), t.name))
 end
 
