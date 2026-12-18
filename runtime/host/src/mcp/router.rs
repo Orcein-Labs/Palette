@@ -1910,6 +1910,7 @@ struct Session<'a> {
     r: &'a Router,
     capabilities: Map<String, Value>,
     caller: Option<String>,
+    local_socket: bool,
 }
 
 impl Session<'_> {
@@ -2028,8 +2029,12 @@ impl Session<'_> {
         let control_action = args.get("action").and_then(Value::as_str).map(str::to_string);
         let mut forwarded: Map<String, Value> = args.into_iter().filter(|(k, _)| !ROUTING.contains(&k.as_str())).collect();
         if name == "palette" {
+            forwarded.remove("_local_direct");
             if let Some(caller) = &self.caller {
                 forwarded.insert("caller".into(), json!(caller));
+                if self.local_socket && caller == "pal" {
+                    forwarded.insert("_local_direct".into(), json!(true));
+                }
             }
         }
         let worker = r.child_for_mode(&entry, mode.clone());
@@ -2098,11 +2103,11 @@ impl Session<'_> {
 }
 
 /// Serves MCP frames from `input` to `out` until the input ends.
-fn serve_stream(r: &Router, input: &Lines, out: &mut dyn Write) -> Result<(), Fault> {
+fn serve_stream(r: &Router, input: &Lines, out: &mut dyn Write, local_socket: bool) -> Result<(), Fault> {
     let roots: Vec<PathBuf> = patch::patch_roots_from_env(env)?.values().map(path_value).collect::<Result<_, _>>()?;
     let protected = legacy_state_protected_paths(r);
     disjoint(&roots, &protected, NONE)?;
-    let mut session = Session { r, capabilities: Map::new(), caller: None };
+    let mut session = Session { r, capabilities: Map::new(), caller: None, local_socket };
     let mut write_buf = Vec::with_capacity(4096);
     loop {
         let raw = match input.recv() {
@@ -2427,7 +2432,7 @@ fn serve_connection(r: &Router, stream: UnixStream) {
     let Ok(reader) = stream.try_clone() else { return };
     let input = lines(reader, Some(FRAME_LIMIT));
     let mut out = &stream;
-    match serve_stream(r, &input, &mut out) {
+    match serve_stream(r, &input, &mut out, true) {
         Err(e) if !is_os_error(e.kind) => eprintln!("Palette socket client rejected: {e}"),
         _ => {}
     }
@@ -2543,7 +2548,7 @@ pub(crate) fn main(rest: &[String]) -> Result<i32, String> {
     let on_signal = Arc::clone(&r);
     child::exit_on_signal(move || on_signal.stop_all(false));
     let input = lines(std::io::stdin(), None);
-    let served = serve_stream(&r, &input, &mut std::io::stdout().lock());
+    let served = serve_stream(&r, &input, &mut std::io::stdout().lock(), false);
     r.stop_all(true);
     match served {
         Ok(()) => Ok(0),
@@ -2808,7 +2813,7 @@ mod tests {
         lock(&worker.proc).config_snapshot = Some(Arc::clone(&original));
 
         // This Session stands for one MCP connection spanning a reload.
-        let session = Session { r: &r, capabilities: Map::new(), caller: None };
+        let session = Session { r: &r, capabilities: Map::new(), caller: None, local_socket: false };
         let first = session.patch_broker().unwrap();
         assert!(first.protected_paths.contains(&util::resolve(&old_command)));
         assert!(!first.protected_paths.contains(&util::resolve(&new_command)));

@@ -936,13 +936,14 @@ impl Adapter {
             Some("compact") => ViewMode::Compact,
             _ => return Err(Fault::value("view must be quiet, full, or compact")),
         };
+        let local_direct = args.remove("_local_direct") == Some(Value::Bool(true));
         let rid = util::hex(32);
         let ephemeral = args.get("ephemeral") == Some(&Value::Bool(true));
         let requested_limit = transport::call_limit(&args, self.limits);
         let (effective_limit, clamped) = if ephemeral {
             (requested_limit, false)
         } else {
-            transport::effective_mcp_timeout(requested_limit, self.mcp_gateway_timeout_s)
+            transport::effective_call_timeout(requested_limit, self.mcp_gateway_timeout_s, local_direct)
         };
         if clamped {
             args.insert("timeout_s".into(), json!(effective_limit));

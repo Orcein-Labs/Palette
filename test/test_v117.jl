@@ -300,7 +300,9 @@ using Palette
             @test !hasmethod(Palette.lint, Tuple{Symbol})
 
             Palette._NEURALLSP_BINDER[] = nothing
-            @test Palette.Api.lint(f) == Palette._NEURALLSP_MISSING_MSG
+            withenv("PALETTE_NEURALLSP_PATH" => "off") do
+                @test Palette.Api.lint(f) == Palette._NEURALLSP_MISSING_MSG
+            end
 
             # Mock loaded NeuralLSP extension
             seen_calls = Tuple{Symbol, String}[]

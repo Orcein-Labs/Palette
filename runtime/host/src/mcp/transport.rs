@@ -59,6 +59,21 @@ pub(crate) fn effective_mcp_timeout(requested: f64, gateway_timeout_s: Option<f6
     }
 }
 
+/// Skips the MCP-gateway timeout clamp for direct local-socket `pal` calls
+/// where no MCP gateway sits in the transport path, while preserving the
+/// pre-gateway clamp for MCP stdio/gateway traffic.
+pub(crate) fn effective_call_timeout(
+    requested: f64,
+    gateway_timeout_s: Option<f64>,
+    local_direct: bool,
+) -> (f64, bool) {
+    if local_direct {
+        (requested, false)
+    } else {
+        effective_mcp_timeout(requested, gateway_timeout_s)
+    }
+}
+
 pub(crate) fn normalize_palette_call(args: &Value) -> Result<Map<String, Value>, String> {
     let mut value = args.as_object().ok_or("Palette arguments must be an object")?.clone();
     let has_code = value.contains_key("code");
@@ -338,6 +353,11 @@ mod tests {
         assert_eq!(effective_mcp_timeout(180.0, Some(180.0)), (165.0, true));
         assert_eq!(effective_mcp_timeout(600.0, Some(180.0)), (165.0, true));
         assert_eq!(effective_mcp_timeout(600.0, None), (600.0, false));
+
+        // Direct local-socket `pal` skips the MCP-gateway clamp and honors explicit `-t` up to 1800s.
+        assert_eq!(effective_call_timeout(600.0, Some(180.0), true), (600.0, false));
+        assert_eq!(effective_call_timeout(1800.0, Some(180.0), true), (1800.0, false));
+        assert_eq!(effective_call_timeout(600.0, Some(180.0), false), (165.0, true));
     }
 
     #[test]

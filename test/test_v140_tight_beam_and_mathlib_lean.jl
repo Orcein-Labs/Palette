@@ -269,4 +269,78 @@ using Palette
             rm(dir; recursive = true, force = true)
         end
     end
+
+    @testset "6. D1 Iterative SCC/Topo Stress (20,000-Node Chain + 5,000-Node Cycle at Default Stack)" begin
+        # Direct graph-engine stress: 20,000-node linear chain + 5,000-node cycle (25,000 nodes total)
+        n_chain = 20_000
+        n_cycle = 5_000
+        n_total = n_chain + n_cycle
+        adj = Vector{Vector{Int}}(undef, n_total)
+        for i in 1:(n_chain - 1)
+            adj[i] = Int[i + 1]
+        end
+        adj[n_chain] = Int[]
+        for j in 1:(n_cycle - 1)
+            adj[n_chain + j] = Int[n_chain + j + 1]
+        end
+        adj[n_total] = Int[n_chain + 1]
+
+        sccs = Palette.Pharos._lean_tarjan_scc(adj)
+        @test length(sccs) == n_chain + 1
+        @test maximum(length, sccs) == n_cycle
+
+        topo = Palette.Pharos._lean_topo_layers(adj)
+        @test length(topo) == n_total
+        @test topo[1] == n_chain - 1
+        @test topo[n_chain] == 0
+        @test topo[n_chain + 1] >= 1
+
+        # End-to-end lean_codegraph + lean_cone on a 20,000-decl deep Lean chain at default stack size
+        dir = mktempdir()
+        try
+            io = IOBuffer()
+            println(io, "def d1 : Nat := 0")
+            for k in 2:n_chain
+                println(io, "def d$(k) : Nat := d$(k - 1)")
+            end
+            write(joinpath(dir, "DeepChain.lean"), String(take!(io)))
+
+            g = Api.lean_codegraph(dir)
+            @test length(g.decls) == n_chain
+            @test length(g.sccs) == n_chain
+            @test g.topo_layer[n_chain] == n_chain - 1
+            cone = Api.lean_cone(g, "d$(n_chain)")
+            @test length(cone.nodes) == n_chain
+        finally
+            rm(dir; recursive = true, force = true)
+        end
+    end
+
+    @testset "7. External Library Root Prefix Guard (Snowball l.403)" begin
+        dir = mktempdir()
+        try
+            mkpath(joinpath(dir, "FLT", "Mathlib", "Algebra"))
+            write(joinpath(dir, "FLT", "Mathlib", "Algebra", "Foo.lean"), "def fltLocalFoo : Nat := 1\n")
+            write(joinpath(dir, "FLT", "ExtOnly.lean"), "import Mathlib.Algebra.Foo\nimport Std.Data.HashMap\ndef useExt : Nat := 2\n")
+            write(joinpath(dir, "FLT", "Both.lean"), "import Mathlib.Algebra.Foo\nimport FLT.Mathlib.Algebra.Foo\ndef useBoth : Nat := fltLocalFoo\n")
+
+            g = Api.lean_codegraph(dir)
+            @test isempty(g.modules["FLT.ExtOnly"].imports_internal)
+            @test "Mathlib.Algebra.Foo" in g.modules["FLT.ExtOnly"].imports_external
+            @test "Std.Data.HashMap" in g.modules["FLT.ExtOnly"].imports_external
+            @test "FLT.Mathlib.Algebra.Foo" in g.modules["FLT.Both"].imports_internal
+            @test "Mathlib.Algebra.Foo" in g.modules["FLT.Both"].imports_external
+
+            # When indexing Mathlib itself, exact known module keys still resolve internally
+            mdir = joinpath(dir, "mathlib_self")
+            mkpath(joinpath(mdir, "Mathlib", "Algebra"))
+            write(joinpath(mdir, "Mathlib", "Algebra", "Foo.lean"), "def mlFoo : Nat := 1\n")
+            write(joinpath(mdir, "Mathlib", "Algebra", "Bar.lean"), "import Mathlib.Algebra.Foo\ndef mlBar : Nat := mlFoo\n")
+            gm = Api.lean_codegraph(mdir)
+            @test "Mathlib.Algebra.Foo" in gm.modules["Mathlib.Algebra.Bar"].imports_internal
+            @test isempty(gm.modules["Mathlib.Algebra.Bar"].imports_external)
+        finally
+            rm(dir; recursive = true, force = true)
+        end
+    end
 end

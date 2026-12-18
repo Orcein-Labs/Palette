@@ -308,39 +308,63 @@ function _lean_tarjan_scc(adj::Vector{Vector{Int}})::Vector{Vector{Int}}
     index = fill(0, n)
     lowlink = fill(0, n)
     onstack = falses(n)
-    stack = Int[]
+    tarjan_stack = Int[]
     sccs = Vector{Int}[]
-    cur_idx = Ref(0)
+    cur_idx = 0
 
-    function strongconnect(v::Int)
-        cur_idx[] += 1
-        index[v] = cur_idx[]
-        lowlink[v] = cur_idx[]
-        push!(stack, v)
-        onstack[v] = true
-        for w in adj[v]
-            if index[w] == 0
-                strongconnect(w)
-                lowlink[v] = min(lowlink[v], lowlink[w])
-            elseif onstack[w]
-                lowlink[v] = min(lowlink[v], index[w])
+    dfs_node = Int[]
+    dfs_edge = Int[]
+    sizehint!(tarjan_stack, min(n, 4096))
+    sizehint!(dfs_node, min(n, 4096))
+    sizehint!(dfs_edge, min(n, 4096))
+
+    @inbounds for start in 1:n
+        index[start] != 0 && continue
+        cur_idx += 1
+        index[start] = cur_idx
+        lowlink[start] = cur_idx
+        push!(tarjan_stack, start)
+        onstack[start] = true
+        push!(dfs_node, start)
+        push!(dfs_edge, 1)
+
+        while !isempty(dfs_node)
+            v = dfs_node[end]
+            ei = dfs_edge[end]
+            nbrs = adj[v]
+            if ei <= length(nbrs)
+                dfs_edge[end] = ei + 1
+                w = nbrs[ei]
+                if index[w] == 0
+                    cur_idx += 1
+                    index[w] = cur_idx
+                    lowlink[w] = cur_idx
+                    push!(tarjan_stack, w)
+                    onstack[w] = true
+                    push!(dfs_node, w)
+                    push!(dfs_edge, 1)
+                elseif onstack[w]
+                    index[w] < lowlink[v] && (lowlink[v] = index[w])
+                end
+            else
+                pop!(dfs_node)
+                pop!(dfs_edge)
+                if lowlink[v] == index[v]
+                    comp = Int[]
+                    while true
+                        w = pop!(tarjan_stack)
+                        onstack[w] = false
+                        push!(comp, w)
+                        w == v && break
+                    end
+                    push!(sccs, comp)
+                end
+                if !isempty(dfs_node)
+                    parent = dfs_node[end]
+                    lowlink[v] < lowlink[parent] && (lowlink[parent] = lowlink[v])
+                end
             end
         end
-        if lowlink[v] == index[v]
-            comp = Int[]
-            while true
-                w = pop!(stack)
-                onstack[w] = false
-                push!(comp, w)
-                w == v && break
-            end
-            push!(sccs, comp)
-        end
-        return nothing
-    end
-
-    for v in 1:n
-        index[v] == 0 && strongconnect(v)
     end
     return sccs
 end
@@ -349,23 +373,50 @@ function _lean_topo_layers(adj::Vector{Vector{Int}})::Vector{Int}
     n = length(adj)
     memo = fill(-1, n)
     visiting = falses(n)
+    dfs_node = Int[]
+    dfs_edge = Int[]
+    dfs_best = Int[]
+    sizehint!(dfs_node, min(n, 4096))
+    sizehint!(dfs_edge, min(n, 4096))
+    sizehint!(dfs_best, min(n, 4096))
 
-    function depth(u::Int)::Int
-        memo[u] >= 0 && return memo[u]
-        visiting[u] && return 0
-        visiting[u] = true
-        best = 0
-        for v in adj[u]
-            d = depth(v) + 1
-            d > best && (best = d)
+    @inbounds for start in 1:n
+        memo[start] >= 0 && continue
+        visiting[start] = true
+        push!(dfs_node, start)
+        push!(dfs_edge, 1)
+        push!(dfs_best, 0)
+
+        while !isempty(dfs_node)
+            u = dfs_node[end]
+            ei = dfs_edge[end]
+            nbrs = adj[u]
+            if ei <= length(nbrs)
+                dfs_edge[end] = ei + 1
+                v = nbrs[ei]
+                if memo[v] >= 0
+                    d = memo[v] + 1
+                    d > dfs_best[end] && (dfs_best[end] = d)
+                elseif visiting[v]
+                    1 > dfs_best[end] && (dfs_best[end] = 1)
+                else
+                    visiting[v] = true
+                    push!(dfs_node, v)
+                    push!(dfs_edge, 1)
+                    push!(dfs_best, 0)
+                end
+            else
+                best = pop!(dfs_best)
+                pop!(dfs_edge)
+                pop!(dfs_node)
+                visiting[u] = false
+                memo[u] = best
+                if !isempty(dfs_node)
+                    d = best + 1
+                    d > dfs_best[end] && (dfs_best[end] = d)
+                end
+            end
         end
-        visiting[u] = false
-        memo[u] = best
-        return best
-    end
-
-    for u in 1:n
-        depth(u)
     end
     return memo
 end
@@ -400,12 +451,22 @@ function _lean_rel_to_mod(rel::AbstractString)::String
     return replace(stem, '/' => '.')
 end
 
+const _LEAN_EXTERNAL_ROOT_PREFIXES = (
+    "Mathlib", "Std", "Lean", "Init", "Batteries",
+    "Aesop", "Qq", "Plausible", "ImportGraph", "ProofWidgets",
+)
+
 function _lean_resolve_internal_import(
     target::String,
     known_mods::Set{String},
     suffix_to_full::Dict{String, Vector{String}},
 )::Union{Nothing, String}
     target in known_mods && return target
+    # Never let external ecosystem library imports (e.g. `Mathlib.Foo`) suffix-alias local
+    # wrappers such as `FLT.Mathlib.Foo` when `target` is not itself an exact local module.
+    first_dot = findfirst('.', target)
+    root_pkg = first_dot === nothing ? target : SubString(target, firstindex(target), prevind(target, first_dot))
+    root_pkg in _LEAN_EXTERNAL_ROOT_PREFIXES && return nothing
     # Try progressively shorter dot-suffixes (handles subdirectory roots like `FLT/FLT/` or Alpöge `P/M64137` -> `M64137`)
     pos = firstindex(target)
     last_i = lastindex(target)
