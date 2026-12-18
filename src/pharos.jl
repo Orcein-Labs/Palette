@@ -8,7 +8,8 @@ export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs,
        selftest_security, oss_hygiene_scan, SniperPlan, sniper_tests, Reference, StructFieldInfo, DEFAULT_EXCLUDE,
        file_entry, absolute_files, unreferenced_exports,
        LeanDecl, LeanModule, LeanProofGraph, LeanCone, LeanSemanticPrediction, LeanStructuralTwin,
-       lean_codegraph, lean_cone, lean_fingerprint, lean_decompile, lean_twins, lean_hubs
+       LeanTrustHit, LeanTrustAuditResult,
+       lean_codegraph, lean_cone, lean_fingerprint, lean_decompile, lean_twins, lean_hubs, lean_trust_audit
 
 const INDEX_CACHE_FORMAT = 5
 

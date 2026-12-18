@@ -116,11 +116,44 @@ struct LeanStructuralTwin
     kind_b::Symbol
 end
 
+"""
+    LeanTrustHit
+
+Single comment/string-stripped trust-boundary hit recorded by `lean_trust_audit`.
+"""
+struct LeanTrustHit
+    mod_name::String
+    rel_path::String
+    line::Int
+    category::Symbol
+    snippet::String
+end
+
+"""
+    LeanTrustAuditResult
+
+Streaming full-repo trust-boundary and transitive import-cone audit receipt
+returned by `Pharos.lean_trust_audit` / `Api.lean_trust_audit`.
+"""
+struct LeanTrustAuditResult
+    root::String
+    n_files::Int
+    n_lines::Int
+    n_bytes::Int
+    elapsed_s::Float64
+    hit_counts::Dict{Symbol, Int}
+    hits::Dict{Symbol, Vector{LeanTrustHit}}
+    external_imports::Vector{String}
+    non_mathlib_imports::Vector{String}
+    cone_modules::Vector{String}
+    cone_hit_counts::Dict{Symbol, Int}
+end
+
 # ------------------------------------------------------------------------------
 # Zero-Alloc / Zero-Dep Lean 4 Lexing & Structural Helpers
 # ------------------------------------------------------------------------------
 
-const _LEAN_RE_IMPORT = r"^(?:public\s+)?import\s+([A-Za-z0-9_\.]+)"
+const _LEAN_RE_IMPORT = r"^(?:(?:public|private|meta)\s+)?import(?:\s+all)?\s+([A-Za-z0-9_\.]+)"
 const _LEAN_RE_NAMESPACE = r"^namespace\s+([A-Za-z0-9_\.]+)"
 const _LEAN_RE_END_NS = r"^end(?:\s+([A-Za-z0-9_\.]+))?\s*$"
 const _LEAN_RE_DECL = r"^(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local|@\[[^\]]+\])\s+)*(def|theorem|lemma|structure|class|axiom|abbrev|inductive|instance|opaque|constant)\b(.*)$"
@@ -771,4 +804,343 @@ function lean_hubs(g::LeanProofGraph; limit::Int = 10)
         )
         for id in @view(order[1:k])
     ]
+end
+
+# ------------------------------------------------------------------------------
+# Streaming Full-Repo Lean 4 Trust-Boundary & Import-Cone Auditor
+# ------------------------------------------------------------------------------
+
+const _LEAN_TRUST_CATS = (
+    :axiom,
+    :sorry,
+    :admit,
+    :sorryAx,
+    :opaque,
+    :attr_extern,
+    :attr_implemented_by,
+    :unsafe,
+    :partial,
+    :native_decide,
+    :ofReduceBool,
+    :trustCompiler,
+    :classical_choice,
+    :skipKernelTC,
+)
+
+const _LT_PAT_AXIOM = codeunits("axiom")
+const _LT_PAT_SORRY = codeunits("sorry")
+const _LT_PAT_ADMIT = codeunits("admit")
+const _LT_PAT_SORRYAX = codeunits("sorryAx")
+const _LT_PAT_OPAQUE = codeunits("opaque")
+const _LT_PAT_EXTERN = codeunits("@[extern")
+const _LT_PAT_IMPLBY = codeunits("@[implemented_by")
+const _LT_PAT_UNSAFE = codeunits("unsafe")
+const _LT_PAT_PARTIAL = codeunits("partial")
+const _LT_PAT_NATDEC = codeunits("native_decide")
+const _LT_PAT_OFREDUCE = codeunits("ofReduceBool")
+const _LT_PAT_TRUSTC = codeunits("trustCompiler")
+const _LT_PAT_CCHOICE = codeunits("Classical.choice")
+const _LT_PAT_SKIPKTC = codeunits("skipKernelTC")
+
+@inline function _lt_is_ident_byte(b::UInt8)::Bool
+    return (UInt8('A') <= b <= UInt8('Z')) ||
+           (UInt8('a') <= b <= UInt8('z')) ||
+           (UInt8('0') <= b <= UInt8('9')) ||
+           b == UInt8('_') || b == UInt8('\'')
+end
+
+@inline function _lt_has_word_bytes(cu::Base.CodeUnits{UInt8, String}, pat::Base.CodeUnits{UInt8, String})::Bool
+    n = length(cu)
+    m = length(pat)
+    m > n && return false
+    limit = n - m + 1
+    p1 = pat[1]
+    @inbounds for i in 1:limit
+        cu[i] == p1 || continue
+        ok = true
+        for j in 2:m
+            if cu[i + j - 1] != pat[j]
+                ok = false
+                break
+            end
+        end
+        ok || continue
+        left_ok = (i == 1) || !_lt_is_ident_byte(cu[i - 1])
+        right_ok = (i + m - 1 == n) || !_lt_is_ident_byte(cu[i + m])
+        (left_ok && right_ok) && return true
+    end
+    return false
+end
+
+@inline function _lt_has_sub_bytes(cu::Base.CodeUnits{UInt8, String}, pat::Base.CodeUnits{UInt8, String})::Bool
+    n = length(cu)
+    m = length(pat)
+    m > n && return false
+    limit = n - m + 1
+    p1 = pat[1]
+    @inbounds for i in 1:limit
+        cu[i] == p1 || continue
+        ok = true
+        for j in 2:m
+            if cu[i + j - 1] != pat[j]
+                ok = false
+                break
+            end
+        end
+        ok && return true
+    end
+    return false
+end
+
+function _lt_strip_line!(buf::Vector{UInt8}, raw::String, block_depth::Int)::Int
+    empty!(buf)
+    cu = codeunits(raw)
+    n = length(cu)
+    i = 1
+    in_str = false
+    bd = block_depth
+    @inbounds while i <= n
+        c = cu[i]
+        if bd > 0
+            if c == UInt8('/') && i < n && cu[i + 1] == UInt8('-')
+                bd += 1
+                i += 2
+            elseif c == UInt8('-') && i < n && cu[i + 1] == UInt8('/')
+                bd -= 1
+                i += 2
+            else
+                i += 1
+            end
+        elseif in_str
+            if c == UInt8('\\') && i < n
+                i += 2
+            else
+                c == UInt8('"') && (in_str = false)
+                i += 1
+            end
+        else
+            if c == UInt8('"')
+                in_str = true
+                push!(buf, UInt8(' '))
+                i += 1
+            elseif c == UInt8('-') && i < n && cu[i + 1] == UInt8('-')
+                break
+            elseif c == UInt8('/') && i < n && cu[i + 1] == UInt8('-')
+                bd += 1
+                push!(buf, UInt8(' '))
+                i += 2
+            else
+                push!(buf, c)
+                i += 1
+            end
+        end
+    end
+    return bd
+end
+
+function _lt_parse_import(s::AbstractString)::Union{Nothing, String}
+    t = strip(s)
+    isempty(t) && return nothing
+    rest = if startswith(t, "public import all ")
+        strip(SubString(t, 19))
+    elseif startswith(t, "private import all ")
+        strip(SubString(t, 20))
+    elseif startswith(t, "public import ")
+        strip(SubString(t, 15))
+    elseif startswith(t, "private import ")
+        strip(SubString(t, 16))
+    elseif startswith(t, "meta import ")
+        strip(SubString(t, 13))
+    elseif startswith(t, "import all ")
+        strip(SubString(t, 12))
+    elseif startswith(t, "import ")
+        strip(SubString(t, 8))
+    else
+        return nothing
+    end
+    isempty(rest) && return nothing
+    sp = findfirst(c -> c == ' ' || c == '\t' || c == '\r', rest)
+    mod = sp === nothing ? String(rest) : String(SubString(rest, firstindex(rest), prevind(rest, sp)))
+    return isempty(mod) ? nothing : mod
+end
+
+function _lt_short_snippet(s::String, maxlen::Int = 110)::String
+    t = strip(s)
+    ncodeunits(t) <= maxlen && return String(t)
+    io = IOBuffer()
+    k = 0
+    for ch in t
+        k += 1
+        k > maxlen && break
+        print(io, ch)
+    end
+    print(io, "...")
+    return String(take!(io))
+end
+
+function _lt_record!(
+    hit_counts::Dict{Symbol, Int},
+    hits::Dict{Symbol, Vector{LeanTrustHit}},
+    cat::Symbol,
+    mod_name::String,
+    rel::String,
+    ln::Int,
+    clean::String,
+    max_store::Int,
+)::Nothing
+    hit_counts[cat] += 1
+    vec = hits[cat]
+    if length(vec) < max_store
+        push!(vec, LeanTrustHit(mod_name, rel, ln, cat, _lt_short_snippet(clean)))
+    end
+    return nothing
+end
+
+function _lt_scan_file!(
+    full::String,
+    mod_name::String,
+    rel::String,
+    buf::Vector{UInt8},
+    hit_counts::Dict{Symbol, Int},
+    hits::Dict{Symbol, Vector{LeanTrustHit}},
+    max_store::Int,
+    collect_imports::Bool,
+)::Tuple{Int, Vector{String}}
+    mod_imps = String[]
+    block_depth = 0
+    ln = 0
+    io = open(full, "r")
+    try
+        while !eof(io)
+            raw = readline(io)
+            ln += 1
+            block_depth = _lt_strip_line!(buf, raw, block_depth)
+            isempty(buf) && continue
+            clean = String(copy(buf))
+            cu = codeunits(clean)
+
+            if collect_imports && ln <= 64
+                imp = _lt_parse_import(clean)
+                if imp !== nothing
+                    push!(mod_imps, imp)
+                    continue
+                end
+            end
+
+            _lt_has_word_bytes(cu, _LT_PAT_AXIOM) && _lt_record!(hit_counts, hits, :axiom, mod_name, rel, ln, clean, max_store)
+            _lt_has_word_bytes(cu, _LT_PAT_SORRY) && _lt_record!(hit_counts, hits, :sorry, mod_name, rel, ln, clean, max_store)
+            _lt_has_word_bytes(cu, _LT_PAT_ADMIT) && _lt_record!(hit_counts, hits, :admit, mod_name, rel, ln, clean, max_store)
+            _lt_has_word_bytes(cu, _LT_PAT_SORRYAX) && _lt_record!(hit_counts, hits, :sorryAx, mod_name, rel, ln, clean, max_store)
+            _lt_has_word_bytes(cu, _LT_PAT_OPAQUE) && _lt_record!(hit_counts, hits, :opaque, mod_name, rel, ln, clean, max_store)
+            _lt_has_sub_bytes(cu, _LT_PAT_EXTERN) && _lt_record!(hit_counts, hits, :attr_extern, mod_name, rel, ln, clean, max_store)
+            _lt_has_sub_bytes(cu, _LT_PAT_IMPLBY) && _lt_record!(hit_counts, hits, :attr_implemented_by, mod_name, rel, ln, clean, max_store)
+            _lt_has_word_bytes(cu, _LT_PAT_UNSAFE) && _lt_record!(hit_counts, hits, :unsafe, mod_name, rel, ln, clean, max_store)
+            _lt_has_word_bytes(cu, _LT_PAT_PARTIAL) && _lt_record!(hit_counts, hits, :partial, mod_name, rel, ln, clean, max_store)
+            _lt_has_word_bytes(cu, _LT_PAT_NATDEC) && _lt_record!(hit_counts, hits, :native_decide, mod_name, rel, ln, clean, max_store)
+            _lt_has_word_bytes(cu, _LT_PAT_OFREDUCE) && _lt_record!(hit_counts, hits, :ofReduceBool, mod_name, rel, ln, clean, max_store)
+            _lt_has_word_bytes(cu, _LT_PAT_TRUSTC) && _lt_record!(hit_counts, hits, :trustCompiler, mod_name, rel, ln, clean, max_store)
+            _lt_has_sub_bytes(cu, _LT_PAT_CCHOICE) && _lt_record!(hit_counts, hits, :classical_choice, mod_name, rel, ln, clean, max_store)
+            _lt_has_sub_bytes(cu, _LT_PAT_SKIPKTC) && _lt_record!(hit_counts, hits, :skipKernelTC, mod_name, rel, ln, clean, max_store)
+        end
+    finally
+        close(io)
+    end
+    return (ln, mod_imps)
+end
+
+"""
+    lean_trust_audit(
+        dir::AbstractString;
+        roots::AbstractVector{<:AbstractString} = String[],
+        max_hits_per_cat::Int = 50,
+    ) -> LeanTrustAuditResult
+
+Streaming zero-dependency trust-boundary and transitive import-cone scanner over
+every `.lean` file in `dir` (designed for 100k-file / 14M-line repos with O(1)
+file memory and zero inner-loop regex). Strips `--` line comments, nested
+`/- ... -/` block comments, and `"..."` string literals before checking for
+`axiom`, `sorry`, `admit`, `sorryAx`, `opaque`, `@[extern`, `@[implemented_by`,
+`unsafe`, `partial`, `native_decide`, `ofReduceBool`, `trustCompiler`,
+`Classical.choice`, and `skipKernelTC`.
+"""
+function lean_trust_audit(
+    dir::AbstractString;
+    roots::AbstractVector{<:AbstractString} = String[],
+    max_hits_per_cat::Int = 50,
+)::LeanTrustAuditResult
+    isdir(dir) || throw(ArgumentError("lean_trust_audit: directory not found: $dir"))
+    t0 = time_ns()
+
+    file_pairs = _lean_collect_files(dir)
+    n_files = length(file_pairs)
+    n_lines = 0
+    n_bytes = 0
+    imports = Dict{String, Vector{String}}()
+    mod_to_full = Dict{String, Tuple{String, String}}()
+    hit_counts = Dict{Symbol, Int}(c => 0 for c in _LEAN_TRUST_CATS)
+    hits = Dict{Symbol, Vector{LeanTrustHit}}(c => LeanTrustHit[] for c in _LEAN_TRUST_CATS)
+
+    buf = UInt8[]
+    sizehint!(buf, 1024)
+
+    for (rel, full) in file_pairs
+        mod_name = replace(first(splitext(rel)), '/' => '.')
+        n_bytes += filesize(full)
+        ln, mod_imps = _lt_scan_file!(full, mod_name, rel, buf, hit_counts, hits, max_hits_per_cat, true)
+        n_lines += ln
+        imports[mod_name] = mod_imps
+        mod_to_full[mod_name] = (rel, full)
+    end
+
+    # External imports (strictly deterministic sorted list)
+    ext_set = Set{String}()
+    for m in sort!(collect(keys(imports)))
+        for dep in imports[m]
+            haskey(imports, dep) || push!(ext_set, dep)
+        end
+    end
+    ext_list = sort!(collect(ext_set))
+    non_mathlib = String[e for e in ext_list if !(e == "Mathlib" || startswith(e, "Mathlib.") || e == "Init" || startswith(e, "Init.") || e == "Lean" || startswith(e, "Lean.") || e == "Std" || startswith(e, "Std."))]
+
+    # Exact transitive import cone when `roots` are specified
+    cone_mods = String[]
+    cone_hit_counts = copy(hit_counts)
+    if !isempty(roots)
+        visited = Set{String}()
+        queue = String[]
+        for r in roots
+            rs = String(r)
+            if haskey(imports, rs) && !(rs in visited)
+                push!(visited, rs)
+                push!(queue, rs)
+            end
+        end
+        while !isempty(queue)
+            u = popfirst!(queue)
+            for v in imports[u]
+                if haskey(imports, v) && !(v in visited)
+                    push!(visited, v)
+                    push!(queue, v)
+                end
+            end
+        end
+        cone_mods = sort!(collect(visited))
+        any_trunc = any(c -> hit_counts[c] > length(hits[c]), _LEAN_TRUST_CATS)
+        if any_trunc
+            cone_hit_counts = Dict{Symbol, Int}(c => 0 for c in _LEAN_TRUST_CATS)
+            cone_hits_tmp = Dict{Symbol, Vector{LeanTrustHit}}(c => LeanTrustHit[] for c in _LEAN_TRUST_CATS)
+            for m in cone_mods
+                rel, full = mod_to_full[m]
+                _lt_scan_file!(full, m, rel, buf, cone_hit_counts, cone_hits_tmp, 1, false)
+            end
+        else
+            cone_hit_counts = Dict{Symbol, Int}(c => count(h -> h.mod_name in visited, hits[c]) for c in _LEAN_TRUST_CATS)
+        end
+    end
+
+    elapsed_s = (time_ns() - t0) / 1e9
+    return LeanTrustAuditResult(
+        String(dir), n_files, n_lines, n_bytes, elapsed_s,
+        hit_counts, hits, ext_list, non_mathlib, cone_mods, cone_hit_counts,
+    )
 end

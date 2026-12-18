@@ -1534,6 +1534,7 @@ lean_cone(g, sym::AbstractString) = Palette.Pharos.lean_cone(g, sym)
 lean_decompile(g, sym_or_id) = Palette.Pharos.lean_decompile(g, sym_or_id)
 lean_twins(g; kwargs...) = Palette.Pharos.lean_twins(g; kwargs...)
 lean_hubs(g; kwargs...) = Palette.Pharos.lean_hubs(g; kwargs...)
+lean_trust_audit(dir::AbstractString; kwargs...) = Palette.Pharos.lean_trust_audit(dir; kwargs...)
 end
 
 # Bindings the kernel creates in every session module. They are not the
@@ -5415,12 +5416,13 @@ export bench_compare, compare, pharos_impact, format_impact, find_callers_across
 export export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_guard, gate_receipt, register_gpu_vram_hook!
 export CertPinSite, CertScanResult, CertMutantOutcome, CertPerturbResult, CertReportVerifyResult
 export scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report
-export lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs
+export lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit
 lean_codegraph(dir::AbstractString) = Pharos.lean_codegraph(dir)
 lean_cone(g::Pharos.LeanProofGraph, sym::AbstractString) = Pharos.lean_cone(g, sym)
 lean_decompile(g::Pharos.LeanProofGraph, sym_or_id) = Pharos.lean_decompile(g, sym_or_id)
 lean_twins(g::Pharos.LeanProofGraph; kwargs...) = Pharos.lean_twins(g; kwargs...)
 lean_hubs(g::Pharos.LeanProofGraph; kwargs...) = Pharos.lean_hubs(g; kwargs...)
+lean_trust_audit(dir::AbstractString; kwargs...) = Pharos.lean_trust_audit(dir; kwargs...)
 
 """
     ephemeral_main(code)

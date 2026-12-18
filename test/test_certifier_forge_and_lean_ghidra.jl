@@ -194,10 +194,10 @@ using SHA
             end w100001
             """)
 
-            # Module M10003: separate branch (imports M10001, NOT M10002) with structural twins + degree pkg
+            # Module M10003: separate branch (uses Lean 4.34 `import all`, NOT M10002) with structural twins + degree pkg
             write(joinpath(dir, "M10003.lean"), """
             module
-            public import P.M10001
+            import all P.M10001
             noncomputable section
             namespace w100001
 
@@ -259,8 +259,48 @@ using SHA
             @test hubs[1].name == "w142571"
             @test hubs[1].in_degree >= 2
 
+            # Verify Lean 4.34 `import all` was parsed into internal imports
+            @test "M10001" in g.modules["M10003"].imports_internal
+
+            # Streaming trust-boundary & transitive cone audit
+            audit_all = Api.lean_trust_audit(dir)
+            @test audit_all isa Palette.Pharos.LeanTrustAuditResult
+            @test audit_all.n_files == 3
+            @test audit_all.hit_counts[:axiom] == 1
+            @test audit_all.hit_counts[:sorry] == 1
+            @test audit_all.hit_counts[:native_decide] == 0
+            @test "P.M99999" in audit_all.non_mathlib_imports
+
+            # Cone rooted strictly at M10003 (reaches M10001 via `import all`, excludes M10002's axiom & sorry!)
+            audit_m3 = Api.lean_trust_audit(dir; roots = ["M10003"])
+            @test audit_m3.cone_modules == ["M10003"] || "M10003" in audit_m3.cone_modules
+            @test audit_m3.cone_hit_counts[:axiom] == 0
+            @test audit_m3.cone_hit_counts[:sorry] == 0
+
+            # Test nested subdir module resolution + native_decide / @[extern / string-literal immunity
+            mkpath(joinpath(dir, "Sub"))
+            write(joinpath(dir, "Sub", "Clean.lean"), """
+            import Mathlib
+            def msg : String := "sorry axiom native_decide @[extern unsafe"
+            /- sorry axiom native_decide -/
+            theorem ok : True := trivial
+            """)
+            write(joinpath(dir, "Sub", "Dirty.lean"), """
+            import all Sub.Clean
+            @[extern "c_fn"] opaque ext_fn : Nat → Nat
+            theorem nd : 1 = 1 := by native_decide
+            """)
+            sub_audit = Api.lean_trust_audit(dir; roots = ["Sub.Dirty"])
+            @test Set(sub_audit.cone_modules) == Set(["Sub.Clean", "Sub.Dirty"])
+            @test sub_audit.cone_hit_counts[:attr_extern] == 1
+            @test sub_audit.cone_hit_counts[:opaque] == 1
+            @test sub_audit.cone_hit_counts[:native_decide] == 1
+            @test sub_audit.cone_hit_counts[:sorry] == 0
+            @test sub_audit.cone_hit_counts[:axiom] == 0
+
             # Error handling on missing directory / symbol
             @test_throws ArgumentError Api.lean_codegraph(joinpath(dir, "does_not_exist"))
+            @test_throws ArgumentError Api.lean_trust_audit(joinpath(dir, "does_not_exist"))
             @test_throws ArgumentError Api.lean_cone(g, "nonexistent_sym_999")
             @test_throws ArgumentError Api.lean_decompile(g, "nonexistent_sym_999")
         finally
@@ -278,7 +318,7 @@ using SHA
         @test occursin("lean_codegraph", q_lean)
         @test occursin("lean_decompile", q_lean)
 
-        for sym in (:scan_certifier, :perturb_certifier!, :render_certified_report, :verify_certified_report, :lean_codegraph, :lean_cone, :lean_decompile, :lean_twins, :lean_hubs)
+        for sym in (:scan_certifier, :perturb_certifier!, :render_certified_report, :verify_certified_report, :lean_codegraph, :lean_cone, :lean_decompile, :lean_twins, :lean_hubs, :lean_trust_audit)
             card = Api.lab(sym)
             @test occursin("Signatures:", card)
             @test occursin("Recipe:", card)

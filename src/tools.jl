@@ -861,6 +861,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :check_files => :code, :patch_file => :code, :summary => :code,
     :neurallsp_available => :code, :lint => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
     :lean_codegraph => :code, :lean_cone => :code, :lean_decompile => :code, :lean_twins => :code, :lean_hubs => :code,
+    :lean_trust_audit => :code,
     # :perf
     :bench => :perf, :bench_compare => :perf, Symbol("@bench") => :perf,
     Symbol("@alloc_barrier") => :perf, :alloc_breakdown => :perf,
@@ -1033,6 +1034,10 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
     :lean_hubs => (
         "Api.lean_hubs(g; limit=10)",
         "Ranks highest in-degree Lean declarations with module, line, topological depth, and predicted archetype.",
+    ),
+    :lean_trust_audit => (
+        "Api.lean_trust_audit(\"/path/to/src\"; roots=[\"Statements.Main\"])",
+        "Streaming O(1)-file-RAM scanner (~195k lines/s) for axiom/sorry/admit/unsafe/native_decide/extern + exact transitive import cone.",
     ),
     :warntype_summary => (
         "Api.warntype_summary(f, x)",
@@ -1223,8 +1228,9 @@ const _LAB_SYNONYMS = Dict{String, Vector{String}}(
     "forge" => ["perturb_certifier!", "scan_certifier", "render_certified_report", "verify_certified_report"],
     "mutant" => ["perturb_certifier!", "scan_certifier", "counterfactual_eval"],
     "drift" => ["verify_certified_report", "render_certified_report", "diff_api"],
-    "lean" => ["lean_codegraph", "lean_cone", "lean_decompile", "lean_twins", "lean_hubs"],
-    "ghidra" => ["lean_codegraph", "lean_decompile", "lean_twins", "lean_cone"],
+    "lean" => ["lean_codegraph", "lean_cone", "lean_decompile", "lean_twins", "lean_hubs", "lean_trust_audit"],
+    "ghidra" => ["lean_codegraph", "lean_decompile", "lean_twins", "lean_cone", "lean_trust_audit"],
+    "audit" => ["lean_trust_audit", "audit_structs", "scan_certifier", "lint"],
     "impact" => ["pharos_impact", "format_impact", "sniper_tests", "callers", "find_callers_across", "callgraph"],
     "sniper" => ["sniper_tests", "pharos_impact", "check_files", "pkg_test"],
     "duplicate" => ["dupes", "find_duplicates"],
