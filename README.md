@@ -1,6 +1,6 @@
 # Palette
 
-Stateless bash agents waste turns cold-starting runtimes, grepping blind, and guessing. **Palette** gives any MCP coding agent a persistent native workbench, a polyglot code graph (`Julia`, `Rust`, `C/C++`, `CUDA`, `Python`), a compiler IR x-ray, and a zero-overhead C-ABI differential fuzzer—powered by a supervised Rust + Julia kernel.
+Stateless bash agents waste turns cold-starting runtimes, grepping blind, and guessing. **Palette** gives any MCP coding agent a persistent native workbench, a polyglot code graph (`Julia`, `Rust`, `C/C++`, `CUDA`, `Python`), a compiler IR x-ray, and a zero-overhead C-ABI differential fuzzer—powered by a supervised Rust + Julia kernel. It's a force multiplier that let current released frontier models tackle something as difficult as frontier math (see Absolute Shtuka reverse engineering below). 
 
 ## Before vs. After
 
