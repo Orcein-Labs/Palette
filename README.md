@@ -1,6 +1,6 @@
 # Palette
 
-Stateless bash agents waste turns cold-starting runtimes, grepping blind, and guessing. **Palette** gives any MCP coding agent a persistent native workbench, a polyglot code graph (`Julia`, `Rust`, `C/C++`, `CUDA`, `Python`), a compiler IR x-ray, and a zero-overhead C-ABI differential fuzzer—powered by a supervised Rust + Julia kernel.
+Stateless bash agents waste turns cold-starting runtimes, grepping blind, and drowning in 60 KB compiler logs. **Palette** gives any MCP coding agent a persistent native workbench with four core subsystems—**Time Machine** (hot state & cross-version revival), **X-Ray** (compiler IR & C-ABI fuzzing), **Pharos** (polyglot code graph), and **Phidra** (Proof Ghidra for Lean 4 & formal verification)—powered by a supervised Rust + Julia kernel with **zero external `Project.toml` dependencies**.
 
 ## Before vs. After
 
@@ -9,8 +9,8 @@ Stateless bash agents waste turns cold-starting runtimes, grepping blind, and gu
 **One warm Palette turn (`< 50 ms`):**
 
 ```julia
-# 1. Jump straight to the symbol (no blind grep)
-Api.definitions("strip_ansi")
+# 1. Jump straight to the symbol or slice only its AST body (no 400-line file dumps)
+Api.slice("src/digest.jl", "strip_ansi")
 
 # 2. Atomic patch with 3.5 ms inline static-lint / compiler feedback
 Api.patch_file("src/digest.jl", old_fn, new_fn)
@@ -25,14 +25,45 @@ Api.compare(ref_strip_ansi, Palette.strip_ansi, fuzz_inputs)
 # => (bit_exact = true, n_checked = 200000, first_diff = nothing, speedup_x = 3.2)
 ```
 
+## Phidra — Proof Ghidra for Lean 4 & Formal Verification
+
+When AI agents work on large Lean 4 repositories, two failure modes burn hours: compiling recurring Lean/Mathlib footguns on slow remote builders, and producing **0-sorry proofs that silently decouple from the target theorem** (trivial `Unit`/`Fin 1` witnesses, constant zero records, or missing transitive imports). **Phidra** ships built-in to Palette with zero external dependencies:
+
+```julia
+# 1. Index an entire Lean 4 codebase iteratively at default 8 MiB stack (Mathlib: 9,112/9,112 files, 260,538 decls)
+g = Api.lean_codegraph("path/to/lean_repo"; include_bodies=false, cache_path="graph.jls")
+
+# 2. Extract exact topological cone(targets) \ cone(done), split into <=1,500L parallel buckets + Rosetta renames
+bp = Api.lean_extract_cone(g, ["MyProj.MainTheorem"]; subtract=["MyProj.Foundation"], renames_tsv="renames.tsv")
+
+# 3. Catch recurring Lean 4.34 / Mathlib footguns locally in milliseconds before remote builds
+pf = Api.lean_preflight("src/")
+
+# 4. Anti-decoupling & anti-stub gate: verify transitive imports, shared carrier anchors, and non-vacuous witnesses
+sa = Api.lean_seam_audit("src/"; targets=["MyProj.Bridge"], require_imports=["MyProj.Core"], require_anchors=["MainCarrier"])
+
+# 5. Collapse 56–70 KB `lake build` cascades into a <=2 KB root-cause table (39.7x–65.8x compression)
+println(Api.digest_lean_errors(read("lake_build.log", String)))
+```
+
+**Measured receipts:** `9,112/9,112` Mathlib modules (`260,538` declarations) indexed in `72.8 s` at default `8 MiB` stack (`0` stack overflows) · `4.65 s` cone extraction with Rosetta renames (`< 0.5 s` warm `.jls` cache) · `180 ms` decoupled-stub catch · `39.7×–65.8×` Lean build-log compression · `0` external `Project.toml` dependencies.
+
+**What Phidra Does Not Replace:** Lean's kernel checks logical validity; Phidra does not replace `lake build` or kernel type-checking—it is the microscope and static/graph X-ray that keeps agents from wasting remote builds or shipping vacuous, decoupled 0-sorry stubs.
+
+Try the self-contained 60-second terminal demo (no Lean toolchain required):
+
+```sh
+julia --project=. examples/phidra_demo.jl
+```
+
 ## Why you want your agents using Palette
 
-- **Persistent hot memory & verified cross-version revival:** Bindings, compiled methods, loaded weights (`Api.pin`, `Api.bind_mmap`, `@ephemeral`), and workspace state survive across turns and process restarts—no more 45-second cold starts.
-- **Polyglot `Pharos` code graph:** Indexes `Julia`, `Rust`, `C/C++`, `CUDA` (`.c`, `.h`, `.cu`, `.cuh`, `.hpp`), `WGSL`, and `Python` (`1,665` C/CUDA SDK headers indexed in `1.06s` warm) with incremental SHA-256 refresh and AST API diffs (`Pharos.diff_api`).
-- **Inline co-compiler feedback on every edit:** `Api.patch_file` validates syntax before touching disk, refreshes `Pharos`, and prints a `3.5 ms` `[nlsp]` diagnostic footer for Julia—with opt-in `cargo`/`rustc`/`cc`/`ruff` footers for Rust, C, and Python.
-- **Zero-overhead C/Rust ABI fuzzing & compiler x-ray:** Call compiled `.so`/`.dll` kernels directly via `ccall` + `Api.compare` across hundreds of thousands of inputs in milliseconds, and inspect type stability, cold-throw paths, and heap allocations in one line (`Api.xray`, `Api.preflight`).
+- **Time Machine (persistent hot memory & cross-version revival):** Bindings, compiled methods, loaded weights (`Api.pin`, `Api.bind_mmap`, `@ephemeral`), and workspace state survive across turns and process restarts—no more 45-second cold starts.
+- **Pharos (polyglot code graph & tight-beam reads):** Indexes `Julia`, `Rust`, `C/C++`, `CUDA` (`.c`, `.h`, `.cu`, `.cuh`, `.hpp`), `WGSL`, `Python`, and `Lean 4` (`1,665` C/CUDA SDK headers indexed in `1.06s` warm) with incremental SHA-256 refresh, AST API diffs (`Pharos.diff_api`), bounded symlink-safe search (`Api.find_text`, `Api.find_files`), ETag-style AST symbol slicing (`Api.slice`), and delta-only MCP envelopes (`view="compact"`).
+- **X-Ray (inline co-compiler feedback & C/Rust ABI fuzzing):** `Api.patch_file` validates syntax before touching disk, refreshes `Pharos`, and prints a `3.5 ms` `[nlsp]` diagnostic footer for Julia (with opt-in `cargo`/`rustc`/`cc`/`ruff` footers for Rust, C, and Python). Call compiled `.so`/`.dll` kernels directly via `ccall` + `Api.compare` across hundreds of thousands of inputs in milliseconds, and inspect type stability and heap allocations in one line (`Api.xray`, `Api.preflight`).
+- **Phidra (Lean 4 proof-graph reverse engineering & seam gates):** Iterative proof-graph indexer (`Api.lean_codegraph`), topological set-diff blueprint extractor (`Api.lean_extract_cone`), static Lean preflight (`Api.lean_preflight`), anti-decoupling seam audit (`Api.lean_seam_audit`), and build-log digester (`Api.digest_lean_errors`).
 - **Isolated worktree sandboxes & live host guardrails:** Spin up disposable worktree environments (`Api.sandbox_env`), hot-reload modules without restarting (`Api.reinclude_module!`, `Api.reload_methods!`), and enforce live memory/swap budgets (`Api.sys_pulse`, `Api.mem_guard`, `Api.gate_receipt`).
-- **Supervised Rust daemon & opt-in Bubblewrap sandbox:** Bounded output (`FdWriter`), whole-call parsing, automatic crash revival with explicit `restored`/`rebuilt`/`stale`/`lost` receipts, and `--mode sandbox` for OS-isolated Linux execution.
+- **Supervised Rust daemon & opt-in Bubblewrap sandbox:** Bounded output (`FdWriter`), whole-call parsing, single-writer lease isolation, race-free socket binding, automatic crash revival with explicit `restored`/`rebuilt`/`stale`/`lost` receipts, and `--mode sandbox` for OS-isolated Linux execution.
 
 ## Proof of Work
 
