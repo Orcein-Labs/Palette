@@ -709,7 +709,8 @@ const _HELP_TOOLS_SYMS = (
     :checkpoint!, :checkpoints, :diff_checkpoint, :restore_checkpoint!, :drop_checkpoint!,
     :branch!, :branches, :switch_branch!, :diff_branch, :counterfactual_eval, :merge_branch!, :drop_branch!,
     :scan_certifier, :perturb_certifier!, :render_certified_report, :verify_certified_report,
-    :slice, :outline, :bump_read_epoch!, :digest_test_output, :digest_stacktrace,
+    :slice, :outline, :bump_read_epoch!, :digest_test_output, :digest_stacktrace, :digest_lean_errors,
+    :lean_preflight, :lean_seam_audit, :lean_extract_cone,
     :find_text, :find_files,
     :warm_neurallsp!, :lint, :promote, :tools,
 )
@@ -820,8 +821,9 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :check_files => :code, :patch_file => :code, :summary => :code,
     :neurallsp_available => :code, :warm_neurallsp! => :code, :lint => :code, :lint_on_refresh => :code, :lint_file => :code, :lint_project => :code,
     :lean_codegraph => :code, :lean_cone => :code, :lean_decompile => :code, :lean_twins => :code, :lean_hubs => :code,
-    :lean_trust_audit => :code, :slice => :code, :outline => :code, :bump_read_epoch! => :code, :read_epoch => :code,
-    :digest_test_output => :code, :digest_stacktrace => :code,
+    :lean_trust_audit => :code, :lean_preflight => :code, :lean_seam_audit => :code, :lean_extract_cone => :code,
+    :slice => :code, :outline => :code, :bump_read_epoch! => :code, :read_epoch => :code,
+    :digest_test_output => :code, :digest_stacktrace => :code, :digest_lean_errors => :code,
     # :perf
     :bench => :perf, :bench_compare => :perf, Symbol("@bench") => :perf,
     Symbol("@alloc_barrier") => :perf, :alloc_breakdown => :perf,
@@ -998,6 +1000,22 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
     :lean_trust_audit => (
         "Api.lean_trust_audit(\"/path/to/src\"; roots=[\"Statements.Main\"])",
         "Streaming O(1)-file-RAM scanner (~195k lines/s) for axiom/sorry/admit/unsafe/native_decide/extern + exact transitive import cone.",
+    ),
+    :lean_preflight => (
+        "Api.lean_preflight(\"/path/to/file_or_dir\"; warn_lines=1500, error_lines=2200)",
+        "Sub-50ms local Lean 4 static pre-flight catching LP01-LP09 (banned v4.34 idioms, letI on Prop, open Quotient, @[reducible] whnf traps, monolith caps, unusedSimpArgs).",
+    ),
+    :lean_seam_audit => (
+        "Api.lean_seam_audit(\"/path/to/dir\"; targets=[\"Main\"], require_imports=[\"Core\"], require_anchors=[\"A.res\"])",
+        "Anti-decoupling & anti-stub gate verifying transitive imports, shared carrier anchors, and zero trivial stubs (Fin 1, Unit, liftMap:=id, G0:=0).",
+    ),
+    :lean_extract_cone => (
+        "Api.lean_extract_cone(dir, [\"P.M92681\"]; subtract=[\"P.M32461\"], renames_tsv=\"renames.tsv\", buckets_only=true, cache_path=\"g.jls\")",
+        "Topological set-diff cone extractor emitting <=1500L parallel cleanroom split buckets + Rosetta-annotated signatures with stripped proof bodies.",
+    ),
+    :digest_lean_errors => (
+        "Api.digest_lean_errors(raw_lake_log; max_bytes=2000)",
+        "Collapses 56-70 KB raw Lean/lake build error logs into <=2 KB deduplicated root-cause tables + batched unusedSimpArgs warnings (35x-65x smaller).",
     ),
     :slice => (
         "res = Api.slice(\"src/foo.jl\", :my_fn; if_none_match=prev_etag, force=false)",
@@ -1221,9 +1239,10 @@ const _LAB_SYNONYMS = Dict{String, Vector{String}}(
     "forge" => ["perturb_certifier!", "scan_certifier", "render_certified_report", "verify_certified_report"],
     "mutant" => ["perturb_certifier!", "scan_certifier", "counterfactual_eval"],
     "drift" => ["verify_certified_report", "render_certified_report", "diff_api"],
-    "lean" => ["lean_codegraph", "lean_cone", "lean_decompile", "lean_twins", "lean_hubs", "lean_trust_audit"],
-    "ghidra" => ["lean_codegraph", "lean_decompile", "lean_twins", "lean_cone", "lean_trust_audit"],
-    "audit" => ["lean_trust_audit", "audit_structs", "scan_certifier", "lint"],
+    "lean" => ["lean_codegraph", "lean_cone", "lean_decompile", "lean_twins", "lean_hubs", "lean_trust_audit", "lean_preflight", "lean_seam_audit", "lean_extract_cone", "digest_lean_errors"],
+    "ghidra" => ["lean_codegraph", "lean_decompile", "lean_twins", "lean_cone", "lean_trust_audit", "lean_extract_cone"],
+    "phidra" => ["lean_extract_cone", "lean_preflight", "lean_seam_audit", "digest_lean_errors", "lean_codegraph", "lean_trust_audit"],
+    "audit" => ["lean_trust_audit", "lean_seam_audit", "lean_preflight", "audit_structs", "scan_certifier", "lint"],
     "impact" => ["pharos_impact", "format_impact", "sniper_tests", "callers", "find_callers_across", "callgraph"],
     "sniper" => ["sniper_tests", "pharos_impact", "check_files", "pkg_test"],
     "duplicate" => ["dupes", "find_duplicates"],

@@ -256,6 +256,7 @@ fn compact_costs_value(costs: &Value) -> Value {
     Value::Object(out)
 }
 
+#[cfg(test)]
 pub(crate) fn project_result(event: &Map<String, Value>, full: bool, ephemeral: bool,
                              view: &mut (Vec<(String, Value)>, Value)) -> Map<String, Value> {
     project_result_mode(event, if full { ViewMode::Full } else { ViewMode::Quiet }, ephemeral, view)
@@ -1438,8 +1439,35 @@ impl Adapter {
     }
 }
 
+/// Re-arms `FD_CLOEXEC` on the workspace `state.owner.lock` lease fd inherited
+/// from `router.rs` so `mcp child` keeps holding the single-writer lock while
+/// alive, but Julia and any detached grandchildren never inherit or pin it.
+pub(crate) fn rearm_lease_cloexec_fd(fd: i32) -> Result<(), std::io::Error> {
+    if fd <= 2 {
+        return Ok(());
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn rearm_inherited_lease_cloexec() {
+    if let Some(raw) = std::env::var_os("PALETTE_LEASE_FD") {
+        std::env::remove_var("PALETTE_LEASE_FD");
+        if let Ok(fd) = raw.to_string_lossy().trim().parse::<i32>() {
+            let _ = rearm_lease_cloexec_fd(fd);
+        }
+    }
+}
+
 /// `palette-host mcp child`. Returns the exit code.
 pub(crate) fn main() -> i32 {
+    rearm_inherited_lease_cloexec();
     let mut adapter = match Adapter::new() {
         Ok(a) => a,
         Err(e) => {
@@ -1687,5 +1715,41 @@ mod tests {
         assert!(!compact_res.contains_key("revival"));
         assert!(!compact_res.contains_key("epoch"));
         assert!(!compact_res.contains_key("session"));
+    }
+
+    #[test]
+    fn rearm_lease_cloexec_prevents_detached_child_from_pinning_owner_lock() {
+        use std::os::unix::io::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("palette-lease-cloexec-{}", util::hex(12)));
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("state.owner.lock");
+        let lease = fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path).unwrap();
+        let fd = lease.as_raw_fd();
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        // Simulate router.rs pre_exec clearing FD_CLOEXEC so mcp child inherits the lease.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) }, 0);
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+
+        // mcp child startup re-arms FD_CLOEXEC while keeping the lock held locally.
+        rearm_lease_cloexec_fd(fd).unwrap();
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+
+        // Spawn a child subprocess while holding the lease, then drop the parent lease.
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 0.25"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(lease);
+
+        // Because FD_CLOEXEC was re-armed, the running child does NOT hold the flock!
+        let probe = fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+        let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let _ = child.wait();
+        drop(probe);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(rc, 0, "spawned child inherited and pinned state.owner.lock despite FD_CLOEXEC re-arm");
     }
 }

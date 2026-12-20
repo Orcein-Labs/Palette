@@ -352,3 +352,206 @@ function digest_test_output(raw::AbstractString; repo_root::AbstractString = "")
     println(io, digest_stacktrace(s; repo_root = repo_root))
     return strip(String(take!(io)))
 end
+
+# ------------------------------------------------------------------------------
+# Phidra Lean v4 / Lake Build Error Digester (Promoted in Palette v1.2.2)
+# ------------------------------------------------------------------------------
+
+struct _LeanDiagEvent
+    severity::Symbol
+    file::String
+    line::Int
+    col::Int
+    category::String
+    headline::String
+    detail::String
+end
+
+const _LD_RE_FMT1 = r"^(error|warning):\s+([^:\s]+\.lean):(\d+):(\d+):\s*(.*)$"
+const _LD_RE_FMT2 = r"^([^:\s]+\.lean):(\d+):(\d+):\s*(error|warning):\s*(.*)$"
+const _LD_RE_RC = r"^BUILD_RC=(\d+)"
+const _LD_RE_SEC = r"^BUILD_SEC=([0-9\.]+)"
+const _LD_RE_OK = r"Build completed successfully"
+
+function _ld_classify(msg::String)::String
+    occursin("This simp argument is unused", msg) && return "unusedSimpArgs"
+    occursin("has been deprecated", msg) && return "deprecated"
+    occursin("unsolved goals", msg) && return "unsolved_goals"
+    occursin("type mismatch", msg) && return "type_mismatch"
+    occursin("failed to synthesize", msg) && return "synth_failed"
+    occursin("Tactic `rewrite` failed", msg) && return "rw_failed"
+    occursin("Tactic `simp`", msg) && return "simp_failed"
+    occursin("unknown identifier", msg) && return "unknown_ident"
+    occursin("unknown constant", msg) && return "unknown_const"
+    occursin("maximum recursion depth", msg) && return "recursion_depth"
+    occursin("deterministic timeout", msg) && return "heartbeat_timeout"
+    occursin("maximum number of errors", msg) && return "max_errors_abort"
+    occursin("ambiguous", msg) && return "ambiguous"
+    occursin("unused variable", msg) && return "unused_var"
+    occursin("declaration uses 'sorry'", msg) && return "uses_sorry"
+    return "other"
+end
+
+function _ld_short(s::AbstractString, maxlen::Int)::String
+    t = String(strip(s))
+    ncodeunits(t) <= maxlen && return t
+    io = IOBuffer()
+    k = 0
+    for ch in t
+        k += 1
+        k > maxlen && break
+        print(io, ch)
+    end
+    print(io, "...")
+    return String(take!(io))
+end
+
+function _ld_parse_log(raw::String)
+    events = _LeanDiagEvent[]
+    build_rc = ""
+    build_sec = ""
+    built_ok = false
+    lines = split(raw, '\n')
+    n = length(lines)
+    i = 1
+    while i <= n
+        l = String(lines[i])
+        if isempty(build_rc)
+            m_rc = match(_LD_RE_RC, l)
+            m_rc !== nothing && (build_rc = String(m_rc.captures[1]))
+        end
+        if isempty(build_sec)
+            m_s = match(_LD_RE_SEC, l)
+            m_s !== nothing && (build_sec = String(m_s.captures[1]))
+        end
+        occursin(_LD_RE_OK, l) && (built_ok = true)
+
+        sev = :none
+        file = ""
+        ln = 0
+        col = 0
+        msg = ""
+        m1 = match(_LD_RE_FMT1, l)
+        if m1 !== nothing
+            sev = m1.captures[1] == "error" ? :error : :warning
+            file = basename(String(m1.captures[2]))
+            ln = something(tryparse(Int, String(m1.captures[3])), 0)
+            col = something(tryparse(Int, String(m1.captures[4])), 0)
+            msg = String(strip(m1.captures[5]))
+        else
+            m2 = match(_LD_RE_FMT2, l)
+            if m2 !== nothing
+                file = basename(String(m2.captures[1]))
+                ln = something(tryparse(Int, String(m2.captures[2])), 0)
+                col = something(tryparse(Int, String(m2.captures[3])), 0)
+                sev = m2.captures[4] == "error" ? :error : :warning
+                msg = String(strip(m2.captures[5]))
+            end
+        end
+
+        if sev !== :none
+            cat = _ld_classify(msg)
+            detail = ""
+            j = i + 1
+            while j <= min(n, i + 4)
+                nxt = String(strip(lines[j]))
+                (isempty(nxt) || startswith(nxt, "Note:") || startswith(nxt, "Hint:")) && break
+                (match(_LD_RE_FMT1, String(lines[j])) !== nothing || match(_LD_RE_FMT2, String(lines[j])) !== nothing) && break
+                if cat == "unusedSimpArgs" && isempty(detail)
+                    detail = _ld_short(nxt, 40)
+                    break
+                elseif startswith(nxt, "⊢") || startswith(nxt, "has type") || startswith(nxt, "expected")
+                    detail = _ld_short(nxt, 90)
+                    break
+                end
+                j += 1
+            end
+            push!(events, _LeanDiagEvent(sev, file, ln, col, cat, _ld_short(msg, 95), detail))
+        end
+        i += 1
+    end
+    return (events = events, build_rc = build_rc, build_sec = build_sec, built_ok = built_ok)
+end
+
+"""
+    digest_lean_errors(raw::AbstractString; max_bytes::Int=2000, max_groups::Int=14) -> String
+
+Collapses verbose Lean 4 / `lake build` logs (`56-70 KB` error walls and
+`maxErrors=100` cascades) into a deterministic `<= max_bytes` root-cause summary
+grouped by `(file, category)` with batched `unusedSimpArgs` warnings.
+"""
+function digest_lean_errors(raw::AbstractString; max_bytes::Int = 2000, max_groups::Int = 14)::String
+    s = strip_ansi(String(raw))
+    parsed = _ld_parse_log(s)
+    events = parsed.events
+    n_err = count(e -> e.severity === :error, events)
+    n_warn = count(e -> e.severity === :warning, events)
+    status = if parsed.build_rc == "0" || (parsed.built_ok && n_err == 0)
+        "PASS"
+    elseif n_err > 0 || parsed.build_rc == "1"
+        "FAIL"
+    else
+        "INFO"
+    end
+
+    io = IOBuffer()
+    sec_part = isempty(parsed.build_sec) ? "" : " time=$(parsed.build_sec)s"
+    rc_part = isempty(parsed.build_rc) ? "" : " rc=$(parsed.build_rc)"
+    println(io, "LEAN_DIGEST ", status, " | errors=", n_err, " warnings=", n_warn, rc_part, sec_part, " | raw=", ncodeunits(s), "B")
+
+    err_groups = Dict{Tuple{String, String}, Vector{_LeanDiagEvent}}()
+    err_order = Tuple{String, String}[]
+    for e in events
+        e.severity === :error || continue
+        key = (e.file, e.category)
+        if !haskey(err_groups, key)
+            err_groups[key] = _LeanDiagEvent[]
+            push!(err_order, key)
+        end
+        push!(err_groups[key], e)
+    end
+    if !isempty(err_order)
+        sort!(err_order; by = k -> (k[1], err_groups[k][1].line))
+        shown = 0
+        for key in err_order
+            shown >= max_groups && break
+            vec = err_groups[key]
+            fe = vec[1]
+            extra_lns = String["L$(vec[idx].line)" for idx in 2:min(length(vec), 5)]
+            more_s = length(vec) > 5 ? ",+$(length(vec) - 5) more" : ""
+            also_s = isempty(extra_lns) ? "" : " [also: " * join(extra_lns, ",") * more_s * "]"
+            det_s = isempty(fe.detail) ? "" : " :: " * fe.detail
+            line_out = "  ERR [$(fe.category) ×$(length(vec))] $(fe.file):$(fe.line):$(fe.col): $(fe.headline)$(det_s)$(also_s)"
+            if io.size + ncodeunits(line_out) + 120 > max_bytes
+                println(io, "  ... (+$(length(err_order) - shown) error groups omitted for <=$(max_bytes)B budget)")
+                break
+            end
+            println(io, line_out)
+            shown += 1
+        end
+    end
+
+    warn_groups = Dict{Tuple{String, String}, Vector{_LeanDiagEvent}}()
+    warn_order = Tuple{String, String}[]
+    for e in events
+        e.severity === :warning || continue
+        key = (e.file, e.category)
+        if !haskey(warn_groups, key)
+            warn_groups[key] = _LeanDiagEvent[]
+            push!(warn_order, key)
+        end
+        push!(warn_groups[key], e)
+    end
+    if !isempty(warn_order)
+        sort!(warn_order; by = k -> (-length(warn_groups[k]), k[1], k[2]))
+        for key in warn_order
+            vec = warn_groups[key]
+            locs = String[isempty(vec[idx].detail) ? "L$(vec[idx].line)" : "L$(vec[idx].line)($(vec[idx].detail))" for idx in 1:min(length(vec), 6)]
+            more_s = length(vec) > 6 ? ",+$(length(vec) - 6)" : ""
+            line_out = "  WARN [$(key[2]) ×$(length(vec))] $(key[1]): " * join(locs, ", ") * more_s
+            io.size + ncodeunits(line_out) + 60 > max_bytes && break
+            println(io, line_out)
+        end
+    end
+    return strip(String(take!(io)))
+end

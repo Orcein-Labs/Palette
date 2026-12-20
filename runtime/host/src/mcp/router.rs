@@ -1572,6 +1572,7 @@ impl Worker {
             .env("PALETTE_OPERATOR_CEILING_JSON", config.ceiling.to_string())
             .env("PALETTE_SCRATCH_ROOT", &scratch)
             .env("PALETTE_ROUTER_RAW_RESULT", "1")
+            .env("PALETTE_LEASE_FD", lease_fd.to_string())
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         if let Some(n) = self.entry.get("blas_threads").and_then(Value::as_u64) {
             command.env("PALETTE_BLAS_THREADS", n.to_string());
@@ -2141,7 +2142,7 @@ fn uid() -> u32 {
 /// `path` made absolute, its directories created 0700 where missing, once
 /// every ancestor is a real directory nobody else can swap and a stale
 /// socket there is removed.
-fn safe_socket_path(path: &str) -> Result<PathBuf, Fault> {
+fn validate_socket_parent(path: &str) -> Result<PathBuf, Fault> {
     let path = util::absolute(&util::expand_user(path));
     let parts: Vec<_> = path.components().skip(1).collect();
     let mut current = PathBuf::from("/");
@@ -2177,6 +2178,11 @@ fn safe_socket_path(path: &str) -> Result<PathBuf, Fault> {
     if parent_stat.uid() != uid() || parent_stat.permissions().mode() & 0o077 != 0 {
         return Err(Fault::permission("Palette socket parent must be owned by this user with private permissions"));
     }
+    Ok(path)
+}
+
+fn safe_socket_path(path: &str) -> Result<PathBuf, Fault> {
+    let path = validate_socket_parent(path)?;
     let st = match lstat(&path) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let _ = recover_stale_pid_file(&path)?;
@@ -2191,10 +2197,8 @@ fn safe_socket_path(path: &str) -> Result<PathBuf, Fault> {
     if st.uid() != uid() {
         return Err(Fault::permission("Palette socket is owned by another user"));
     }
-    // A stale socket may be removed; a live one is rejected by the connect probe.
-    if UnixStream::connect(&path).is_ok() {
-        return Err(Fault::new("RuntimeError", "Palette daemon socket is already accepting connections"));
-    }
+    // A stale socket may be removed; a live or contended one is refused without unlinking.
+    live_socket_takeover_guard(&path)?;
     if std::env::var_os("PALETTE_DEBUG_DAEMON").is_some() {
         eprintln!("palette-host: recovering stale daemon socket at {}", path.display());
     }
@@ -2207,6 +2211,56 @@ fn daemon_pid_path(sock: &Path) -> PathBuf {
     let mut os = sock.as_os_str().to_os_string();
     os.push(".pid");
     PathBuf::from(os)
+}
+
+fn socket_bind_lock_path(sock: &Path) -> PathBuf {
+    let mut os = sock.as_os_str().to_os_string();
+    os.push(".bind.lock");
+    PathBuf::from(os)
+}
+
+/// Acquires an exclusive non-blocking advisory flock next to `sock` so two
+/// concurrent router startups cannot race on stale-socket probe/unlink/publish.
+fn acquire_socket_bind_lock(sock: &Path) -> Result<fs::File, Fault> {
+    let lock_path = socket_bind_lock_path(sock);
+    let old = unsafe { libc::umask(0o077) };
+    let file_res = fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path);
+    unsafe { libc::umask(old) };
+    let file = file_res.map_err(|e| Fault::os(&e, &lock_path))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(Fault::new("RuntimeError", "Palette daemon socket is already accepting connections"));
+        }
+        return Err(Fault::os(&e, &lock_path));
+    }
+    Ok(file)
+}
+
+fn live_socket_takeover_guard(path: &Path) -> Result<(), Fault> {
+    // A live socket accepts connect (Ok) or may transiently report WouldBlock/EAGAIN
+    // under backlog pressure; in either case refuse takeover without unlinking.
+    match UnixStream::connect(path) {
+        Ok(_) => {
+            return Err(Fault::new("RuntimeError", "Palette daemon socket is already accepting connections"));
+        }
+        Err(e) if e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EAGAIN) => {
+            return Err(Fault::new("RuntimeError", "Palette daemon socket is already accepting connections"));
+        }
+        Err(e) if e.kind() != ErrorKind::ConnectionRefused && e.kind() != ErrorKind::NotFound => {
+            // If an active PID still owns this socket path, refuse speculative unlink.
+            let pid_file = daemon_pid_path(path);
+            if let Ok(raw) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    if pid != std::process::id() && pid_is_alive(pid) {
+                        return Err(Fault::new("RuntimeError", "Palette daemon socket is already accepting connections"));
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    Ok(())
 }
 
 fn pid_is_alive(pid: u32) -> bool {
@@ -2440,9 +2494,14 @@ fn serve_connection(r: &Router, stream: UnixStream) {
 }
 
 fn serve_socket(r: Arc<Router>, path: &str) -> Result<(), Fault> {
+    let validated = validate_socket_parent(path)?;
+    // Hold sibling bind lock across stale probe -> unlink -> bind -> pid publish
+    // so concurrent starters cannot clobber each other's newly bound live socket.
+    let _bind_lock = acquire_socket_bind_lock(&validated)?;
     let path = safe_socket_path(path)?;
     let (listener, owned_inode, early_clients) = bind_and_verify_listener(&path)?;
     let pid_file = write_daemon_pid_file(&path)?;
+    drop(_bind_lock);
     let my_pid = std::process::id();
     let on_signal = Arc::clone(&r);
     let socket = path.clone();
@@ -2979,8 +3038,17 @@ mod tests {
         let _client = UnixStream::connect(&sock).unwrap();
         let (_server_conn, _) = listener.accept().unwrap();
 
-        // 4. No-clobber race protection: a concurrent bind_and_verify_listener when `sock`
-        // already exists must fail cleanly without replacing the active listener or leaving staging files.
+        // 4. No-clobber race protection: a concurrent bind_and_verify_listener OR safe_socket_path
+        // when `sock` is live must refuse takeover cleanly without unlinking or replacing the active listener.
+        let takeover_err = safe_socket_path(&sock.to_string_lossy()).unwrap_err();
+        assert_eq!(takeover_err.message, "Palette daemon socket is already accepting connections");
+        assert_eq!(fs::metadata(&sock).unwrap().ino(), inode, "safe_socket_path must never unlink a live socket");
+
+        let bind_lock = acquire_socket_bind_lock(&sock).unwrap();
+        let lock_race = acquire_socket_bind_lock(&sock).unwrap_err();
+        assert_eq!(lock_race.message, "Palette daemon socket is already accepting connections");
+        drop(bind_lock);
+
         let race_err = bind_and_verify_listener(&sock).unwrap_err();
         assert_eq!(race_err.message, "Palette daemon socket is already accepting connections");
         assert_eq!(fs::metadata(&sock).unwrap().ino(), inode, "active socket inode must not be clobbered");
@@ -2988,6 +3056,12 @@ mod tests {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             assert!(!name.contains(".init."), "leftover staging socket after race: {name}");
         }
+
+        // 5. Truly stale socket (listener dropped) IS recovered cleanly once bind lock is free.
+        drop(listener);
+        let recovered = safe_socket_path(&sock.to_string_lossy()).unwrap();
+        assert_eq!(recovered, sock);
+        assert!(!sock.exists(), "stale dead socket should be unlinked for recovery");
 
         fs::remove_dir_all(dir).unwrap();
     }

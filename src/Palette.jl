@@ -1438,7 +1438,7 @@ end
     neurallsp_available, warm_neurallsp!, lint, lint_on_refresh, lint_file, lint_project,
     export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_guard, gate_receipt,
     scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report,
-    digest_test_output, digest_stacktrace, compact_turn_costs,
+    digest_test_output, digest_stacktrace, digest_lean_errors, compact_turn_costs,
 )
 
 @_api_forward_alias Palette (
@@ -1456,6 +1456,7 @@ end
 
 @_api_forward Pharos (
     diff_api, lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
+    lean_preflight, lean_seam_audit, lean_extract_cone,
     slice, outline, bump_read_epoch!, read_epoch,
 )
 end
@@ -5339,10 +5340,14 @@ export bench_compare, compare, pharos_impact, format_impact, find_callers_across
 export export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_guard, gate_receipt, register_gpu_vram_hook!, warm_neurallsp!
 export CertPinSite, CertScanResult, CertMutantOutcome, CertPerturbResult, CertReportVerifyResult
 export scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report
-export digest_test_output, digest_stacktrace, compact_turn_costs
+export digest_test_output, digest_stacktrace, digest_lean_errors, compact_turn_costs
 import .Pharos: lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
+                lean_preflight, lean_seam_audit, lean_extract_cone,
+                LeanPreflightFinding, LeanSeamViolation, LeanSeamAuditResult, LeanConeBlueprintResult,
                 SymbolSlice, OutlineItem, SliceResult, slice, outline, bump_read_epoch!, read_epoch
-export lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit
+export lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
+       lean_preflight, lean_seam_audit, lean_extract_cone,
+       LeanPreflightFinding, LeanSeamViolation, LeanSeamAuditResult, LeanConeBlueprintResult
 export SymbolSlice, OutlineItem, SliceResult, slice, outline, bump_read_epoch!, read_epoch
 
 """

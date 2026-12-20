@@ -1,6 +1,7 @@
 module Pharos
 
 using SHA
+using Serialization
 
 export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs, digest, source_files,
        save_index, load_index, load_or_build, audit_structs, find_duplicates,
@@ -9,7 +10,9 @@ export CodeGraph, refresh!, definitions, callers, locate, references, grep_defs,
        file_entry, absolute_files, unreferenced_exports,
        LeanDecl, LeanModule, LeanProofGraph, LeanCone, LeanSemanticPrediction, LeanStructuralTwin,
        LeanTrustHit, LeanTrustAuditResult,
+       LeanPreflightFinding, LeanSeamViolation, LeanSeamAuditResult, LeanConeBlueprintResult,
        lean_codegraph, lean_cone, lean_fingerprint, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
+       lean_preflight, lean_seam_audit, lean_extract_cone,
        SymbolSlice, OutlineItem, SliceResult, outline, slice, bump_read_epoch!, read_epoch
 
 const INDEX_CACHE_FORMAT = 5

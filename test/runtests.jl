@@ -1364,6 +1364,7 @@ const WAVE_TEST_FILES = (
     "test_v130_netweight_and_warm_nlsp.jl",
     "test_v140_tight_beam_and_mathlib_lean.jl",
     "test_v122_armory_r1_r2.jl",
+    "test_v122_phidra_and_hygiene.jl",
 )
 
 for (idx, tf) in enumerate(WAVE_TEST_FILES)

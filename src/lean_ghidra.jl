@@ -153,7 +153,6 @@ end
 # Zero-Alloc / Zero-Dep Lean 4 Lexing & Structural Helpers
 # ------------------------------------------------------------------------------
 
-const _LEAN_RE_IMPORT = r"^(?:(?:public|private)\s+)?(?:meta\s+)?import(?:\s+all)?\s+([A-Za-z0-9_\.]+)"
 const _LEAN_RE_NAMESPACE = r"^namespace\s+([A-Za-z0-9_\.]+)"
 const _LEAN_RE_END_NS = r"^end(?:\s+([A-Za-z0-9_\.]+))?\s*$"
 const _LEAN_RE_DECL = r"^(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local|@\[[^\]]+\])\s+)*(def|theorem|lemma|structure|class|axiom|abbrev|inductive|instance|opaque|constant)\b(.*)$"
@@ -197,51 +196,12 @@ end
 function _lean_strip_comments(src::String)::Vector{String}
     lines = split(src, '\n')
     out = Vector{String}(undef, length(lines))
+    buf = UInt8[]
+    sizehint!(buf, 256)
     block_depth = 0
     for (idx, raw) in enumerate(lines)
-        buf = IOBuffer()
-        cu = codeunits(raw)
-        n = length(cu)
-        i = 1
-        in_str = false
-        while i <= n
-            c = cu[i]
-            if block_depth > 0
-                if c == UInt8('/') && i < n && cu[i + 1] == UInt8('-')
-                    block_depth += 1
-                    i += 2
-                elseif c == UInt8('-') && i < n && cu[i + 1] == UInt8('/')
-                    block_depth -= 1
-                    i += 2
-                else
-                    i += 1
-                end
-            elseif in_str
-                write(buf, c)
-                if c == UInt8('\\') && i < n
-                    write(buf, cu[i + 1])
-                    i += 2
-                else
-                    c == UInt8('"') && (in_str = false)
-                    i += 1
-                end
-            else
-                if c == UInt8('"')
-                    in_str = true
-                    write(buf, c)
-                    i += 1
-                elseif c == UInt8('-') && i < n && cu[i + 1] == UInt8('-')
-                    break
-                elseif c == UInt8('/') && i < n && cu[i + 1] == UInt8('-')
-                    block_depth += 1
-                    i += 2
-                else
-                    write(buf, c)
-                    i += 1
-                end
-            end
-        end
-        out[idx] = String(take!(buf))
+        block_depth = _lt_strip_line!(buf, String(raw), block_depth; keep_strings = true)
+        out[idx] = String(copy(buf))
     end
     return out
 end
@@ -489,15 +449,6 @@ function _lean_resolve_internal_import(
     return nothing
 end
 
-"""
-    lean_codegraph(dir::AbstractString; modules=nothing) -> LeanProofGraph
-
-Zero-dependency Pharos-style Lean 4 proof-graph indexer for `dir`.
-Parses `.lean` modules recursively (or only those matching `modules` when
-provided), constructs an import-cone & declaration-order scoped symbol
-dependency graph, computes Tarjan SCCs and topological layers, and tracks
-external unindexed obfuscated (`w*/v*`) frontier references.
-"""
 function _normalize_lean_module_filter(modules::AbstractVector{<:AbstractString})::Set{String}
     out = Set{String}()
     for raw in modules
@@ -509,11 +460,40 @@ function _normalize_lean_module_filter(modules::AbstractVector{<:AbstractString}
     return out
 end
 
+"""
+    lean_codegraph(dir::AbstractString; modules=nothing, include_bodies=true, cache_path="") -> LeanProofGraph
+
+Zero-dependency Pharos-style Lean 4 proof-graph indexer for `dir`.
+Parses `.lean` modules recursively (or only those matching `modules` when
+provided), constructs an import-cone & declaration-order scoped symbol
+dependency graph, computes Tarjan SCCs and topological layers, and tracks
+external unindexed obfuscated (`w*/v*`) frontier references.
+When `include_bodies=false`, declaration bodies are omitted for lighter memory
+and faster serialization. When `cache_path` is non-empty and `modules === nothing`,
+the full proof graph is loaded from / atomically persisted to `cache_path`.
+"""
 function lean_codegraph(
     dir::AbstractString;
     modules::Union{Nothing, AbstractVector{<:AbstractString}}=nothing,
+    include_bodies::Bool=true,
+    cache_path::AbstractString="",
 )::LeanProofGraph
     isdir(dir) || throw(ArgumentError("lean_codegraph: directory not found: $dir"))
+    cpath = String(cache_path)
+    is_filtered = modules !== nothing
+    if !isempty(cpath) && !is_filtered && isfile(cpath)
+        cached = try
+            Serialization.deserialize(cpath)
+        catch err
+            @warn "lean_codegraph: ignoring unreadable cache $(cpath)" exception = err
+            nothing
+        end
+        if cached isa Tuple && length(cached) == 3 &&
+           cached[1] == abspath(String(dir)) && cached[2] === include_bodies &&
+           cached[3] isa LeanProofGraph
+            return cached[3]
+        end
+    end
     t0 = time_ns()
     file_pairs = _lean_collect_files(dir)
     if modules !== nothing
@@ -559,9 +539,8 @@ function lean_codegraph(
             isempty(s) && continue
 
             if in_import_header
-                m_imp = match(_LEAN_RE_IMPORT, s)
-                if m_imp !== nothing
-                    target = String(m_imp.captures[1])
+                target = _lt_parse_import(s)
+                if target !== nothing
                     resolved = _lean_resolve_internal_import(target, known_mods, suffix_to_full)
                     if resolved !== nothing
                         push!(imp_int, resolved)
@@ -635,7 +614,7 @@ function lean_codegraph(
             did = length(decls) + 1
             d = LeanDecl(
                 did, mod_name, rel, ln, kind, short_name, qual_name,
-                is_obf, is_nc, uses_cl_full, has_sry, sig_txt, body_txt, fields,
+                is_obf, is_nc, uses_cl_full, has_sry, sig_txt, include_bodies ? body_txt : "", fields,
             )
             push!(decls, d)
             push!(mod_decl_ids, did)
@@ -720,11 +699,18 @@ function lean_codegraph(
     topo_layer = _lean_topo_layers(all_adj)
     graph_ms = (time_ns() - t1) / 1e6
 
-    return LeanProofGraph(
+    g = LeanProofGraph(
         String(dir), modules, decls, name_to_ids,
         sig_adj, body_adj, all_adj, rev_adj, ext_refs,
         topo_layer, sccs, parse_ms, graph_ms,
     )
+    if !isempty(cpath) && !is_filtered
+        mkpath(dirname(abspath(cpath)))
+        tmp = cpath * ".tmp.$(getpid())"
+        Serialization.serialize(tmp, (abspath(String(dir)), include_bodies, g))
+        Base.Filesystem.rename(tmp, cpath)
+    end
+    return g
 end
 
 """
@@ -1032,7 +1018,12 @@ end
     return false
 end
 
-function _lt_strip_line!(buf::Vector{UInt8}, raw::String, block_depth::Int)::Int
+function _lt_strip_line!(
+    buf::Vector{UInt8},
+    raw::String,
+    block_depth::Int;
+    keep_strings::Bool = false,
+)::Int
     empty!(buf)
     cu = codeunits(raw)
     n = length(cu)
@@ -1052,7 +1043,9 @@ function _lt_strip_line!(buf::Vector{UInt8}, raw::String, block_depth::Int)::Int
                 i += 1
             end
         elseif in_str
+            keep_strings && push!(buf, c)
             if c == UInt8('\\') && i < n
+                keep_strings && push!(buf, cu[i + 1])
                 i += 2
             else
                 c == UInt8('"') && (in_str = false)
@@ -1061,13 +1054,13 @@ function _lt_strip_line!(buf::Vector{UInt8}, raw::String, block_depth::Int)::Int
         else
             if c == UInt8('"')
                 in_str = true
-                push!(buf, UInt8(' '))
+                push!(buf, keep_strings ? c : UInt8(' '))
                 i += 1
             elseif c == UInt8('-') && i < n && cu[i + 1] == UInt8('-')
                 break
             elseif c == UInt8('/') && i < n && cu[i + 1] == UInt8('-')
                 bd += 1
-                push!(buf, UInt8(' '))
+                keep_strings || push!(buf, UInt8(' '))
                 i += 2
             else
                 push!(buf, c)
@@ -1289,5 +1282,619 @@ function lean_trust_audit(
     return LeanTrustAuditResult(
         String(dir), n_files, n_lines, n_bytes, elapsed_s,
         hit_counts, hits, ext_list, non_mathlib, cone_mods, cone_hit_counts,
+    )
+end
+
+# ------------------------------------------------------------------------------
+# Phidra Lean 4 Static Pre-Flight, Seam Audit & Cone Blueprint Extractor (v1.2.2)
+# Unified on `_lt_strip_line!` + `lean_codegraph` (zero duplicate comment strippers)
+# ------------------------------------------------------------------------------
+
+struct LeanPreflightFinding
+    code::String
+    severity::Symbol
+    file::String
+    line::Int
+    message::String
+end
+
+struct LeanSeamViolation
+    code::String
+    severity::Symbol
+    mod::String
+    line::Int
+    message::String
+end
+
+struct LeanSeamAuditResult
+    ok::Bool
+    root::String
+    n_modules::Int
+    violations::Vector{LeanSeamViolation}
+    elapsed_ms::Float64
+end
+
+struct LeanConeBlueprintResult
+    markdown::String
+    n_modules::Int
+    target_cone::Int
+    subtract_cone::Int
+    upstream_lines::Int
+    n_decls::Int
+    n_buckets::Int
+    elapsed_ms::Float64
+end
+
+const _LP_RE_BANNED_V434 = r"\b(Inf\.inf|Sup\.sup|dif_pos|dif_neg|if_pos|if_neg|coeff_X'|mem_vars)\b"
+const _LP_RE_LETI_PROP = r"\bletI\b[^:]*(?::\s*[^:=]*(?:≤|<|=|≠|∀|∃|↔|→|∈|⊆|∣))[^:=]*:="
+const _LP_RE_OPEN_QUOT = r"^\s*open\s+(?:.*\s)?Quotient\b"
+const _LP_RE_UNQUAL_SUPP = r"(?<![A-Za-z0-9_\.])(support_add|support_mul)\b"
+const _LP_RE_REDUCIBLE = r"@\[[^\]]*\breducible\b[^\]]*\]"
+const _LP_RE_RED_DANGER = r"\b(Quotient|Submodule|CompleteLattice|UltraSub)\b"
+const _LP_RE_WITT_COERCE = r"WittVector\.map\s*\(\s*↑"
+const _LP_RE_FORBIDDEN = r"\b(sorry|admit|axiom|native_decide|partial|Float)\b"
+const _LP_RE_LEAK_IMP = r"^\s*(?:(?:public|private)\s+)?(?:meta\s+)?import(?:\s+all)?\s+(?:P|Q|R)\."
+const _LP_RE_SIMP_ARGS = r"\bsimp(?:\s+only)?\s*\[([^\]]+)\]"
+const _LP_RE_UNREACH_RFL = r"\bsimp\b[^;\n]*<;>\s*rfl\b"
+
+const _SA_RE_PERM1 = r"Equiv\.Perm\s*\(\s*Fin\s+1\s*\)"
+const _SA_RE_SAMPLE_UNIT = r"Sample\s*:=\s*Unit\b"
+const _SA_RE_LIFTMAP_ID = r"liftMap\s*:=\s*id\b"
+const _SA_RE_ZERO_E = r"(?:\bE\s*:=\s*fun\s+_\s*=>\s*0\b|refine\s*⟨\s*fun\s+_\s*=>\s*0\b)"
+const _SA_RE_STEP_IND = r"\bstepIndicatorFilt\b"
+const _SA_RE_TWOPT = r"finDimRankLattice\s+(?:\([^)]+\)|[A-Za-z0-9_]+)\s+0\b"
+const _SA_RE_ZERO_FIELD = r":=\s*(?:fun\s+[^=]*=>\s*0\b|0\b)"
+const _SA_RE_BRIDGE = r"(?:Bridge|Gaussian|Closure|Sieve|Capstone|Arakelov)"
+const _SA_RE_ANCHOR_MOD = r"(?:AdelicAZ|ArakelovDegree|CoupledSpec)"i
+
+const _CE_RE_OBF = r"\b([wv]\d{6})\b"
+const _CE_RE_DECL_TOP = r"^(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local|@\[[^\]]+\])\s+)*(?:def|theorem|lemma|structure|class|axiom|abbrev|inductive|instance|opaque|constant|end|namespace|section|variable|universe|open|set_option)\b"
+
+function _lp_dup_simp_arg(clean::String)::Union{Nothing, String}
+    m = match(_LP_RE_SIMP_ARGS, clean)
+    m === nothing && return nothing
+    seen = Set{String}()
+    for tok in split(m.captures[1], ',')
+        t = String(strip(tok))
+        isempty(t) && continue
+        t in seen && return t
+        push!(seen, t)
+    end
+    return nothing
+end
+
+function _lp_scan_file!(
+    out::Vector{LeanPreflightFinding},
+    path::String,
+    buf::Vector{UInt8},
+    warn_lines::Int,
+    error_lines::Int,
+    strict_headers::Bool,
+)::Nothing
+    bd = 0
+    ln = 0
+    has_auto = false
+    has_relaxed = false
+    has_synth = false
+    pending_red = 0
+    io = open(path, "r")
+    try
+        for raw in eachline(io)
+            ln += 1
+            bd = _lt_strip_line!(buf, String(raw), bd)
+            isempty(buf) && continue
+            clean = String(copy(buf))
+            isempty(strip(clean)) && continue
+
+            occursin("set_option autoImplicit false", clean) && (has_auto = true)
+            occursin("set_option relaxedAutoImplicit false", clean) && (has_relaxed = true)
+            occursin("set_option maxSynthPendingDepth", clean) && (has_synth = true)
+
+            m_ban = match(_LP_RE_BANNED_V434, clean)
+            m_ban !== nothing && push!(out, LeanPreflightFinding("LP02", :error, path, ln,
+                "Banned Lean v4.34.1 idiom `$(m_ban.captures[1])`."))
+            occursin("*ᵥ", clean) && push!(out, LeanPreflightFinding("LP02", :error, path, ln,
+                "Banned `*ᵥ` notation (use `Matrix.mulVec`)."))
+            (occursin("letI", clean) && occursin(_LP_RE_LETI_PROP, clean)) && push!(out, LeanPreflightFinding("LP03", :warning, path, ln,
+                "`letI` binding a Prop-valued term (prefer `haveI`)."))
+            occursin(_LP_RE_OPEN_QUOT, clean) && push!(out, LeanPreflightFinding("LP04", :error, path, ln,
+                "Bare `open Quotient` risks `Quotient.instLE` vs `CompleteLattice.toLE` clashes."))
+            m_sup = match(_LP_RE_UNQUAL_SUPP, clean)
+            m_sup !== nothing && push!(out, LeanPreflightFinding("LP04", :warning, path, ln,
+                "Unqualified `$(m_sup.captures[1])` is ambiguous between `MvPolynomial` and `Finsupp`."))
+
+            occursin(_LP_RE_REDUCIBLE, clean) && (pending_red = ln)
+            if pending_red > 0 && (ln - pending_red <= 2)
+                m_rd = match(_LP_RE_RED_DANGER, clean)
+                if m_rd !== nothing
+                    push!(out, LeanPreflightFinding("LP05", :error, path, ln,
+                        "`@[reducible]` over `$(m_rd.captures[1])` triggers `whnf`/heartbeat timeouts."))
+                    pending_red = 0
+                end
+            elseif pending_red > 0 && (ln - pending_red > 2)
+                pending_red = 0
+            end
+
+            occursin(_LP_RE_WITT_COERCE, clean) && push!(out, LeanPreflightFinding("LP06", :warning, path, ln,
+                "`WittVector.map (↑...)` triggers `AlgHom →+*` coercion mismatch (use `.toRingHom`)."))
+            m_tr = match(_LP_RE_FORBIDDEN, clean)
+            m_tr !== nothing && push!(out, LeanPreflightFinding("LP08", :error, path, ln,
+                "Forbidden trust/numeric token `$(m_tr.captures[1])`."))
+            occursin("@assert", clean) && push!(out, LeanPreflightFinding("LP08", :error, path, ln,
+                "Forbidden `@assert` token."))
+            (occursin("unsafe", clean) && occursin(_LT_RE_UNSAFE_DECL, clean)) && push!(out, LeanPreflightFinding("LP08", :error, path, ln,
+                "Forbidden `unsafe` declaration head."))
+            occursin(_LP_RE_LEAK_IMP, clean) && push!(out, LeanPreflightFinding("LP08", :error, path, ln,
+                "Forbidden `P.*`/`Q.*`/`R.*` upstream leak import."))
+
+            dup_s = _lp_dup_simp_arg(clean)
+            dup_s !== nothing && push!(out, LeanPreflightFinding("LP09", :warning, path, ln,
+                "Duplicate `simp` argument `$(dup_s)` (`unusedSimpArgs`)."))
+            occursin(_LP_RE_UNREACH_RFL, clean) && push!(out, LeanPreflightFinding("LP09", :warning, path, ln,
+                "`simp ... <;> rfl` often leaves unreachable `rfl` warning."))
+        end
+    finally
+        close(io)
+    end
+    if strict_headers
+        !has_auto && push!(out, LeanPreflightFinding("LP01", :warning, path, 1, "Missing `set_option autoImplicit false`."))
+        !has_relaxed && push!(out, LeanPreflightFinding("LP01", :warning, path, 1, "Missing `set_option relaxedAutoImplicit false`."))
+        !has_synth && push!(out, LeanPreflightFinding("LP01", :warning, path, 1, "Missing `set_option maxSynthPendingDepth 3`."))
+    end
+    if ln > error_lines
+        push!(out, LeanPreflightFinding("LP07", :error, path, ln, "File has $(ln) lines (> $(error_lines)L monolith cap)."))
+    elseif ln > warn_lines
+        push!(out, LeanPreflightFinding("LP07", :warning, path, ln, "File has $(ln) lines (> $(warn_lines)L target cap)."))
+    end
+    return nothing
+end
+
+"""
+    lean_preflight(path_or_dir::AbstractString; warn_lines=1500, error_lines=2200, strict_headers=true)
+
+Fast (`<50 ms`) comment-stripped local static pre-flight scanner for Lean 4
+modules catching `LP01-LP09` (missing options, banned v4.34.1 idioms, `letI` on
+`Prop`, `open Quotient`, `@[reducible]` heartbeat traps, `AlgHom` coercions,
+monolith line caps, forbidden trust tokens, and `unusedSimpArgs` triggers).
+"""
+function lean_preflight(
+    path_or_dir::AbstractString;
+    warn_lines::Int = 1500,
+    error_lines::Int = 2200,
+    strict_headers::Bool = true,
+)
+    p = String(path_or_dir)
+    (isfile(p) || isdir(p)) || throw(ArgumentError("lean_preflight: path not found: $p"))
+    t0 = time_ns()
+    files = isfile(p) ? String[p] : String[full for (_, full) in _lean_collect_files(p)]
+    findings = LeanPreflightFinding[]
+    buf = UInt8[]
+    sizehint!(buf, 1024)
+    for f in files
+        _lp_scan_file!(findings, f, buf, warn_lines, error_lines, strict_headers)
+    end
+    elapsed_ms = (time_ns() - t0) / 1e6
+    n_err = count(x -> x.severity === :error, findings)
+    n_warn = count(x -> x.severity === :warning, findings)
+    return (ok = (n_err == 0), n_files = length(files), errors = n_err, warnings = n_warn, findings = findings, elapsed_ms = elapsed_ms)
+end
+
+function _sa_trans_imports(g::LeanProofGraph, root_mod::String)::Set{String}
+    visited = Set{String}([root_mod])
+    queue = String[root_mod]
+    while !isempty(queue)
+        u = popfirst!(queue)
+        mo = get(g.modules, u, nothing)
+        mo === nothing && continue
+        for dep in mo.imports_internal
+            if !(dep in visited)
+                push!(visited, dep)
+                push!(queue, dep)
+            end
+        end
+    end
+    return visited
+end
+
+function _sa_scan_stubs!(
+    violations::Vector{LeanSeamViolation},
+    mod_name::String,
+    full_path::String,
+    buf::Vector{UInt8},
+)::String
+    isfile(full_path) || return ""
+    bd = 0
+    ln = 0
+    zero_streak = 0
+    zero_start = 0
+    zero_emitted = false
+    clean_all = IOBuffer()
+    io = open(full_path, "r")
+    try
+        for raw in eachline(io)
+            ln += 1
+            bd = _lt_strip_line!(buf, String(raw), bd)
+            isempty(buf) && continue
+            clean = String(copy(buf))
+            println(clean_all, clean)
+
+            occursin(_SA_RE_PERM1, clean) && push!(violations, LeanSeamViolation("SA01", :error, mod_name, ln,
+                "Trivial symmetry group `Equiv.Perm (Fin 1)`."))
+            occursin(_SA_RE_SAMPLE_UNIT, clean) && push!(violations, LeanSeamViolation("SA02", :error, mod_name, ln,
+                "Trivial `Sample := Unit` collapse."))
+            occursin(_SA_RE_LIFTMAP_ID, clean) && push!(violations, LeanSeamViolation("SA03", :error, mod_name, ln,
+                "Identity lift bypass `liftMap := id`."))
+            occursin(_SA_RE_ZERO_E, clean) && push!(violations, LeanSeamViolation("SA04", :error, mod_name, ln,
+                "Trivial zero-profile `E := fun _ => 0` collapse."))
+            occursin(_SA_RE_STEP_IND, clean) && push!(violations, LeanSeamViolation("SA04", :error, mod_name, ln,
+                "Constant `stepIndicatorFilt` stub."))
+            occursin(_SA_RE_TWOPT, clean) && push!(violations, LeanSeamViolation("SA06", :error, mod_name, ln,
+                "Degenerate 0-dim `finDimRankLattice _ 0` 2-point `{⊥, ⊤}` stub."))
+
+            if occursin(_SA_RE_ZERO_FIELD, clean)
+                zero_streak == 0 && (zero_start = ln)
+                zero_streak += 1
+                if zero_streak >= 4 && !zero_emitted
+                    push!(violations, LeanSeamViolation("SA05", :error, mod_name, zero_start,
+                        "Zero-functional record stub (`>= 4` consecutive zero fields)."))
+                    zero_emitted = true
+                end
+            elseif !isempty(strip(clean))
+                zero_streak = 0
+                zero_emitted = false
+            end
+        end
+    finally
+        close(io)
+    end
+    return String(take!(clean_all))
+end
+
+"""
+    lean_seam_audit(dir; targets=String[], require_imports=String[], require_anchors=String[], check_bridge_coupling=true) -> LeanSeamAuditResult
+
+Anti-decoupling & anti-stub gate over a Lean 4 repository (`SA01-SA08`).
+Verifies mandatory transitive imports, shared carrier anchors, and absence of
+trivial witness stubs (`Equiv.Perm (Fin 1)`, `Sample := Unit`, `liftMap := id`,
+`E := fun _ => 0`, `stepIndicatorFilt`, zero-functional records, `{⊥, ⊤}`).
+"""
+function lean_seam_audit(
+    dir::AbstractString;
+    targets::AbstractVector{<:AbstractString} = String[],
+    require_imports::AbstractVector{<:AbstractString} = String[],
+    require_anchors::AbstractVector{<:AbstractString} = String[],
+    check_bridge_coupling::Bool = true,
+)::LeanSeamAuditResult
+    t0 = time_ns()
+    g = lean_codegraph(dir; include_bodies = false)
+    violations = LeanSeamViolation[]
+    mod_texts = Dict{String, String}()
+    buf = UInt8[]
+    sizehint!(buf, 1024)
+
+    all_mods = sort!(collect(keys(g.modules)))
+    for m in all_mods
+        mod_texts[m] = _sa_scan_stubs!(violations, m, joinpath(dir, g.modules[m].file), buf)
+    end
+
+    for raw_t in targets
+        tgt = String(raw_t)
+        if !haskey(g.modules, tgt)
+            push!(violations, LeanSeamViolation("SA00", :error, tgt, 1, "Target module `$(tgt)` not found."))
+            continue
+        end
+        cone = _sa_trans_imports(g, tgt)
+        for req in require_imports
+            rs = String(req)
+            (rs in cone) || push!(violations, LeanSeamViolation("SA07", :error, tgt, 1,
+                "Missing required transitive import `$(rs)` in cone of `$(tgt)`."))
+        end
+        txt = get(mod_texts, tgt, "")
+        for anc in require_anchors
+            as = String(anc)
+            occursin(as, txt) || push!(violations, LeanSeamViolation("SA08", :error, tgt, 1,
+                "Missing required shared carrier anchor `$(as)` in `$(tgt)`."))
+        end
+    end
+
+    if check_bridge_coupling
+        anchor_mods = String[m for m in all_mods if occursin(_SA_RE_ANCHOR_MOD, m)]
+        if !isempty(anchor_mods)
+            for m in all_mods
+                (m in anchor_mods) && continue
+                occursin(_SA_RE_BRIDGE, m) || continue
+                cone = _sa_trans_imports(g, m)
+                if !any(a -> a in cone, anchor_mods)
+                    push!(violations, LeanSeamViolation("SA07", :error, m, 1,
+                        "Bridge/closure module `$(m)` does not transitively import any core anchor (`$(join(anchor_mods, ", "))`)."))
+                end
+            end
+        end
+    end
+
+    elapsed_ms = (time_ns() - t0) / 1e6
+    n_err = count(v -> v.severity === :error, violations)
+    return LeanSeamAuditResult(n_err == 0, String(dir), length(all_mods), violations, elapsed_ms)
+end
+
+struct _CeRosettaEntry
+    name::String
+    description::String
+end
+
+function _ce_load_rosetta(path::AbstractString)
+    by_full = Dict{String, _CeRosettaEntry}()
+    by_leaf = Dict{String, _CeRosettaEntry}()
+    ambiguous = Set{String}()
+    (isempty(path) || !isfile(path)) && return (by_full = by_full, by_leaf = by_leaf)
+    io = open(String(path), "r")
+    try
+        hdr = false
+        for raw in eachline(io)
+            if !hdr
+                hdr = true
+                continue
+            end
+            parts = split(raw, '\t')
+            length(parts) >= 4 || continue
+            rel = String(strip(parts[1]))
+            isempty(rel) && continue
+            name = String(strip(parts[3]))
+            desc = length(parts) >= 8 ? String(strip(parts[8])) : ""
+            ent = _CeRosettaEntry(name, desc)
+            by_full[rel] = ent
+            di = findlast('.', rel)
+            leaf = di === nothing ? rel : String(SubString(rel, nextind(rel, di)))
+            if !(leaf in ambiguous)
+                prev = get(by_leaf, leaf, nothing)
+                if prev === nothing
+                    by_leaf[leaf] = ent
+                elseif prev.name != name
+                    delete!(by_leaf, leaf)
+                    push!(ambiguous, leaf)
+                end
+            end
+        end
+    finally
+        close(io)
+    end
+    return (by_full = by_full, by_leaf = by_leaf)
+end
+
+function _ce_resolve_mod(g::LeanProofGraph, raw_name::AbstractString)::String
+    s = replace(strip(String(raw_name)), '/' => '.')
+    endswith(s, ".lean") && (s = first(splitext(s)))
+    haskey(g.modules, s) && return s
+    cand_p = "P." * s
+    haskey(g.modules, cand_p) && return cand_p
+    for k in sort!(collect(keys(g.modules)))
+        endswith(k, "." * s) && return k
+    end
+    throw(ArgumentError("lean_extract_cone: module not found: $(raw_name)"))
+end
+
+function _ce_cone(g::LeanProofGraph, seeds::AbstractVector{<:AbstractString})::Set{String}
+    visited = Set{String}()
+    queue = String[]
+    for raw in seeds
+        isempty(strip(String(raw))) && continue
+        m = _ce_resolve_mod(g, raw)
+        if !(m in visited)
+            push!(visited, m)
+            push!(queue, m)
+        end
+    end
+    while !isempty(queue)
+        u = popfirst!(queue)
+        mo = get(g.modules, u, nothing)
+        mo === nothing && continue
+        for dep in mo.imports_internal
+            if haskey(g.modules, dep) && !(dep in visited)
+                push!(visited, dep)
+                push!(queue, dep)
+            end
+        end
+    end
+    return visited
+end
+
+function _ce_topo_sort(g::LeanProofGraph, mod_set::Set{String})::Vector{String}
+    indeg = Dict{String, Int}()
+    rev_adj = Dict{String, Vector{String}}()
+    sorted_mods = sort!(collect(mod_set))
+    for m in sorted_mods
+        indeg[m] = 0
+        rev_adj[m] = String[]
+    end
+    for m in sorted_mods
+        seen_dep = Set{String}()
+        for dep in g.modules[m].imports_internal
+            if (dep in mod_set) && dep != m && !(dep in seen_dep)
+                push!(seen_dep, dep)
+                indeg[m] += 1
+                push!(rev_adj[dep], m)
+            end
+        end
+    end
+    ready = sort!(String[m for (m, d) in indeg if d == 0])
+    ordered = String[]
+    while !isempty(ready)
+        u = popfirst!(ready)
+        push!(ordered, u)
+        for nxt in sort!(rev_adj[u])
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0
+                insert!(ready, searchsortedfirst(ready, nxt), nxt)
+            end
+        end
+    end
+    if length(ordered) < length(mod_set)
+        for m in sorted_mods
+            (m in ordered) || push!(ordered, m)
+        end
+    end
+    return ordered
+end
+
+function _ce_annotate(txt::String, by_leaf::Dict{String, _CeRosettaEntry})::String
+    isempty(by_leaf) && return txt
+    return replace(txt, _CE_RE_OBF => m -> begin
+        tok = String(m)
+        e = get(by_leaf, tok, nothing)
+        (e === nothing || isempty(e.name)) ? tok : "$(e.name)⟨$(tok)⟩"
+    end)
+end
+
+function _ce_clean_sig(sig::String)::String
+    s = String(strip(replace(sig, r"\s+" => " ")))
+    idx_by = findfirst(" := by", s)
+    idx_by !== nothing && (s = String(strip(SubString(s, 1, prevind(s, first(idx_by))))))
+    idx_eq = findfirst(" :=", s)
+    idx_eq !== nothing && (s = String(strip(SubString(s, 1, prevind(s, first(idx_eq))))))
+    return _lt_short_snippet(s, 420)
+end
+
+function _ce_struct_fields(full_path::String, decl_line::Int)::Vector{String}
+    isfile(full_path) || return String[]
+    raw_lines = readlines(full_path)
+    n = length(raw_lines)
+    (decl_line < 1 || decl_line > n) && return String[]
+    where_ln = 0
+    for ln in decl_line:min(n, decl_line + 15)
+        occursin(r"\bwhere\b", raw_lines[ln]) && (where_ln = ln; break)
+    end
+    where_ln == 0 && return String[]
+    fields = String[]
+    cur = ""
+    for ln in (where_ln + 1):n
+        raw = raw_lines[ln]
+        s = strip(raw)
+        if isempty(s)
+            !isempty(cur) && (push!(fields, cur); cur = "")
+            continue
+        end
+        startswith(s, "--") && continue
+        (!startswith(raw, " ") && !startswith(raw, "\t")) && break
+        occursin(_CE_RE_DECL_TOP, s) && break
+        if startswith(raw, "  ") && !startswith(raw, "    ") && occursin(':', s)
+            !isempty(cur) && push!(fields, cur)
+            cur = String(s)
+        else
+            cur = isempty(cur) ? String(s) : (cur * " " * String(s))
+        end
+    end
+    !isempty(cur) && push!(fields, cur)
+    return fields
+end
+
+"""
+    lean_extract_cone(dir_or_graph, targets; subtract=String[], renames_tsv="", title="Lean Proof-Cone Blueprint", max_bucket_lines=1500, buckets_only=false, cache_path="") -> LeanConeBlueprintResult
+
+Extracts exact topological set-difference `cone(targets) \\ cone(subtract)` with
+automatic `<= max_bucket_lines` parallel cleanroom bucket splits, stripped proof
+bodies, structure field types, and inline Rosetta annotations from `renames_tsv`.
+"""
+function lean_extract_cone(
+    dir_or_graph::Union{AbstractString, LeanProofGraph},
+    targets::AbstractVector{<:AbstractString};
+    subtract::AbstractVector{<:AbstractString} = String[],
+    renames_tsv::AbstractString = "",
+    title::AbstractString = "Lean Proof-Cone Blueprint",
+    max_bucket_lines::Int = 1500,
+    buckets_only::Bool = false,
+    cache_path::AbstractString = "",
+)::LeanConeBlueprintResult
+    t0 = time_ns()
+    g = dir_or_graph isa LeanProofGraph ? dir_or_graph :
+        lean_codegraph(dir_or_graph; include_bodies = false, cache_path = cache_path)
+    repo_dir = g.root
+    rt = _ce_load_rosetta(renames_tsv)
+    t_cone = _ce_cone(g, targets)
+    s_cone = isempty(subtract) ? Set{String}() : _ce_cone(g, subtract)
+    diff_set = setdiff(t_cone, s_cone)
+    ordered = _ce_topo_sort(g, diff_set)
+
+    # Partition into `<= max_bucket_lines` topological buckets
+    buckets = Vector{Tuple{Int, Vector{String}, Int, Int, Vector{Int}}}()
+    mod_to_b = Dict{String, Int}()
+    cur_m = String[]; cur_l = 0; cur_d = 0
+    for m in ordered
+        mo = g.modules[m]
+        if !isempty(cur_m) && (cur_l + mo.n_lines > max_bucket_lines)
+            bi = length(buckets) + 1
+            for cm in cur_m; mod_to_b[cm] = bi; end
+            push!(buckets, (bi, copy(cur_m), cur_l, cur_d, Int[]))
+            empty!(cur_m); cur_l = 0; cur_d = 0
+        end
+        push!(cur_m, m); cur_l += mo.n_lines; cur_d += length(mo.decl_ids)
+    end
+    if !isempty(cur_m)
+        bi = length(buckets) + 1
+        for cm in cur_m; mod_to_b[cm] = bi; end
+        push!(buckets, (bi, copy(cur_m), cur_l, cur_d, Int[]))
+    end
+    for (_, bmods, _, _, bdeps) in buckets
+        dset = Set{Int}()
+        for m in bmods, dep in g.modules[m].imports_internal
+            db = get(mod_to_b, dep, 0)
+            (db > 0 && db != mod_to_b[m]) && push!(dset, db)
+        end
+        append!(bdeps, sort!(collect(dset)))
+    end
+
+    tot_lines = sum(g.modules[m].n_lines for m in ordered; init = 0)
+    tot_decls = sum(length(g.modules[m].decl_ids) for m in ordered; init = 0)
+    elapsed_ms = (time_ns() - t0) / 1e6
+
+    io = IOBuffer()
+    println(io, "# Battle Blueprint — ", title)
+    println(io)
+    println(io, "- **Scope:** `", length(ordered), "` modules · `", tot_lines, "` LOC · `", tot_decls, "` decls (`", length(buckets), "` buckets <= ", max_bucket_lines, "L, ", round(elapsed_ms; digits = 1), " ms)")
+    println(io)
+    println(io, "| Bucket | Modules | LOC | Decls | Deps | Rosetta Anchors |")
+    println(io, "|---:|---|---:|---:|---|---|")
+    for (bi, bmods, bl, bd, bdeps) in buckets
+        dep_s = isempty(bdeps) ? "*(root)*" : join(["B$(d)" for d in bdeps], ", ")
+        anchors = String[]
+        for m in bmods
+            for did in g.modules[m].decl_ids
+                d = g.decls[did]
+                e = get(rt.by_full, d.qual_name, get(rt.by_leaf, d.short_name, nothing))
+                if e !== nothing && !isempty(e.name) && !(e.name in anchors)
+                    push!(anchors, e.name)
+                    length(anchors) >= 4 && break
+                end
+            end
+            length(anchors) >= 4 && break
+        end
+        mp = length(bmods) <= 3 ? join(bmods, ", ") : "$(bmods[1]) .. $(bmods[end]) ($(length(bmods)) mods)"
+        println(io, "| B", bi, " | `", mp, "` | ", bl, " | ", bd, " | ", dep_s, " | ", isempty(anchors) ? "—" : join(anchors, ", "), " |")
+    end
+    println(io)
+
+    res_targets = Set{String}(_ce_resolve_mod(g, x) for x in targets if !isempty(strip(String(x))))
+    to_render = buckets_only ? String[m for m in ordered if m in res_targets] : ordered
+    for (mi, m) in enumerate(to_render)
+        mo = g.modules[m]
+        println(io, "### [", mi, "/", length(to_render), "] `", m, "` (`", mo.n_lines, "L`, ", length(mo.decl_ids), " decls)")
+        full_p = joinpath(repo_dir, mo.file)
+        for did in mo.decl_ids
+            d = g.decls[did]
+            d.kind === :instance && continue
+            e = get(rt.by_full, d.qual_name, get(rt.by_leaf, d.short_name, nothing))
+            rname = (e !== nothing && !isempty(e.name)) ? " → `$(e.name)`" : ""
+            println(io, "- `L", d.line, "` **", d.kind, "** `", d.short_name, "`", rname, ": `", _ce_annotate(_ce_clean_sig(d.sig_text), rt.by_leaf), "`")
+            if d.kind === :structure || d.kind === :class
+                for fl in _ce_struct_fields(full_p, d.line)
+                    println(io, "  - field: `", _ce_annotate(fl, rt.by_leaf), "`")
+                end
+            end
+        end
+        println(io)
+    end
+
+    return LeanConeBlueprintResult(
+        String(take!(io)), length(ordered), length(t_cone), length(s_cone),
+        tot_lines, tot_decls, length(buckets), elapsed_ms,
     )
 end
