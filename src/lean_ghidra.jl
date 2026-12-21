@@ -1306,6 +1306,15 @@ struct LeanSeamViolation
     message::String
 end
 
+struct LeanPreflightResult
+    ok::Bool
+    n_files::Int
+    errors::Int
+    warnings::Int
+    findings::Vector{LeanPreflightFinding}
+    elapsed_ms::Float64
+end
+
 struct LeanSeamAuditResult
     ok::Bool
     root::String
@@ -1325,6 +1334,43 @@ struct LeanConeBlueprintResult
     elapsed_ms::Float64
 end
 
+const DEFAULT_LEAN_ALLOWED_AXIOMS = Set{String}(["propext", "Classical.choice", "Quot.sound"])
+
+struct LeanAxiomAuditResult
+    passed::Bool
+    checked::Dict{String, Vector{String}}
+    bad_axioms::Vector{Tuple{String, String}}
+    missing::Vector{String}
+    elapsed_ms::Float64
+end
+
+function Base.show(io::IO, r::LeanPreflightResult)
+    st = r.ok ? "OK" : "FAIL"
+    print(io, "LeanPreflightResult(", st, ", files=", r.n_files,
+          ", errors=", r.errors, ", warnings=", r.warnings,
+          ", ", round(r.elapsed_ms; digits = 2), " ms)")
+end
+
+function Base.show(io::IO, r::LeanSeamAuditResult)
+    st = r.ok ? "OK" : "FAIL"
+    print(io, "LeanSeamAuditResult(", st, ", modules=", r.n_modules,
+          ", violations=", length(r.violations),
+          ", ", round(r.elapsed_ms; digits = 2), " ms)")
+end
+
+function Base.show(io::IO, r::LeanConeBlueprintResult)
+    print(io, "LeanConeBlueprintResult(modules=", r.n_modules,
+          ", loc=", r.upstream_lines, ", decls=", r.n_decls,
+          ", buckets=", r.n_buckets, ", ", round(r.elapsed_ms; digits = 2), " ms)")
+end
+
+function Base.show(io::IO, r::LeanAxiomAuditResult)
+    st = r.passed ? "PASS" : "FAIL"
+    print(io, "LeanAxiomAuditResult(", st, ", checked=", length(r.checked),
+          ", bad=", length(r.bad_axioms), ", missing=", length(r.missing),
+          ", ", round(r.elapsed_ms; digits = 2), " ms)")
+end
+
 const _LP_RE_BANNED_V434 = r"\b(Inf\.inf|Sup\.sup|dif_pos|dif_neg|if_pos|if_neg|coeff_X'|mem_vars)\b"
 const _LP_RE_LETI_PROP = r"\bletI\b[^:]*(?::\s*[^:=]*(?:≤|<|=|≠|∀|∃|↔|→|∈|⊆|∣))[^:=]*:="
 const _LP_RE_OPEN_QUOT = r"^\s*open\s+(?:.*\s)?Quotient\b"
@@ -1341,6 +1387,7 @@ const _SA_RE_PERM1 = r"Equiv\.Perm\s*\(\s*Fin\s+1\s*\)"
 const _SA_RE_SAMPLE_UNIT = r"Sample\s*:=\s*Unit\b"
 const _SA_RE_LIFTMAP_ID = r"liftMap\s*:=\s*id\b"
 const _SA_RE_ZERO_E = r"(?:\bE\s*:=\s*fun\s+_\s*=>\s*0\b|refine\s*⟨\s*fun\s+_\s*=>\s*0\b)"
+const _SA_RE_ZERO_G0 = r"\bG[₀0]\s*:=\s*(?:fun\s+[^=]*=>\s*0\b|0\b)"
 const _SA_RE_STEP_IND = r"\bstepIndicatorFilt\b"
 const _SA_RE_TWOPT = r"finDimRankLattice\s+(?:\([^)]+\)|[A-Za-z0-9_]+)\s+0\b"
 const _SA_RE_ZERO_FIELD = r":=\s*(?:fun\s+[^=]*=>\s*0\b|0\b)"
@@ -1476,7 +1523,7 @@ function lean_preflight(
     elapsed_ms = (time_ns() - t0) / 1e6
     n_err = count(x -> x.severity === :error, findings)
     n_warn = count(x -> x.severity === :warning, findings)
-    return (ok = (n_err == 0), n_files = length(files), errors = n_err, warnings = n_warn, findings = findings, elapsed_ms = elapsed_ms)
+    return LeanPreflightResult(n_err == 0, length(files), n_err, n_warn, findings, elapsed_ms)
 end
 
 function _sa_trans_imports(g::LeanProofGraph, root_mod::String)::Set{String}
@@ -1526,6 +1573,8 @@ function _sa_scan_stubs!(
                 "Identity lift bypass `liftMap := id`."))
             occursin(_SA_RE_ZERO_E, clean) && push!(violations, LeanSeamViolation("SA04", :error, mod_name, ln,
                 "Trivial zero-profile `E := fun _ => 0` collapse."))
+            occursin(_SA_RE_ZERO_G0, clean) && push!(violations, LeanSeamViolation("SA05", :error, mod_name, ln,
+                "Trivial zero-carrier `G₀ := 0` collapse."))
             occursin(_SA_RE_STEP_IND, clean) && push!(violations, LeanSeamViolation("SA04", :error, mod_name, ln,
                 "Constant `stepIndicatorFilt` stub."))
             occursin(_SA_RE_TWOPT, clean) && push!(violations, LeanSeamViolation("SA06", :error, mod_name, ln,
@@ -1897,4 +1946,83 @@ function lean_extract_cone(
         String(take!(io)), length(ordered), length(t_cone), length(s_cone),
         tot_lines, tot_decls, length(buckets), elapsed_ms,
     )
+end
+
+const _AX_RE_ANSI = r"\e\[[0-9;]*[A-Za-z]"
+const _AX_RE_DEPENDS = r"'([^'\r\n]+)'\s+depends\s+on\s+axioms:"
+const _AX_RE_NONE = r"'([^'\r\n]+)'\s+does\s+not\s+depend\s+on\s+any\s+axioms\b"
+
+function _ax_parse_list(inner::AbstractString)::Vector{String}
+    out = String[]
+    for raw_tok in split(inner, ',')
+        tok = String(strip(raw_tok))
+        isempty(tok) || push!(out, tok)
+    end
+    return out
+end
+
+"""
+    lean_verify_axioms_log(raw::AbstractString; allowed=DEFAULT_LEAN_ALLOWED_AXIOMS, require_theorems=String[]) -> LeanAxiomAuditResult
+
+Multiline-safe verifier for Lean 4 `#print axioms` logs (both single-line and
+wrapped multi-line `[...]` axiom lists, plus `does not depend on any axioms`).
+Fails closed on disallowed axioms (such as `sorryAx` or custom axioms),
+unterminated axiom lists, missing `require_theorems`, or empty logs.
+"""
+function lean_verify_axioms_log(
+    raw::AbstractString;
+    allowed = DEFAULT_LEAN_ALLOWED_AXIOMS,
+    require_theorems::AbstractVector{<:AbstractString} = String[],
+)::LeanAxiomAuditResult
+    t0 = time_ns()
+    allow_set = allowed isa Set{String} ? allowed : Set{String}(String(a) for a in allowed)
+    text = replace(String(raw), _AX_RE_ANSI => "")
+    checked = Dict{String, Vector{String}}()
+    bad_axioms = Tuple{String, String}[]
+
+    # 1. Zero-axiom theorems (`'Thm' does not depend on any axioms`)
+    for m in eachmatch(_AX_RE_NONE, text)
+        thm = String(m.captures[1])
+        checked[thm] = String[]
+    end
+
+    # 2. Single-line and wrapped multi-line `'Thm' depends on axioms: [...]`
+    n = lastindex(text)
+    for m in eachmatch(_AX_RE_DEPENDS, text)
+        thm = String(m.captures[1])
+        pos = nextind(text, m.offset + ncodeunits(m.match) - 1)
+        while pos <= n && isspace(text[pos])
+            pos = nextind(text, pos)
+        end
+        if pos > n || text[pos] != '['
+            push!(bad_axioms, (thm, "<missing axiom list>"))
+            checked[thm] = String[]
+            continue
+        end
+        close_idx = findnext(']', text, nextind(text, pos))
+        if close_idx === nothing
+            push!(bad_axioms, (thm, "<unterminated axiom list>"))
+            checked[thm] = String[]
+            continue
+        end
+        inner = SubString(text, nextind(text, pos), prevind(text, close_idx))
+        axs = _ax_parse_list(inner)
+        checked[thm] = axs
+        for ax in axs
+            if !(ax in allow_set)
+                push!(bad_axioms, (thm, ax))
+            end
+        end
+    end
+
+    missing = String[]
+    for req in require_theorems
+        r = String(strip(String(req)))
+        isempty(r) && continue
+        haskey(checked, r) || push!(missing, r)
+    end
+
+    passed = !isempty(checked) && isempty(bad_axioms) && isempty(missing)
+    elapsed_ms = (time_ns() - t0) / 1e6
+    return LeanAxiomAuditResult(passed, checked, bad_axioms, missing, elapsed_ms)
 end

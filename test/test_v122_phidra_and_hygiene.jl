@@ -213,7 +213,174 @@ using Palette
 
         # Verify R2 help -> lab discoverability on all newly promoted Phidra tools
         @test occursin("lean_preflight", Api.lab("phidra"))
+        @test occursin("lean_verify_axioms_log", Api.lab("phidra"))
         @test occursin("lean_preflight", Api.help(:lean_preflight))
+        @test occursin("lean_verify_axioms_log", Api.help(:lean_verify_axioms_log))
         @test occursin("digest_lean_errors", Api.help(:digest_lean_errors))
+    end
+
+    @testset "6. Api.lean_verify_axioms_log (multiline-safe #print axioms matrix)" begin
+        clean_log = """
+        \e[32minfo:\e[0m Demo/Core.lean:10:0: 'Demo.pureLemma' does not depend on any axioms
+        'Demo.singleLine' depends on axioms: [propext, Classical.choice, Quot.sound]
+        'Demo.wrappedMultiLine' depends on axioms: [propext,
+          Classical.choice,
+          Quot.sound]
+        'Demo.nextLineBracket' depends on axioms:
+          [propext,
+           Quot.sound]
+        """
+        r_clean = Api.lean_verify_axioms_log(
+            clean_log;
+            require_theorems = ["Demo.pureLemma", "Demo.singleLine", "Demo.wrappedMultiLine", "Demo.nextLineBracket"],
+        )
+        @test r_clean isa LeanAxiomAuditResult
+        @test r_clean.passed === true
+        @test length(r_clean.checked) == 4
+        @test isempty(r_clean.bad_axioms)
+        @test isempty(r_clean.missing)
+        @test r_clean.checked["Demo.wrappedMultiLine"] == ["propext", "Classical.choice", "Quot.sound"]
+        @test isempty(r_clean.checked["Demo.pureLemma"])
+
+        # Mutant 1: single-line sorryAx
+        r_sorry = Api.lean_verify_axioms_log("'Demo.bad1' depends on axioms: [propext, sorryAx]\n")
+        @test !r_sorry.passed
+        @test ("Demo.bad1", "sorryAx") in r_sorry.bad_axioms
+
+        # Mutant 2: wrapped multi-line sneaky custom axiom (missed by naive single-line regexes)
+        wrapped_sneaky = """
+        'Demo.longWrappedThm' depends on axioms: [propext,
+          Classical.choice,
+          Quot.sound,
+          Sneaky.customAxiom]
+        """
+        r_sneaky = Api.lean_verify_axioms_log(wrapped_sneaky)
+        @test !r_sneaky.passed
+        @test ("Demo.longWrappedThm", "Sneaky.customAxiom") in r_sneaky.bad_axioms
+
+        # Mutant 3: truncated / unterminated axiom list fails closed
+        r_trunc = Api.lean_verify_axioms_log("'Demo.cutOff' depends on axioms: [propext,\n  Classical.choice\n")
+        @test !r_trunc.passed
+        @test ("Demo.cutOff", "<unterminated axiom list>") in r_trunc.bad_axioms
+
+        # Mutant 4: required theorem absent
+        r_miss = Api.lean_verify_axioms_log(
+            "'Demo.present' depends on axioms: [propext]\n";
+            require_theorems = ["Demo.present", "Demo.absent"],
+        )
+        @test !r_miss.passed
+        @test r_miss.missing == ["Demo.absent"]
+
+        # Mutant 5: empty log fails closed
+        r_empty = Api.lean_verify_axioms_log("Build completed successfully.\n")
+        @test !r_empty.passed
+        @test isempty(r_empty.checked)
+    end
+
+    @testset "7. Planted-Mutant Verification Matrix (100% catch, 0 FP)" begin
+        dir = mktempdir()
+        try
+            # Isolated seam-audit mutants (each triggers its exact SA rule independently)
+            seam_mutants = Tuple{String, String, String}[
+                ("SA01", "def g := Equiv.Perm (Fin 1)\n", "perm1"),
+                ("SA02", "def s := { Sample := Unit }\n", "unit_sample"),
+                ("SA03", "def l := { liftMap := id }\n", "id_lift"),
+                ("SA04", "def e := { E := fun _ => 0 }\n", "zero_e"),
+                ("SA05", "def g0 := { G₀ := 0 }\n", "zero_g0"),
+                ("SA06", "def m := finDimRankLattice Nat 0\n", "twopt"),
+            ]
+            for (expected_code, snippet, tag) in seam_mutants
+                sub = joinpath(dir, "seam_$(tag)")
+                mkpath(sub)
+                write(joinpath(sub, "CoreSpec.lean"), "structure RealCarrier where\n  res : Nat\n")
+                write(joinpath(sub, "Target.lean"), "import CoreSpec\ndef useC (A : RealCarrier) := A.res\n" * snippet)
+                ra = Api.lean_seam_audit(sub; targets = ["Target"], require_imports = ["CoreSpec"], require_anchors = ["A.res"])
+                @test !ra.ok
+                @test any(v -> v.code == expected_code, ra.violations)
+            end
+
+            # Isolated missing-import (SA07) and missing-anchor (SA08) mutants
+            sub_dec = joinpath(dir, "seam_decoupled")
+            mkpath(sub_dec)
+            write(joinpath(sub_dec, "CoreSpec.lean"), "structure RealCarrier where\n  res : Nat\n")
+            write(joinpath(sub_dec, "Target.lean"), "def trivialThing : Nat := 7\n")
+            ra_dec = Api.lean_seam_audit(sub_dec; targets = ["Target"], require_imports = ["CoreSpec"], require_anchors = ["RealCarrier"])
+            @test !ra_dec.ok
+            @test any(v -> v.code == "SA07", ra_dec.violations)
+            @test any(v -> v.code == "SA08", ra_dec.violations)
+
+            # Isolated preflight mutants (LP01-LP09) + clean control (0 FP)
+            hdr = "set_option autoImplicit false\nset_option relaxedAutoImplicit false\nset_option maxSynthPendingDepth 3\n"
+            lp_mutants = Tuple{String, String, String}[
+                ("LP01", "def noHdr : Nat := 1\n", "lp01"),
+                ("LP02", hdr * "def badOp (a b : Nat) := a *ᵥ b\n", "lp02"),
+                ("LP03", hdr * "theorem badLetI : True := by\n  letI h : 0 ≤ 1 := Nat.zero_le 1\n  trivial\n", "lp03"),
+                ("LP04", hdr * "open Quotient\ndef q : Nat := 1\n", "lp04"),
+                ("LP05", hdr * "@[reducible] def badLat : CompleteLattice Prop := inferInstance\n", "lp05"),
+                ("LP06", hdr * "def badWitt := WittVector.map (↑f)\n", "lp06"),
+                ("LP08", hdr * "unsafe def badUnsafe : Nat := 0\n", "lp08"),
+                ("LP09", hdr * "theorem dupSimp (h : True) : True := by\n  simp [h, h]\n", "lp09"),
+            ]
+            for (expected_code, src, tag) in lp_mutants
+                fp = joinpath(dir, "pf_$(tag).lean")
+                write(fp, src)
+                rp = Api.lean_preflight(fp)
+                @test any(f -> f.code == expected_code, rp.findings)
+            end
+
+            # Clean Lean 4.34 multi-file control: 0 preflight errors/warnings, 0 seam violations
+            clean_dir = joinpath(dir, "clean_control")
+            mkpath(clean_dir)
+            write(joinpath(clean_dir, "CoreSpec.lean"), hdr * "structure RealCarrier where\n  res : Nat\n")
+            write(joinpath(clean_dir, "CoupledBridge.lean"), "import CoreSpec\n" * hdr * "def realBound (A : RealCarrier) : Nat := A.res + 1\n")
+            rp_clean = Api.lean_preflight(clean_dir)
+            @test rp_clean isa LeanPreflightResult
+            @test rp_clean.ok === true
+            @test rp_clean.errors == 0
+            @test rp_clean.warnings == 0
+            ra_clean = Api.lean_seam_audit(clean_dir; targets = ["CoupledBridge"], require_imports = ["CoreSpec"], require_anchors = ["RealCarrier", "A.res"])
+            @test ra_clean.ok === true
+            @test isempty(ra_clean.violations)
+        finally
+            rm(dir; recursive = true, force = true)
+        end
+    end
+
+    @testset "8. Concise Base.show & examples/phidra_demo.jl Drift Guard" begin
+        dir = mktempdir()
+        try
+            write(joinpath(dir, "Core.lean"),
+                  "set_option autoImplicit false\nset_option relaxedAutoImplicit false\nset_option maxSynthPendingDepth 3\ndef x : Nat := 1\n")
+            rp = Api.lean_preflight(dir)
+            sa = Api.lean_seam_audit(dir)
+            bp = Api.lean_extract_cone(dir, ["Core"])
+            ax = Api.lean_verify_axioms_log("'Core.x' does not depend on any axioms\n")
+
+            @test occursin("LeanPreflightResult(OK", sprint(show, rp))
+            @test occursin("LeanSeamAuditResult(OK", sprint(show, sa))
+            @test occursin("LeanConeBlueprintResult(modules=1", sprint(show, bp))
+            @test occursin("LeanAxiomAuditResult(PASS, checked=1", sprint(show, ax))
+        finally
+            rm(dir; recursive = true, force = true)
+        end
+
+        # Live drift guard: execute examples/phidra_demo.jl in an isolated module
+        demo_path = normpath(joinpath(@__DIR__, "..", "examples", "phidra_demo.jl"))
+        @test isfile(demo_path)
+        demo_mod = Module(:PhidraDemoSmoke)
+        Base.include(demo_mod, demo_path)
+        demo_out = mktemp() do _, io
+            redirect_stdout(io) do
+                Base.invokelatest(demo_mod.main, String[])
+            end
+            flush(io)
+            seekstart(io)
+            read(io, String)
+        end
+        @test occursin("Api.lean_preflight", demo_out)
+        @test occursin("Api.lean_seam_audit", demo_out)
+        @test occursin("Api.digest_lean_errors", demo_out)
+        @test occursin("Api.lean_extract_cone", demo_out)
+        @test occursin("mainCrossingBound", demo_out)
     end
 end

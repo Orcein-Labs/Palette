@@ -1456,7 +1456,7 @@ end
 
 @_api_forward Pharos (
     diff_api, lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
-    lean_preflight, lean_seam_audit, lean_extract_cone,
+    lean_preflight, lean_seam_audit, lean_extract_cone, lean_verify_axioms_log,
     slice, outline, bump_read_epoch!, read_epoch,
 )
 end
@@ -5342,12 +5342,14 @@ export CertPinSite, CertScanResult, CertMutantOutcome, CertPerturbResult, CertRe
 export scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report
 export digest_test_output, digest_stacktrace, digest_lean_errors, compact_turn_costs
 import .Pharos: lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
-                lean_preflight, lean_seam_audit, lean_extract_cone,
-                LeanPreflightFinding, LeanSeamViolation, LeanSeamAuditResult, LeanConeBlueprintResult,
+                lean_preflight, lean_seam_audit, lean_extract_cone, lean_verify_axioms_log,
+                LeanPreflightFinding, LeanPreflightResult, LeanSeamViolation, LeanSeamAuditResult,
+                LeanConeBlueprintResult, LeanAxiomAuditResult, DEFAULT_LEAN_ALLOWED_AXIOMS,
                 SymbolSlice, OutlineItem, SliceResult, slice, outline, bump_read_epoch!, read_epoch
 export lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
-       lean_preflight, lean_seam_audit, lean_extract_cone,
-       LeanPreflightFinding, LeanSeamViolation, LeanSeamAuditResult, LeanConeBlueprintResult
+       lean_preflight, lean_seam_audit, lean_extract_cone, lean_verify_axioms_log,
+       LeanPreflightFinding, LeanPreflightResult, LeanSeamViolation, LeanSeamAuditResult,
+       LeanConeBlueprintResult, LeanAxiomAuditResult, DEFAULT_LEAN_ALLOWED_AXIOMS
 export SymbolSlice, OutlineItem, SliceResult, slice, outline, bump_read_epoch!, read_epoch
 
 """
