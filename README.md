@@ -49,7 +49,7 @@ println(Api.digest_lean_errors(read("lake_build.log", String)))
 ax = Api.lean_verify_axioms_log(read("axioms.log", String); require_theorems=["MyProj.mainTheorem"])
 ```
 
-**Measured receipts:** `9,112/9,112` Mathlib modules (`260,538` declarations) indexed in `72.8 s` at default `8 MiB` stack (`0` stack overflows) · `4.65 s` cone extraction with Rosetta renames (`< 0.5 s` warm `.jls` cache) · `180 ms` decoupled-stub catch · `39.7×–65.8×` Lean build-log compression · `0` external `Project.toml` dependencies.
+**Measured receipts:** `9,112/9,112` Mathlib modules (`260,538` declarations) indexed in `49–73 s` at default `8 MiB` stack (`0` stack overflows) · `4.65 s` cone extraction with Rosetta renames (`< 0.5 s` on a warm graph; `5×–7×` end-to-end `.jls` reload with SHA-256 invalidation) · `180 ms` decoupled-stub catch · `39.7×–65.8×` Lean build-log compression · `0` external `Project.toml` dependencies.
 
 **What Phidra Does Not Replace:** Lean's kernel checks logical validity; Phidra does not replace `lake build` or kernel type-checking—it is the microscope and static/graph X-ray that keeps agents from wasting remote builds or shipping vacuous, decoupled 0-sorry stubs.
 

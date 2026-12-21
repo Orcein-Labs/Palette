@@ -1720,36 +1720,114 @@ mod tests {
     #[test]
     fn rearm_lease_cloexec_prevents_detached_child_from_pinning_owner_lock() {
         use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        // Child-side role: runs in a dedicated single-threaded subprocess whose
+        // inherited lease fd had FD_CLOEXEC cleared ONLY inside `pre_exec` (never
+        // inside the multithreaded `cargo test` parent process).
+        if let Ok(fd_str) = std::env::var("PALETTE_TEST_CLOEXEC_CHILD") {
+            let pidfile = std::env::var("PALETTE_TEST_CLOEXEC_PIDFILE").unwrap();
+            let fd: i32 = fd_str.parse().unwrap();
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+                0,
+                "child should inherit lease fd with FD_CLOEXEC cleared via pre_exec"
+            );
+
+            // Re-arm FD_CLOEXEC while keeping the flock held in this child process.
+            rearm_lease_cloexec_fd(fd).unwrap();
+            assert_ne!(
+                unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+                0,
+                "rearm_lease_cloexec_fd must set FD_CLOEXEC"
+            );
+
+            // Spawn a detached grandchild (`exec sleep 10`) and wait until it publishes its PID.
+            let _grandchild = Command::new("sh")
+                .args(["-c", "echo $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 10", "_", &pidfile])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !Path::new(&pidfile).exists() {
+                assert!(Instant::now() < deadline, "timed out waiting for grandchild pidfile");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
+
+        // Parent-side role: FD_CLOEXEC stays armed in the multithreaded test runner at all times.
         let dir = std::env::temp_dir().join(format!("palette-lease-cloexec-{}", util::hex(12)));
         fs::create_dir_all(&dir).unwrap();
         let lock_path = dir.join("state.owner.lock");
+        let pidfile = dir.join("grandchild.pid");
         let lease = fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path).unwrap();
         let fd = lease.as_raw_fd();
+        assert_ne!(
+            unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0,
+            "parent lease fd must remain FD_CLOEXEC throughout test"
+        );
         assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
-        // Simulate router.rs pre_exec clearing FD_CLOEXEC so mcp child inherits the lease.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        assert!(flags >= 0);
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) }, 0);
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
 
-        // mcp child startup re-arms FD_CLOEXEC while keeping the lock held locally.
-        rearm_lease_cloexec_fd(fd).unwrap();
-        assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "mcp::child::tests::rearm_lease_cloexec_prevents_detached_child_from_pinning_owner_lock",
+            "--test-threads=1",
+        ])
+        .env("PALETTE_TEST_CLOEXEC_CHILD", fd.to_string())
+        .env("PALETTE_TEST_CLOEXEC_PIDFILE", &pidfile)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
-        // Spawn a child subprocess while holding the lease, then drop the parent lease.
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 0.25"])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        // Clear FD_CLOEXEC strictly inside the forked child before exec (matching router.rs).
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().unwrap();
+        // Release parent fd immediately so ONLY the child holds the flock.
         drop(lease);
 
-        // Because FD_CLOEXEC was re-armed, the running child does NOT hold the flock!
+        let status = child.wait().unwrap();
+        assert!(status.success(), "cloexec child helper failed: {:?}", status);
+
+        let gpid: libc::pid_t = fs::read_to_string(&pidfile)
+            .expect("grandchild pidfile missing")
+            .trim()
+            .parse()
+            .expect("invalid grandchild pid");
+        // Confirm the detached grandchild is genuinely alive when we probe the flock!
+        let alive_rc = unsafe { libc::kill(gpid, 0) };
+
         let probe = fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
-        let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        let _ = child.wait();
+        let lock_rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         drop(probe);
+
+        unsafe {
+            libc::kill(gpid, libc::SIGKILL);
+        }
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(rc, 0, "spawned child inherited and pinned state.owner.lock despite FD_CLOEXEC re-arm");
+
+        assert_eq!(alive_rc, 0, "detached grandchild was not alive during flock probe");
+        assert_eq!(
+            lock_rc, 0,
+            "detached grandchild inherited and pinned state.owner.lock despite FD_CLOEXEC re-arm"
+        );
     }
 }

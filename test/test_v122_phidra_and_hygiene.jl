@@ -1,4 +1,5 @@
 using Test
+using Serialization
 using Palette
 
 @testset "Palette v1.2.2 Phidra Promotion & Lean Workbench" begin
@@ -28,6 +29,54 @@ using Palette
             g2 = Api.lean_codegraph(dir; include_bodies = false, cache_path = cpath)
             @test length(g2.modules) == length(g1.modules)
             @test length(g2.decls) == length(g1.decls)
+
+            # C2a: Adding a declaration to an existing file invalidates cache
+            base_path = joinpath(dir, "Base.lean")
+            orig_mtime = stat(base_path).mtime
+            write(base_path, """
+            structure MyCarrier where
+              rank : Nat
+              weight : Nat
+            def baseVal : Nat := 42
+            def addedDecl : Nat := 99
+            """)
+            g_add_decl = Api.lean_codegraph(dir; include_bodies = false, cache_path = cpath)
+            @test any(d -> d.short_name == "addedDecl", g_add_decl.decls)
+
+            # C2b: Same-mtime in-place content edit invalidates cache (SHA-256 content manifest)
+            write(base_path, """
+            structure MyCarrier where
+              rank : Nat
+              weight : Nat
+            def baseVal : Nat := 42
+            def renamedXY : Nat := 99
+            """)
+            run(`touch -d @$(floor(Int, orig_mtime)) $(base_path)`)
+            g_same_mtime = Api.lean_codegraph(dir; include_bodies = false, cache_path = cpath)
+            @test any(d -> d.short_name == "renamedXY", g_same_mtime.decls)
+            @test !any(d -> d.short_name == "addedDecl", g_same_mtime.decls)
+
+            # C2c: Adding a new module invalidates cache
+            extra_path = joinpath(dir, "Extra.lean")
+            write(extra_path, "def extraFn : Nat := 7\n")
+            g_add_mod = Api.lean_codegraph(dir; include_bodies = false, cache_path = cpath)
+            @test haskey(g_add_mod.modules, "Extra")
+            @test any(d -> d.short_name == "extraFn", g_add_mod.decls)
+
+            # C2d: Deleting a module invalidates cache
+            rm(extra_path)
+            g_del_mod = Api.lean_codegraph(dir; include_bodies = false, cache_path = cpath)
+            @test !haskey(g_del_mod.modules, "Extra")
+            @test !any(d -> d.short_name == "extraFn", g_del_mod.decls)
+
+            # C2e: Legacy 3-tuple and corrupt cache automatically rebuild
+            Serialization.serialize(cpath, (abspath(dir), false, g1))
+            g_legacy = Api.lean_codegraph(dir; include_bodies = false, cache_path = cpath)
+            @test any(d -> d.short_name == "renamedXY", g_legacy.decls)
+            write(cpath, "corrupt_non_jls_bytes")
+            g_corrupt = Api.lean_codegraph(dir; include_bodies = false, cache_path = cpath)
+            @test length(g_corrupt.modules) == 2
+            @test any(d -> d.short_name == "renamedXY", g_corrupt.decls)
 
             # Full bodies mode still works independently of include_bodies=false cache
             g_full = Api.lean_codegraph(dir; include_bodies = true)
@@ -275,6 +324,39 @@ using Palette
         r_empty = Api.lean_verify_axioms_log("Build completed successfully.\n")
         @test !r_empty.passed
         @test isempty(r_empty.checked)
+
+        # Mutant 6 (A2a): plain `error:` line alongside valid axiom lines fails closed
+        r_err_plain = Api.lean_verify_axioms_log(
+            "'Demo.ok' depends on axioms: [propext, Classical.choice, Quot.sound]\n" *
+            "error: unknown identifier 'broken'\n",
+        )
+        @test !r_err_plain.passed
+        @test any(p -> p[1] == "<compiler_error>" && occursin("unknown identifier", p[2]), r_err_plain.bad_axioms)
+
+        # Mutant 7 (A2b): `File.lean:12:4: error:` line alongside valid axioms fails closed
+        r_err_loc = Api.lean_verify_axioms_log(
+            "'Demo.ok' depends on axioms: [propext]\n" *
+            "Demo/Main.lean:12:4: error: type mismatch\n",
+        )
+        @test !r_err_loc.passed
+        @test any(p -> p[1] == "<compiler_error>" && occursin("type mismatch", p[2]), r_err_loc.bad_axioms)
+
+        # Mutant 8 (A2c): ANSI-colored `error:` line fails closed
+        r_err_ansi = Api.lean_verify_axioms_log(
+            "'Demo.ok' depends on axioms: [propext]\n" *
+            "\e[31merror:\e[0m failed to synthesize instance\n",
+        )
+        @test !r_err_ansi.passed
+        @test any(p -> p[1] == "<compiler_error>" && occursin("failed to synthesize", p[2]), r_err_ansi.bad_axioms)
+
+        # Clean control (A2d): theorem name containing `error` does NOT false-positive
+        r_err_name = Api.lean_verify_axioms_log(
+            "info: Demo/Bounds.lean:42:0: 'MyProj.error_bound' depends on axioms: [propext, Classical.choice, Quot.sound]\n",
+            require_theorems = ["MyProj.error_bound"],
+        )
+        @test r_err_name.passed === true
+        @test isempty(r_err_name.bad_axioms)
+        @test isempty(r_err_name.missing)
     end
 
     @testset "7. Planted-Mutant Verification Matrix (100% catch, 0 FP)" begin

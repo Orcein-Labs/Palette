@@ -460,6 +460,35 @@ function _normalize_lean_module_filter(modules::AbstractVector{<:AbstractString}
     return out
 end
 
+function _lean_manifest_sha256(file_pairs::Vector{Tuple{String, String}})::String
+    ctx = SHA.SHA256_CTX()
+    buf = Vector{UInt8}(undef, 65536)
+    nul = UInt8[0x00]
+    lenbuf = Vector{UInt8}(undef, 8)
+    for (rel, full) in file_pairs
+        SHA.update!(ctx, codeunits(rel))
+        SHA.update!(ctx, nul)
+        tot = UInt64(0)
+        io = open(full, "r")
+        try
+            while !eof(io)
+                n = readbytes!(io, buf)
+                if n > 0
+                    tot += UInt64(n)
+                    SHA.update!(ctx, @view(buf[1:n]))
+                end
+            end
+        finally
+            close(io)
+        end
+        for k in 1:8
+            lenbuf[k] = UInt8((tot >> (8 * (k - 1))) & 0xff)
+        end
+        SHA.update!(ctx, lenbuf)
+    end
+    return bytes2hex(SHA.digest!(ctx))
+end
+
 """
     lean_codegraph(dir::AbstractString; modules=nothing, include_bodies=true, cache_path="") -> LeanProofGraph
 
@@ -470,7 +499,13 @@ dependency graph, computes Tarjan SCCs and topological layers, and tracks
 external unindexed obfuscated (`w*/v*`) frontier references.
 When `include_bodies=false`, declaration bodies are omitted for lighter memory
 and faster serialization. When `cache_path` is non-empty and `modules === nothing`,
-the full proof graph is loaded from / atomically persisted to `cache_path`.
+the full proof graph is loaded from / atomically persisted to `cache_path`, keyed
+by a streaming SHA-256 content manifest of all `.lean` files under `dir` so any
+added, edited (including same-mtime edits), or deleted file invalidates the cache.
+
+**Security:** `cache_path` loads cached graphs using `Serialization.deserialize`,
+which can execute arbitrary Julia code on untrusted input. Only point `cache_path`
+at trusted local cache files owned by you.
 """
 function lean_codegraph(
     dir::AbstractString;
@@ -481,6 +516,9 @@ function lean_codegraph(
     isdir(dir) || throw(ArgumentError("lean_codegraph: directory not found: $dir"))
     cpath = String(cache_path)
     is_filtered = modules !== nothing
+    t0 = time_ns()
+    file_pairs = _lean_collect_files(dir)
+    manifest_sha = (!isempty(cpath) && !is_filtered) ? _lean_manifest_sha256(file_pairs) : ""
     if !isempty(cpath) && !is_filtered && isfile(cpath)
         cached = try
             Serialization.deserialize(cpath)
@@ -488,14 +526,15 @@ function lean_codegraph(
             @warn "lean_codegraph: ignoring unreadable cache $(cpath)" exception = err
             nothing
         end
-        if cached isa Tuple && length(cached) == 3 &&
-           cached[1] == abspath(String(dir)) && cached[2] === include_bodies &&
-           cached[3] isa LeanProofGraph
-            return cached[3]
+        if cached isa Tuple && length(cached) == 5 &&
+           cached[1] === :lean_proof_graph_v2 &&
+           cached[2] == abspath(String(dir)) &&
+           cached[3] === include_bodies &&
+           cached[4] == manifest_sha &&
+           cached[5] isa LeanProofGraph
+            return cached[5]
         end
     end
-    t0 = time_ns()
-    file_pairs = _lean_collect_files(dir)
     if modules !== nothing
         mod_filter = _normalize_lean_module_filter(modules)
         filter!(p -> _lean_rel_to_mod(p[1]) in mod_filter, file_pairs)
@@ -706,9 +745,14 @@ function lean_codegraph(
     )
     if !isempty(cpath) && !is_filtered
         mkpath(dirname(abspath(cpath)))
-        tmp = cpath * ".tmp.$(getpid())"
-        Serialization.serialize(tmp, (abspath(String(dir)), include_bodies, g))
-        Base.Filesystem.rename(tmp, cpath)
+        tmp = string(cpath, ".tmp.", getpid(), ".", time_ns())
+        try
+            Serialization.serialize(tmp, (:lean_proof_graph_v2, abspath(String(dir)), include_bodies, manifest_sha, g))
+            Base.Filesystem.rename(tmp, cpath)
+        catch err
+            rm(tmp; force = true)
+            rethrow(err)
+        end
     end
     return g
 end
@@ -1951,6 +1995,8 @@ end
 const _AX_RE_ANSI = r"\e\[[0-9;]*[A-Za-z]"
 const _AX_RE_DEPENDS = r"'([^'\r\n]+)'\s+depends\s+on\s+axioms:"
 const _AX_RE_NONE = r"'([^'\r\n]+)'\s+does\s+not\s+depend\s+on\s+any\s+axioms\b"
+const _AX_RE_ERR_PLAIN = r"^\s*error\s*:"
+const _AX_RE_ERR_LOC = r"^\s*\S+:\d+:\d+:\s*error\b"
 
 function _ax_parse_list(inner::AbstractString)::Vector{String}
     out = String[]
@@ -1966,7 +2012,8 @@ end
 
 Multiline-safe verifier for Lean 4 `#print axioms` logs (both single-line and
 wrapped multi-line `[...]` axiom lists, plus `does not depend on any axioms`).
-Fails closed on disallowed axioms (such as `sorryAx` or custom axioms),
+Fails closed on compiler `error:` lines (plain, `file:line:col: error`, or
+ANSI-colored), disallowed axioms (such as `sorryAx` or custom axioms),
 unterminated axiom lists, missing `require_theorems`, or empty logs.
 """
 function lean_verify_axioms_log(
@@ -1979,6 +2026,15 @@ function lean_verify_axioms_log(
     text = replace(String(raw), _AX_RE_ANSI => "")
     checked = Dict{String, Vector{String}}()
     bad_axioms = Tuple{String, String}[]
+
+    # 0. Fail closed on compiler error lines anywhere in the log (plain or file:line:col)
+    for raw_line in eachsplit(text, '\n')
+        line_str = String(strip(raw_line))
+        isempty(line_str) && continue
+        if occursin(_AX_RE_ERR_PLAIN, line_str) || occursin(_AX_RE_ERR_LOC, line_str)
+            push!(bad_axioms, ("<compiler_error>", line_str))
+        end
+    end
 
     # 1. Zero-axiom theorems (`'Thm' does not depend on any axioms`)
     for m in eachmatch(_AX_RE_NONE, text)
