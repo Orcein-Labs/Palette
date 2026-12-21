@@ -164,7 +164,7 @@ function _run_external_repo(cfg::DemoConfig)
     end
 
     g = Api.lean_codegraph(cfg.repo; include_bodies = false)
-    println("[2/3] Api.lean_codegraph -> modules=$(length(g.modules)) decls=$(length(g.decls)) ($(round(g.elapsed_ms; digits=1)) ms)")
+    println("[2/3] Api.lean_codegraph -> modules=$(length(g.modules)) decls=$(length(g.decls)) ($(round(g.parse_ms + g.graph_ms; digits=1)) ms)")
 
     if !isempty(cfg.targets)
         bp = Api.lean_extract_cone(
