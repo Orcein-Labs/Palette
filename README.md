@@ -49,7 +49,7 @@ println(Api.digest_lean_errors(read("lake_build.log", String)))
 ax = Api.lean_verify_axioms_log(read("axioms.log", String); require_theorems=["MyProj.mainTheorem"])
 ```
 
-**Measured receipts:** `9,112/9,112` Mathlib modules (`260,538` declarations) indexed in `49–73 s` at default `8 MiB` stack (`0` stack overflows) · `4.65 s` cone extraction with Rosetta renames (`< 0.5 s` on a warm graph; `5×–7×` end-to-end `.jls` reload with SHA-256 invalidation) · `180 ms` decoupled-stub catch · `39.7×–65.8×` Lean build-log compression · `0` external `Project.toml` dependencies.
+**Measured receipts:** `9,112/9,112` Mathlib modules (`260,538` declarations) indexed in `49–73 s` at default `8 MiB` stack (`0` stack overflows) · `4.65 s` cone extraction with Rosetta renames (`< 0.5 s` on a warm graph; `2.8×–3.4×` end-to-end `.jls` reload with SHA-256 invalidation on native NVMe) · `180 ms` decoupled-stub catch · `39.7×–65.8×` Lean build-log compression · `0` external `Project.toml` dependencies.
 
 **What Phidra Does Not Replace:** Lean's kernel checks logical validity; Phidra does not replace `lake build` or kernel type-checking—it is the microscope and static/graph X-ray that keeps agents from wasting remote builds or shipping vacuous, decoupled 0-sorry stubs.
 
@@ -105,8 +105,10 @@ node runtime/scripts/check-test-policy.mjs
 
 ## Documentation
 
-[Field Report (v1.2.0)](docs/FIELD_REPORT.md) · [Operator API & Shell Doors](runtime/docs/operator.md) · [Installation & MCP](runtime/docs/install.md) · [Workspaces & Patches](runtime/docs/workspaces.md) · [Authority Boundaries](runtime/docs/authority.md) · [Server Deployment](runtime/docs/server.md) · [Operator Briefing](docs/brain-blast.md) · [Contributing](.github/CONTRIBUTING.md) · [Security](.github/SECURITY.md)
+[Field Report (v1.2.0)](docs/FIELD_REPORT.md) · [Operator API & Shell Doors](runtime/docs/operator.md) · [Installation & MCP](runtime/docs/install.md) · [Workspaces & Patches](runtime/docs/workspaces.md) · [Authority Boundaries](runtime/docs/authority.md) · [Server Deployment](runtime/docs/server.md) · [Contributing](.github/CONTRIBUTING.md) · [Security](.github/SECURITY.md)
 
 ## License
 
-**AGPL-3.0-only**. Inherited MIT notices remain preserved. See [LICENSE](LICENSE) and [license boundaries](runtime/licenses/README.md).
+**AGPL-3.0-only** for open-source and personal use. Inherited MIT notices remain preserved. See [LICENSE](LICENSE) and [license boundaries](runtime/licenses/README.md).
+
+Commercial dual-licensing for proprietary embedding, internal hosted agent fleets, and governed multi-agent deployments is available from [Orcein Labs](https://orceinlabs.com) (`latentcollapse@gmail.com`).
