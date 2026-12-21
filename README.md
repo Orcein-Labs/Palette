@@ -1,6 +1,6 @@
 # Palette
 
-Stateless bash agents waste turns cold-starting runtimes, grepping blind, and drowning in 60 KB compiler logs. **Palette** gives any MCP coding agent a persistent native workbench with four core subsystems—**Time Machine** (hot state & cross-version revival), **X-Ray** (compiler IR & C-ABI fuzzing), **Pharos** (polyglot code graph), and **Phidra** (Proof Ghidra for Lean 4 & formal verification)—powered by a supervised Rust + Julia kernel with **zero external `Project.toml` dependencies**.
+Stateless bash agents waste turns cold-starting runtimes, grepping blind, and drowning in 60 KB compiler logs. **Palette** gives any MCP coding agent a persistent native workbench with four core subsystems—**Time Machine** (hot state & cross-version revival), **X-Ray** (compiler IR & C-ABI fuzzing), **Pharos** (polyglot code graph), and **Phidra** (Proof Ghidra for Lean 4 & formal verification)—powered by a supervised Rust + Julia kernel with **zero external `Project.toml` dependencies**. It's not 'Bash but Julia', it's a force multiplier that lets current released frontier models tackle something as difficult as frontier math (see Absolute Shtuka reverse engineering below) without hallucinating or sandbagging.
 
 ## Before vs. After
 
@@ -70,7 +70,7 @@ julia --project=. examples/phidra_demo.jl
 
 ## Proof of Work
 
-**[Shtuka-Crucible](https://github.com/Orcein-Labs/Shtuka-Crucible)** — a 2.5-hour multi-agent research sprint run in `Palette` on a 2014 Xeon E5-2699 v3 against an active frontier arithmetic-geometry programme (`CP-121`), improving its mixed-packet constant from `4/3` to `1.796367` (relative to upstream `CP-121-P`/`CP-121-T`), proving an equal-width bin-orthogonal witness barrier (`<= 1.877295 < 2`), and proving a 6-line Hilbert-free obstruction to single-subspace modular-lattice models, consistent with the released 14.5M-line Lean proof's continuous filtrations. Zero external dependencies; clone and verify all three Julia certificates in ~75 seconds.
+**[Shtuka-Crucible](https://github.com/Orcein-Labs/Shtuka-Crucible)** — a 2 day multi-agent research sprint run in `Palette` on a 2014 Xeon E5-2699 v3 against an active frontier arithmetic-geometry programme (`CP-121`), improving its mixed-packet constant from `4/3` to `1.796367` (relative to upstream `CP-121-P`/`CP-121-T`), proving an equal-width bin-orthogonal witness barrier (`<= 1.877295 < 2`), and proving a 6-line Hilbert-free obstruction to single-subspace modular-lattice models, consistent with the released 14.5M-line Lean proof's continuous filtrations. Zero external dependencies; clone and verify all three Julia certificates in ~75 seconds.
 
 ## Install
 
