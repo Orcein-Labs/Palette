@@ -1,6 +1,6 @@
 # Palette
 
-Stateless bash agents waste turns cold-starting runtimes, grepping blind, and drowning in 60 KB compiler logs. **Palette** gives any MCP coding agent a persistent native workbench with four core subsystems—**Time Machine** (hot state & cross-version revival), **X-Ray** (compiler IR & C-ABI fuzzing), **Pharos** (polyglot code graph), and **Phidra** (Proof Ghidra for Lean 4 & formal verification)—powered by a supervised Rust + Julia kernel with **zero external `Project.toml` dependencies**. It's not 'Bash but Julia', it's a force multiplier that lets current released frontier models tackle something as difficult as frontier math (see Absolute Shtuka reverse engineering below) cutting hallucinated and vacuous proofs, with kernel receipts.
+Stateless bash agents waste turns cold-starting runtimes, grepping blind, and drowning in 60 KB compiler logs. **Palette** gives any MCP coding agent a persistent native workbench with four core subsystems—**Time Machine** (hot state & cross-version revival), **X-Ray** (compiler IR & C-ABI fuzzing), **Pharos** (polyglot code graph), and **Phidra** (Proof Ghidra for Lean 4 & formal verification)—powered by a supervised Rust + Julia kernel with **only 2 lightweight Julia dependencies** (`JSON` and `PrecompileTools`). It's not 'Bash but Julia', it's a force multiplier that lets current released frontier models tackle something as difficult as frontier math (see Absolute Shtuka reverse engineering below) cutting hallucinated and vacuous proofs, with kernel receipts.
 
 ## Before vs. After
 
@@ -27,7 +27,7 @@ Api.compare(ref_strip_ansi, Palette.strip_ansi, fuzz_inputs)
 
 ## Phidra — Proof Ghidra for Lean 4 & Formal Verification
 
-When AI agents work on large Lean 4 repositories, two failure modes burn hours: compiling recurring Lean/Mathlib footguns on slow remote builders, and producing **0-sorry proofs that silently decouple from the target theorem** (trivial `Unit`/`Fin 1` witnesses, constant zero records, or missing transitive imports). **Phidra** ships built-in to Palette with zero external dependencies:
+When AI agents work on large Lean 4 repositories, two failure modes burn hours: compiling recurring Lean/Mathlib footguns on slow remote builders, and producing **0-sorry proofs that silently decouple from the target theorem** (trivial `Unit`/`Fin 1` witnesses, constant zero records, or missing transitive imports). **Phidra** ships built-in to Palette with no Lean toolchain or heavy parser dependencies:
 
 ```julia
 # 1. Index an entire Lean 4 codebase iteratively at default 8 MiB stack (Mathlib: 9,112/9,112 files, 260,538 decls)
@@ -49,7 +49,7 @@ println(Api.digest_lean_errors(read("lake_build.log", String)))
 ax = Api.lean_verify_axioms_log(read("axioms.log", String); require_theorems=["MyProj.mainTheorem"])
 ```
 
-**Measured receipts:** `9,112/9,112` Mathlib modules (`260,538` declarations) indexed in `49–73 s` at default `8 MiB` stack (`0` stack overflows) · `4.65 s` cone extraction with Rosetta renames (`< 0.5 s` on a warm graph; `2.8×–3.4×` end-to-end `.jls` reload with SHA-256 invalidation on native NVMe) · `180 ms` decoupled-stub catch · `39.7×–65.8×` Lean build-log compression · `0` external `Project.toml` dependencies.
+**Measured receipts:** `9,112/9,112` Mathlib modules (`260,538` declarations) indexed in `49–73 s` at default `8 MiB` stack (`0` stack overflows) · `4.65 s` cone extraction with Rosetta renames (`< 0.5 s` on a warm graph; `2.8×–3.4×` end-to-end `.jls` reload with SHA-256 invalidation on native NVMe) · `180 ms` decoupled-stub catch · `39.7×–65.8×` Lean build-log compression · only 2 Julia registry dependencies (`JSON`, `PrecompileTools`).
 
 **What Phidra Does Not Replace:** Lean's kernel checks logical validity; Phidra does not replace `lake build` or kernel type-checking—it is the microscope and static/graph X-ray that keeps agents from wasting remote builds or shipping vacuous, decoupled 0-sorry stubs.
 
