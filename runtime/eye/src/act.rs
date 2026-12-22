@@ -51,6 +51,8 @@ pub struct ActRequest {
     pub confirm_mode: String,
     #[serde(default)]
     pub ledger_path: Option<String>,
+    #[serde(default)]
+    pub target_app: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +70,8 @@ pub struct ActResponse {
     pub elapsed_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggest_caveat: Option<String>,
 }
 
 /// Strict check: exact 64 lowercase ASCII hex chars.
@@ -246,11 +250,12 @@ pub fn resolve_confirm_mode<'a>(req_mode: &'a str, forced_confirm_mode: Option<&
     }
 }
 
-/// Pure policy evaluation (zero side effects) for deterministic unit testing.
-pub fn evaluate_act_policy(
+/// Pure policy evaluation against an explicit policy snapshot (or load error) for deterministic testing.
+pub fn evaluate_act_policy_with(
     req: &ActRequest,
     env_writes_armed: bool,
     forced_confirm_mode: Option<&str>,
+    policy: Result<&crate::policy::EyePolicy, &str>,
 ) -> PolicyDecision {
     if !is_valid_kind(&req.kind) {
         return PolicyDecision::Deny {
@@ -267,6 +272,20 @@ pub fn evaluate_act_policy(
             status: "DENIED_NO_OBSERVATION",
             error: "capture_sha256 must be exact 64 lowercase hex characters".to_string(),
         };
+    }
+
+    // Human-owned eye_policy.toml + hard-coded DEFAULT_DENY_APPS (fail-closed even when armed).
+    let pol = match policy {
+        Ok(p) => p,
+        Err(e) => {
+            return PolicyDecision::Deny {
+                status: "DENIED_POLICY_INVALID",
+                error: format!("eye_policy.toml failed closed: {e}"),
+            };
+        }
+    };
+    if let Some((status, error)) = crate::policy::check_policy_rules(pol, req) {
+        return PolicyDecision::Deny { status, error };
     }
 
     if effective_mode != "dry_run" && is_kill_switch_tripped() {
@@ -292,6 +311,17 @@ pub fn evaluate_act_policy(
             error: format!("unsupported confirm_mode: '{other}'"),
         },
     }
+}
+
+/// Pure policy evaluation with default `EyePolicy` (zero disk/side effects).
+#[cfg(test)]
+pub fn evaluate_act_policy(
+    req: &ActRequest,
+    env_writes_armed: bool,
+    forced_confirm_mode: Option<&str>,
+) -> PolicyDecision {
+    let default_policy = crate::policy::EyePolicy::default();
+    evaluate_act_policy_with(req, env_writes_armed, forced_confirm_mode, Ok(&default_policy))
 }
 
 fn dispatch_portal(session: &mut PortalSession, req: &ActRequest) -> Result<(), String> {
@@ -330,6 +360,7 @@ fn build_response(
         executed,
         elapsed_ms,
         error,
+        suggest_caveat: None,
     }
 }
 
@@ -342,10 +373,16 @@ pub fn execute_act(
     let ts_utc = now_utc_iso();
     let id = make_receipt_id(&ts_utc, req);
     let env_armed = std::env::var("PALETTE_EYE_WRITES").ok().as_deref() == Some("1");
+    let policy_res = crate::policy::load_active_policy();
 
     let effective_mode = resolve_confirm_mode(&req.confirm_mode, forced_confirm_mode);
 
-    let mut resp = match evaluate_act_policy(req, env_armed, forced_confirm_mode) {
+    let mut resp = match evaluate_act_policy_with(
+        req,
+        env_armed,
+        forced_confirm_mode,
+        policy_res.as_ref().map_err(|s| s.as_str()),
+    ) {
         PolicyDecision::Deny { status, error } => build_response(
             req,
             ts_utc,
@@ -440,6 +477,17 @@ pub fn execute_act(
             }
         }
     };
+
+    // Informational caveat suggestion (strictly read-only; never auto-grants permissions).
+    if let Ok(ref pol) = policy_res {
+        resp.suggest_caveat = crate::policy::compute_caveat_suggestion(
+            req.ledger_path.as_deref(),
+            &req.kind,
+            &req.reason,
+            &resp.status,
+            pol,
+        );
+    }
 
     // Invariant 6: Append 1 deterministic JSONL receipt per attempt if ledger_path is set.
     if let Some(ref lp) = req.ledger_path {

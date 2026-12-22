@@ -285,7 +285,22 @@ struct EyeActionReceipt
     status::String
     executed::Bool
     elapsed_ms::Float64
+    suggest_caveat::String
 end
+
+EyeActionReceipt(
+    ok::Bool,
+    id::String,
+    ts_utc::String,
+    kind::Symbol,
+    x::Int,
+    y::Int,
+    capture_sha256::String,
+    reason::String,
+    status::String,
+    executed::Bool,
+    elapsed_ms::Float64,
+) = EyeActionReceipt(ok, id, ts_utc, kind, x, y, capture_sha256, reason, status, executed, elapsed_ms, "")
 
 function Base.show(io::IO, r::EyeActionReceipt)
     print(
@@ -296,8 +311,9 @@ function Base.show(io::IO, r::EyeActionReceipt)
         ", (", r.x, ",", r.y, ")",
         ", status=", r.status,
         ", executed=", r.executed,
-        ", ", round(r.elapsed_ms; digits = 2), "ms)",
     )
+    !isempty(r.suggest_caveat) && print(io, ", suggest_caveat=", repr(r.suggest_caveat))
+    print(io, ", ", round(r.elapsed_ms; digits = 2), "ms)")
 end
 
 # ------------------------------------------------------------------------------
@@ -321,6 +337,15 @@ function _eye_receipt_id()::String
     return "eye_" * bytes2hex(sha256(string(uuid4())))[1:12]
 end
 
+function _eye_to_str_dict(raw, label::AbstractString)::Dict{String, Any}
+    raw isa AbstractDict || error("palette-eye expected $label, got $(typeof(raw))")
+    out = Dict{String, Any}()
+    for (k, v) in pairs(raw)
+        out[String(k)] = v
+    end
+    return out
+end
+
 function _eye_parse_json_obj(raw::AbstractString, ctx::AbstractString)::Dict{String, Any}
     txt = strip(String(raw))
     isempty(txt) && error("palette-eye $ctx returned empty stdout")
@@ -330,12 +355,7 @@ function _eye_parse_json_obj(raw::AbstractString, ctx::AbstractString)::Dict{Str
         (err isa InterruptException || err isa OutOfMemoryError) && rethrow()
         error("palette-eye $ctx returned invalid JSON: $(sprint(showerror, err)) (raw=$(repr(first(txt, 200))))")
     end
-    parsed isa AbstractDict || error("palette-eye $ctx expected JSON object, got $(typeof(parsed))")
-    out = Dict{String, Any}()
-    for (k, v) in pairs(parsed)
-        out[String(k)] = v
-    end
-    return out
+    return _eye_to_str_dict(parsed, "$ctx JSON object")
 end
 
 function _eye_str(d::Dict{String, Any}, key::String, default::String = "")::String
@@ -386,11 +406,7 @@ function _eye_str_vec(d::Dict{String, Any}, key::String)::Vector{String}
 end
 
 function _eye_parse_node(raw)::EyeNode
-    raw isa AbstractDict || error("palette-eye expected node object, got $(typeof(raw))")
-    nd = Dict{String, Any}()
-    for (k, v) in pairs(raw)
-        nd[String(k)] = v
-    end
+    nd = _eye_to_str_dict(raw, "node object")
     return EyeNode(
         _eye_str(nd, "id"),
         _eye_str(nd, "app"),
@@ -405,11 +421,7 @@ function _eye_parse_node(raw)::EyeNode
 end
 
 function _eye_parse_window(raw)::EyeWindow
-    raw isa AbstractDict || error("palette-eye expected window object, got $(typeof(raw))")
-    wd = Dict{String, Any}()
-    for (k, v) in pairs(raw)
-        wd[String(k)] = v
-    end
+    wd = _eye_to_str_dict(raw, "window object")
     return EyeWindow(
         _eye_str(wd, "id"),
         _eye_str(wd, "caption"),
@@ -698,7 +710,8 @@ Query the `palette-eye` sidecar for desktop session, capture, portal, AT-SPI2,
 dialog, clipboard backend availability, and current safety mode.
 """
 function eye_status()::EyeStatus
-    d = _eye_invoke_json(String["status"])
+    daemon_req = JSON.json(Dict{String, Any}("op" => "status"))
+    d = _eye_invoke_json(String["status"]; use_daemon = true, daemon_line = daemon_req)
     return EyeStatus(
         _eye_sym(d, "session"),
         _eye_sym(d, "capture_backend"),
@@ -719,7 +732,8 @@ Inspect clipboard MIME types via `palette-eye clipboard-safe` (fail-closed on
 binary, image, HTML, RTF, PDF, and file-URI clipboard payloads).
 """
 function eye_clipboard_safe()::EyeClipboardStatus
-    d = _eye_invoke_json(String["clipboard-safe"])
+    daemon_req = JSON.json(Dict{String, Any}("op" => "clipboard_safe"))
+    d = _eye_invoke_json(String["clipboard-safe"]; use_daemon = true, daemon_line = daemon_req)
     return EyeClipboardStatus(
         _eye_bool(d, "safe_for_text_inject", false),
         _eye_str_vec(d, "mime_types"),
@@ -966,6 +980,7 @@ function eye_act(
     armed::Bool = false,
     confirm::Symbol = :kdialog,
     ledger_path::AbstractString = "",
+    target_app::AbstractString = "",
 )::EyeActionReceipt
     kind in _EYE_VALID_ACTION_KINDS ||
         throw(ArgumentError("unsupported eye_act kind: $(repr(kind)) (expected one of $(_EYE_VALID_ACTION_KINDS))"))
@@ -990,6 +1005,7 @@ function eye_act(
             "DENIED_READ_ONLY",
             false,
             (time_ns() - t0) / 1.0e6,
+            "",
         )
     end
 
@@ -1006,6 +1022,7 @@ function eye_act(
             "DENIED_NO_OBSERVATION",
             false,
             (time_ns() - t0) / 1.0e6,
+            "",
         )
     end
 
@@ -1026,6 +1043,7 @@ function eye_act(
         "armed" => armed,
         "confirm_mode" => String(confirm),
         "ledger_path" => isempty(eff_ledger) ? nothing : eff_ledger,
+        "target_app" => String(target_app),
     )
     d = _eye_invoke_json(String["act"]; stdin_line = JSON.json(req), use_daemon = true)
     return EyeActionReceipt(
@@ -1040,11 +1058,12 @@ function eye_act(
         _eye_str(d, "status", "UNKNOWN"),
         _eye_bool(d, "executed", false),
         _eye_float(d, "elapsed_ms", (time_ns() - t0) / 1.0e6),
+        _eye_str(d, "suggest_caveat", ""),
     )
 end
 
 """
-    eye_focus(query::AbstractString; capture_sha256="", reason="", armed=false, confirm=:kdialog, ledger_path="") -> EyeActionReceipt
+    eye_focus(query::AbstractString; capture_sha256="", reason="", armed=false, confirm=:kdialog, ledger_path="", target_app="") -> EyeActionReceipt
 
 Focus a KWin window matching `query` by delegating to `eye_act(:focus; ...)`, inheriting
 all fail-closed safety rails (M1 read-only default, Observe-First `capture_sha256`,
@@ -1057,6 +1076,7 @@ function eye_focus(
     armed::Bool = false,
     confirm::Symbol = :kdialog,
     ledger_path::AbstractString = "",
+    target_app::AbstractString = "",
 )::EyeActionReceipt
     q_s = String(query)
     eff_reason = isempty(reason) ? "Focus window matching '$q_s'" : String(reason)
@@ -1068,5 +1088,6 @@ function eye_focus(
         armed = armed,
         confirm = confirm,
         ledger_path = ledger_path,
+        target_app = target_app,
     )
 end

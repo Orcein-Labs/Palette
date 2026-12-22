@@ -3,6 +3,7 @@ mod capture;
 mod clipboard;
 mod keysym;
 mod kwin;
+mod policy;
 mod portal;
 mod status;
 mod tree;
@@ -386,6 +387,7 @@ fn cmd_act(args: &[String]) -> i32 {
             armed,
             confirm_mode,
             ledger_path,
+            target_app: String::new(),
         }
     } else {
         // Fallback: read one JSON request from stdin if no flags given.
@@ -827,6 +829,7 @@ mod tests {
             armed: false,
             confirm_mode: "dry_run".to_string(),
             ledger_path: None,
+            target_app: String::new(),
         };
 
         // Observe-First enforced even in dry_run.
@@ -1066,6 +1069,7 @@ mod tests {
             armed: true,
             confirm_mode: "dry_run".to_string(),
             ledger_path: None,
+            target_app: String::new(),
         };
         match evaluate_act_policy(&req_bad_sha, true, Some("dry_run")) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_NO_OBSERVATION"),
@@ -1111,5 +1115,149 @@ mod tests {
         assert_eq!(resp["kind"], "focus");
         assert_eq!(resp["status"], "DRY_RUN");
         assert_eq!(resp["executed"], false);
+    }
+
+    #[test]
+    fn test_policy_default_deny_apps_and_custom_toml() {
+        use act::evaluate_act_policy_with;
+        use policy::{
+            compute_caveat_suggestion, load_policy_from_path, parse_policy_toml, EyePolicy,
+        };
+
+        let mk_req = |kind: &str, app: &str, text: &str, reason: &str| ActRequest {
+            kind: kind.to_string(),
+            x: 10,
+            y: 20,
+            dx: 0,
+            dy: 0,
+            text: text.to_string(),
+            keys: Vec::new(),
+            capture_sha256: dummy_sha(),
+            reason: reason.to_string(),
+            armed: true,
+            confirm_mode: "session".to_string(),
+            ledger_path: None,
+            target_app: app.to_string(),
+        };
+
+        // 1. Default deny-list blocks kwallet, keepass, 1password, bitwarden, polkit even when armed!
+        let default_pol = EyePolicy::default();
+        for blocked in ["kwallet", "KeePassXC", "1Password", "Bitwarden", "polkit-kde-agent"] {
+            let r_app = mk_req("click", blocked, "", "click dialog");
+            match evaluate_act_policy_with(&r_app, true, None, Ok(&default_pol)) {
+                PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_APP"),
+                other => panic!("expected DENIED_POLICY_APP for {blocked}, got {other:?}"),
+            }
+            let r_focus = mk_req("focus", "", blocked, "focus window");
+            match evaluate_act_policy_with(&r_focus, true, None, Ok(&default_pol)) {
+                PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_APP"),
+                other => panic!("expected DENIED_POLICY_APP on focus {blocked}, got {other:?}"),
+            }
+        }
+
+        // 2. Custom eye_policy.toml cannot weaken DEFAULT_DENY_APPS even if deny_apps = [].
+        let parsed = parse_policy_toml(
+            r#"
+            # Human-owned policy caveats
+            deny_apps = ["my-secret-vault"]
+            allow_kinds = ["click", "focus"]
+            allow_apps = [
+                "google-chrome",
+                "org.kde.konsole",
+            ]
+            caveat_threshold = 2
+            "#,
+        )
+        .expect("valid policy toml");
+        assert_eq!(parsed.caveat_threshold, 2);
+        assert!(parsed.effective_deny_apps().contains(&"kwallet".to_string()));
+        assert!(parsed.effective_deny_apps().contains(&"polkit".to_string()));
+        assert!(parsed
+            .effective_deny_apps()
+            .contains(&"my-secret-vault".to_string()));
+
+        // Allowed kind + allowed app passes policy.
+        let r_ok = mk_req("click", "org.kde.konsole", "", "click tab");
+        assert_eq!(
+            evaluate_act_policy_with(&r_ok, true, None, Ok(&parsed)),
+            PolicyDecision::Execute
+        );
+
+        // Disallowed kind blocked by allow_kinds.
+        let r_bad_kind = mk_req("type", "org.kde.konsole", "hi", "type text");
+        match evaluate_act_policy_with(&r_bad_kind, true, None, Ok(&parsed)) {
+            PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_KIND"),
+            other => panic!("expected DENIED_POLICY_KIND, got {other:?}"),
+        }
+
+        // Unlisted app blocked by allow_apps.
+        let r_bad_app = mk_req("click", "firefox", "", "click button");
+        match evaluate_act_policy_with(&r_bad_app, true, None, Ok(&parsed)) {
+            PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_APP"),
+            other => panic!("expected DENIED_POLICY_APP, got {other:?}"),
+        }
+
+        // 3. Invalid / malformed policy files fail closed (DENIED_POLICY_INVALID).
+        let dir = temp_dir("policy");
+        for (tag, bad_toml) in [
+            ("unknown_key", "bogus_key = [\"x\"]\n"),
+            ("zero_thresh", "caveat_threshold = 0\n"),
+            ("unterminated", "deny_apps = [\"foo\"\n"),
+            ("bad_type", "caveat_threshold = \"three\"\n"),
+        ] {
+            let p = dir.join(format!("{tag}.toml"));
+            fs::write(&p, bad_toml).unwrap();
+            let err = load_policy_from_path(&p).expect_err(&format!("{tag} must fail closed"));
+            match evaluate_act_policy_with(&r_ok, true, None, Err(&err)) {
+                PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_INVALID"),
+                other => panic!("expected DENIED_POLICY_INVALID for {tag}, got {other:?}"),
+            }
+        }
+
+        // Missing policy file returns safe defaults cleanly.
+        let missing = dir.join("does_not_exist.toml");
+        assert_eq!(load_policy_from_path(&missing).unwrap(), EyePolicy::default());
+
+        // 4. suggest_caveat triggers at >= caveat_threshold without ever writing eye_policy.toml!
+        let pol_path = dir.join("eye_policy.toml");
+        let ledger = dir.join("ledger.jsonl");
+        let entry1 = json!({
+            "ok": true, "id": "eye_1", "ts_utc": "2026-12-22T00:00:00Z",
+            "kind": "click", "x": 10, "y": 20, "capture_sha256": dummy_sha(),
+            "reason": "Click Render Button", "status": "EXECUTED", "executed": true, "elapsed_ms": 1.0
+        });
+        let entry2 = json!({
+            "ok": true, "id": "eye_2", "ts_utc": "2026-12-22T00:00:01Z",
+            "kind": "click", "x": 10, "y": 20, "capture_sha256": dummy_sha(),
+            "reason": "  click   render button ", "status": "EXECUTED", "executed": true, "elapsed_ms": 1.0
+        });
+        let pol3 = EyePolicy::default(); // caveat_threshold = 3
+        // 1 prior + 1 current = 2 < 3 -> None
+        fs::write(&ledger, format!("{entry1}\n")).unwrap();
+        assert_eq!(
+            compute_caveat_suggestion(ledger.to_str(), "click", "Click Render Button", "EXECUTED", &pol3),
+            None
+        );
+        // 2 prior + 1 current = 3 >= 3 -> informational suggestion!
+        fs::write(&ledger, format!("{entry1}\n{entry2}\n")).unwrap();
+        let sugg = compute_caveat_suggestion(
+            ledger.to_str(),
+            "click",
+            "Click Render Button",
+            "EXECUTED",
+            &pol3,
+        )
+        .expect("expected caveat suggestion at threshold 3");
+        assert!(sugg.contains("3x"));
+        assert!(sugg.contains("never auto-granted"));
+        // Non-executed (DRY_RUN) does not suggest.
+        assert_eq!(
+            compute_caveat_suggestion(ledger.to_str(), "click", "Click Render Button", "DRY_RUN", &pol3),
+            None
+        );
+        // Policy file was NEVER created or modified by caveat suggestion.
+        assert!(!pol_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -59,12 +59,35 @@ Try the self-contained 60-second terminal demo (no Lean toolchain required):
 julia --project=. examples/phidra_demo.jl
 ```
 
+## Palette Eye — Opt-In Wayland Desktop Vision & Guarded Control
+
+**Palette Eye** adds a standalone, opt-in Rust sidecar (`runtime/eye`, zero new dependencies in core `Project.toml` or `runtime/host/Cargo.toml`) for Linux Wayland (`KDE Plasma 6` / `wlroots`) desktop observation and fail-closed input control:
+
+```julia
+# 1. Inspect backends & safety mode (M1_READ_ONLY by default)
+Api.eye_status()
+
+# 2. Capture fullscreen PNG + raw RGBA + labeled HUD coordinate grid
+cap = Api.eye_capture(raw=true, grid_out="screen_grid.png", grid_step=100)
+
+# 3. Zero-alloc 1920x1080 RGBA pixel diff over stdlib Mmap (< 5 ms warm, 0 B kernel alloc)
+diff = Api.eye_diff(cap1, cap2; threshold=8)
+
+# 4. List & focus KWin 6 windows, inspect AT-SPI2 widgets, and dispatch Observe-First guarded actions
+wins = Api.eye_windows()
+Api.eye_act(:click; x=460, y=320, capture_sha256=cap.sha256, reason="Click Render", confirm=:dry_run)
+```
+
+- **Fail-closed safety model:** M1 Read-Only by default (writes require both `armed=true` and `PALETTE_EYE_WRITES=1`), Observe-First 64-hex `capture_sha256` gating, one-time session lease consent (`kdialog`/`zenity`), instant file kill switch (`~/.local/share/palette/eye.stop`), clipboard MIME guard, JSONL action ledger, and a strictly human-owned read-only policy file (`~/.local/share/palette/eye_policy.toml`) that always blocks `kwallet`/`keepass`/`1password`/`bitwarden`/`polkit` and surfaces informational caveat suggestions without ever auto-granting permissions.
+- **Current platform boundary:** Ships for **Linux Wayland** (`KDE Plasma 6` via `spectacle` + KWin 6 + `org.freedesktop.portal.RemoteDesktop`, plus `wlroots` via `grim`). Native Windows and macOS capture/input backends are not yet implemented.
+
 ## Why you want your agents using Palette
 
 - **Time Machine (persistent hot memory & cross-version revival):** Bindings, compiled methods, loaded weights (`Api.pin`, `Api.bind_mmap`, `@ephemeral`), and workspace state survive across turns and process restarts—no more 45-second cold starts.
 - **Pharos (polyglot code graph & tight-beam reads):** Indexes `Julia`, `Rust`, `C/C++`, `CUDA` (`.c`, `.h`, `.cu`, `.cuh`, `.hpp`), `WGSL`, `Python`, and `Lean 4` (`1,665` C/CUDA SDK headers indexed in `1.06s` warm) with incremental SHA-256 refresh, AST API diffs (`Pharos.diff_api`), bounded symlink-safe search (`Api.find_text`, `Api.find_files`), ETag-style AST symbol slicing (`Api.slice`), and delta-only MCP envelopes (`view="compact"`).
 - **X-Ray (inline co-compiler feedback & C/Rust ABI fuzzing):** `Api.patch_file` validates syntax before touching disk, refreshes `Pharos`, and prints a `3.5 ms` `[nlsp]` diagnostic footer for Julia (with opt-in `cargo`/`rustc`/`cc`/`ruff` footers for Rust, C, and Python). Call compiled `.so`/`.dll` kernels directly via `ccall` + `Api.compare` across hundreds of thousands of inputs in milliseconds, and inspect type stability and heap allocations in one line (`Api.xray`, `Api.preflight`).
 - **Phidra (Lean 4 proof-graph reverse engineering & seam gates):** Iterative proof-graph indexer (`Api.lean_codegraph`), topological set-diff blueprint extractor (`Api.lean_extract_cone`), static Lean preflight (`Api.lean_preflight`), anti-decoupling seam audit (`Api.lean_seam_audit`), multiline-safe `#print axioms` log verifier (`Api.lean_verify_axioms_log`), and build-log digester (`Api.digest_lean_errors`).
+- **Palette Eye (opt-in Linux Wayland vision & fail-closed desktop control):** Standalone `palette-eye` sidecar (`runtime/eye`) with pure-Julia zero-alloc 1080p RGBA diff (`Api.eye_diff`), labeled HUD coordinate grids (`Api.eye_grid`), KWin 6 window listing/focus (`Api.eye_windows`, `Api.eye_focus`), AT-SPI2 widget search (`Api.eye_tree`, `Api.eye_find`), M1 Read-Only default + session lease + `eye.stop` kill switch + human-owned `eye_policy.toml` caveats.
 - **Isolated worktree sandboxes & live host guardrails:** Spin up disposable worktree environments (`Api.sandbox_env`), hot-reload modules without restarting (`Api.reinclude_module!`, `Api.reload_methods!`), and enforce live memory/swap budgets (`Api.sys_pulse`, `Api.mem_guard`, `Api.gate_receipt`).
 - **Supervised Rust daemon & opt-in Bubblewrap sandbox:** Bounded output (`FdWriter`), whole-call parsing, single-writer lease isolation, race-free socket binding, automatic crash revival with explicit `restored`/`rebuilt`/`stale`/`lost` receipts, and `--mode sandbox` for OS-isolated Linux execution.
 

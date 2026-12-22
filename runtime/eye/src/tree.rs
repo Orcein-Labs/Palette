@@ -182,30 +182,7 @@ pub fn walk_tree(app_filter: Option<&str>, max_depth: usize, max_nodes: usize) -
         }
     };
 
-    let bus_address = session_conn
-        .call_method(
-            Some("org.a11y.Bus"),
-            "/org/a11y/bus",
-            Some("org.a11y.Bus"),
-            "GetAddress",
-            &(),
-        )
-        .ok()
-        .and_then(|msg| msg.body().deserialize::<String>().ok())
-        .unwrap_or_default();
-
-    let a11y_enabled = session_conn
-        .call_method(
-            Some("org.a11y.Bus"),
-            "/org/a11y/bus",
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.a11y.Status", "IsEnabled"),
-        )
-        .ok()
-        .and_then(|msg| msg.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
-        .and_then(|v| bool::try_from(v).ok())
-        .unwrap_or(false);
+    let (bus_address, a11y_enabled) = crate::status::probe_a11y_bus(&session_conn);
 
     if bus_address.is_empty() {
         return TreeResult {

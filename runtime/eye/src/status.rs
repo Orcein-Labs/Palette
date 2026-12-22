@@ -124,23 +124,8 @@ pub fn detect_clipboard_backend() -> String {
     }
 }
 
-/// Probe `org.freedesktop.portal.RemoteDesktop`, `org.a11y.Bus`, and `org.a11y.Status.IsEnabled`.
-pub fn probe_dbus() -> (bool, String, bool) {
-    let conn = match Connection::session() {
-        Ok(c) => c,
-        Err(_) => return (false, String::new(), false),
-    };
-
-    let portal_ok = conn
-        .call_method(
-            Some("org.freedesktop.portal.Desktop"),
-            "/org/freedesktop/portal/desktop",
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.freedesktop.portal.RemoteDesktop", "version"),
-        )
-        .is_ok();
-
+/// Probe `org.a11y.Bus.GetAddress` and `org.a11y.Status.IsEnabled` over an active session DBus connection.
+pub fn probe_a11y_bus(conn: &Connection) -> (String, bool) {
     let a11y_bus = conn
         .call_method(
             Some("org.a11y.Bus"),
@@ -165,6 +150,28 @@ pub fn probe_dbus() -> (bool, String, bool) {
         .and_then(|msg| msg.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
         .and_then(|v| bool::try_from(v).ok())
         .unwrap_or(false);
+
+    (a11y_bus, a11y_enabled)
+}
+
+/// Probe `org.freedesktop.portal.RemoteDesktop`, `org.a11y.Bus`, and `org.a11y.Status.IsEnabled`.
+pub fn probe_dbus() -> (bool, String, bool) {
+    let conn = match Connection::session() {
+        Ok(c) => c,
+        Err(_) => return (false, String::new(), false),
+    };
+
+    let portal_ok = conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.portal.RemoteDesktop", "version"),
+        )
+        .is_ok();
+
+    let (a11y_bus, a11y_enabled) = probe_a11y_bus(&conn);
 
     (portal_ok, a11y_bus, a11y_enabled)
 }

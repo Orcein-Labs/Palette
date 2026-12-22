@@ -454,4 +454,126 @@ end
         @test occursin("eye_focus", Api.lab(:eye_focus))
         @test occursin("eye_grid", Api.lab(:eye_grid))
     end
+
+    @testset "Live palette-eye binary daemon integration (dry_run, zero clicks/popups)" begin
+        eye_bin = Palette._eye_bin_path()
+        if isfile(eye_bin)
+            function _eye_test_crc32(bytes::Vector{UInt8})::UInt32
+                c = UInt32(0xffffffff)
+                for b in bytes
+                    c ⊻= UInt32(b)
+                    for _ in 1:8
+                        c = (c & UInt32(1)) != UInt32(0) ? ((c >> 1) ⊻ UInt32(0xedb88320)) : (c >> 1)
+                    end
+                end
+                return c ⊻ UInt32(0xffffffff)
+            end
+
+            function _eye_test_adler32(bytes::Vector{UInt8})::UInt32
+                s1 = UInt32(1)
+                s2 = UInt32(0)
+                for b in bytes
+                    s1 = (s1 + UInt32(b)) % UInt32(65521)
+                    s2 = (s2 + s1) % UInt32(65521)
+                end
+                return (s2 << 16) | s1
+            end
+
+            function _eye_test_chunk!(io::IOBuffer, tag::String, data::Vector{UInt8})::Nothing
+                write(io, hton(UInt32(length(data))))
+                body = vcat(Vector{UInt8}(codeunits(tag)), data)
+                write(io, body)
+                write(io, hton(_eye_test_crc32(body)))
+                return nothing
+            end
+
+            function _eye_test_tiny_png(w::Int, h::Int)::Vector{UInt8}
+                io = IOBuffer()
+                write(io, UInt8[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+                ihdr = IOBuffer()
+                write(ihdr, hton(UInt32(w)), hton(UInt32(h)), UInt8[8, 6, 0, 0, 0])
+                _eye_test_chunk!(io, "IHDR", take!(ihdr))
+                raw = UInt8[]
+                sizehint!(raw, h * (1 + 4 * w))
+                for _ in 1:h
+                    push!(raw, 0x00)
+                    for _ in 1:w
+                        push!(raw, 0x20, 0x30, 0x40, 0xff)
+                    end
+                end
+                z = IOBuffer()
+                write(z, UInt8[0x78, 0x01])
+                n = UInt16(length(raw))
+                write(z, UInt8(0x01), htol(n), htol(~n), raw, hton(_eye_test_adler32(raw)))
+                _eye_test_chunk!(io, "IDAT", take!(z))
+                _eye_test_chunk!(io, "IEND", UInt8[])
+                return take!(io)
+            end
+
+            mktempdir() do tmp
+                ledger = joinpath(tmp, "live_ledger.jsonl")
+                in_png = joinpath(tmp, "tiny.png")
+                out_grid = joinpath(tmp, "tiny_grid.png")
+                policy_absent = joinpath(tmp, "no_such_policy.toml")
+                write(in_png, _eye_test_tiny_png(32, 32))
+                valid_sha = "a"^64
+
+                prev_runner = Palette._EYE_RUNNER[]
+                Palette._EYE_RUNNER[] = nothing
+                try
+                    withenv("PALETTE_EYE_WRITES" => "0", "PALETTE_EYE_POLICY_PATH" => policy_absent) do
+                        @test Api.eye_connect!(; armed = false, confirm = :dry_run, ledger_path = ledger)
+
+                        # 1. status & clipboard_safe over live daemon
+                        st = Api.eye_status()
+                        @test st isa EyeStatus
+                        @test st.mode === :M1_READ_ONLY
+                        @test !st.writes_armed
+
+                        clip = Api.eye_clipboard_safe()
+                        @test clip isa EyeClipboardStatus
+
+                        # 2. grid over live daemon on synthetic 32x32 PNG
+                        gr = Api.eye_grid(in_png; out_path = out_grid, step = 16)
+                        @test gr isa EyeGridResult
+                        @test isfile(out_grid)
+                        @test gr.width == 32 && gr.height == 32
+                        @test gr.step == 25
+
+                        # 3. dry_run actions (click, hotkey, focus) over live daemon
+                        rc = Api.eye_act(:click; x = 120, y = 240, capture_sha256 = valid_sha, reason = "live daemon click", confirm = :dry_run)
+                        @test rc.ok && rc.status == "DRY_RUN" && !rc.executed && rc.kind === :click
+
+                        rh = Api.eye_act(:hotkey; keys = "ctrl+l", capture_sha256 = valid_sha, reason = "live daemon hotkey", confirm = :dry_run)
+                        @test rh.ok && rh.status == "DRY_RUN" && !rh.executed && rh.kind === :hotkey
+
+                        rf = Api.eye_focus("konsole"; capture_sha256 = valid_sha, reason = "live daemon focus", confirm = :dry_run)
+                        @test rf.ok && rf.status == "DRY_RUN" && !rf.executed && rf.kind === :focus
+
+                        # 4. Fail-closed refusals (DENIED_READ_ONLY, DENIED_NO_OBSERVATION, DENIED_POLICY_APP)
+                        r_ro = Api.eye_act(:click; x = 10, y = 10, capture_sha256 = valid_sha, armed = false, confirm = :kdialog)
+                        @test !r_ro.ok && r_ro.status == "DENIED_READ_ONLY" && !r_ro.executed
+
+                        r_nosha = Api.eye_act(:click; x = 10, y = 10, capture_sha256 = "bad", confirm = :dry_run)
+                        @test !r_nosha.ok && r_nosha.status == "DENIED_NO_OBSERVATION" && !r_nosha.executed
+
+                        r_pol = Api.eye_act(:click; x = 10, y = 10, capture_sha256 = valid_sha, target_app = "kwallet", reason = "blocked app", confirm = :dry_run)
+                        @test !r_pol.ok && r_pol.status == "DENIED_POLICY_APP" && !r_pol.executed
+
+                        # 5. JSONL ledger captured all 4 daemon-dispatched attempts cleanly
+                        @test isfile(ledger)
+                        lines = filter(l -> !isempty(strip(l)), readlines(ledger))
+                        @test length(lines) == 4
+                        parsed_statuses = String[String(JSON.parse(l)["status"]) for l in lines]
+                        @test parsed_statuses == ["DRY_RUN", "DRY_RUN", "DRY_RUN", "DENIED_POLICY_APP"]
+                    end
+                finally
+                    Api.eye_disconnect!()
+                    Palette._EYE_RUNNER[] = prev_runner
+                end
+            end
+        else
+            @test !isfile(eye_bin)
+        end
+    end
 end
