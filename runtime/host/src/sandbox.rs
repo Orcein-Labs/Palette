@@ -1160,8 +1160,7 @@ fn identity_files_in(base: &Path) -> Result<PathBuf, String> {
     let current = |name: &str| fs::read_to_string(etc.join(name)).ok();
     if current("passwd").as_deref() != Some(passwd.as_str()) || current("group").as_deref() != Some(group.as_str()) {
         for (name, text) in [("passwd", &passwd), ("group", &group)] {
-            let tmp = etc.join(format!(".{name}.{}", std::process::id()));
-            let _ = fs::remove_file(&tmp);
+            let tmp = etc.join(format!(".{name}.{}", util::unique_tmp_tag()));
             util::write_then(&tmp, text.as_bytes(), 0o644, || fs::rename(&tmp, etc.join(name))).map_err(|e| e.to_string())?;
         }
     }

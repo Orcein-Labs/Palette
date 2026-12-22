@@ -289,14 +289,22 @@ pub fn which(name: &str) -> Option<PathBuf> {
     std::path::absolute(&found).ok()
 }
 
+/// Unique suffix for atomic temp files so concurrent threads in one process
+/// (and reused PIDs across processes) never collide on the same staging path.
+pub fn unique_tmp_tag() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{seq}.{}", std::process::id(), hex(8))
+}
+
 /// Replaces a file in one rename, so a reader never sees a half-written one.
 pub fn write_atomic(path: &Path, contents: &str, mode: u32) -> Result<(), String> {
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
     let parent = path.parent().ok_or_else(|| format!("{} has no parent directory", path.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let name = path.file_name().ok_or_else(|| format!("{} has no file name", path.display()))?;
-    let tmp = parent.join(format!(".{}.{}", name.to_string_lossy(), std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let tmp = parent.join(format!(".{}.{}", name.to_string_lossy(), unique_tmp_tag()));
     write_then(&tmp, contents.as_bytes(), mode, || fs::rename(&tmp, path)).map_err(at)
 }
 
