@@ -274,7 +274,9 @@ impl PortalSession {
             }
         }
 
+        eprintln!("palette-eye: portal Start res={res:?}");
         let stream_id = extract_first_stream_id(&res)?;
+        eprintln!("palette-eye: portal active stream_id={stream_id}");
         Ok(Self {
             conn,
             session_handle,
@@ -312,13 +314,17 @@ impl PortalSession {
 
     pub fn click(&self, x: f64, y: f64, btn: i32) -> Result<(), String> {
         self.move_pointer(x, y)?;
+        std::thread::sleep(std::time::Duration::from_millis(30));
         self.button(btn, 1)?;
+        std::thread::sleep(std::time::Duration::from_millis(30));
         self.button(btn, 0)
     }
 
     pub fn double_click(&self, x: f64, y: f64) -> Result<(), String> {
         self.click(x, y, BTN_LEFT)?;
+        std::thread::sleep(std::time::Duration::from_millis(40));
         self.button(BTN_LEFT, 1)?;
+        std::thread::sleep(std::time::Duration::from_millis(30));
         self.button(BTN_LEFT, 0)
     }
 

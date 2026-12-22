@@ -385,7 +385,9 @@ function eye_connect!(;
         end
         bin = _eye_bin_path()
         isempty(bin) && error("palette-eye binary not found; set PALETTE_EYE_BIN or build runtime/eye/target/release/palette-eye")
-        cmd = Cmd(String[bin, "serve", "--confirm-mode", String(confirm)])
+        argv = String[bin, "serve", "--confirm-mode", String(confirm)]
+        armed && push!(argv, "--armed")
+        cmd = Cmd(argv)
         proc = open(cmd, "r+")
         _EYE_DAEMON_PROC[] = proc
         return true

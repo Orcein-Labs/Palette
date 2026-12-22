@@ -437,9 +437,11 @@ fn handle_serve_line(
 
 fn cmd_serve(args: &[String]) -> i32 {
     let mut forced_confirm_mode: Option<String> = None;
+    let mut arm_session = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--armed" => arm_session = true,
             "--confirm-mode" => match next_arg(args, &mut i, "--confirm-mode") {
                 Ok(v) => forced_confirm_mode = Some(v.to_string()),
                 Err(e) => {
@@ -453,6 +455,15 @@ fn cmd_serve(args: &[String]) -> i32 {
             }
         }
         i += 1;
+    }
+
+    // One-time gated Yes at session start when serving in armed session mode.
+    let env_writes = env::var("PALETTE_EYE_WRITES").map(|v| v == "1").unwrap_or(false);
+    if arm_session && env_writes && forced_confirm_mode.as_deref() == Some("session") {
+        if act::is_kill_switch_tripped() || !act::prompt_session_approval() {
+            // Downgrade fail-closed to per-action kdialog if user declined session lease.
+            forced_confirm_mode = Some("kdialog".to_string());
+        }
     }
 
     let mut portal: Option<PortalSession> = None;

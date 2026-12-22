@@ -159,9 +159,51 @@ fn format_approval_prompt(req: &ActRequest) -> String {
     )
 }
 
+pub fn kill_switch_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("palette")
+            .join("eye.stop"),
+    )
+}
+
+pub fn is_kill_switch_tripped() -> bool {
+    kill_switch_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+pub fn prompt_session_approval() -> bool {
+    let msg = "Arm Palette Eye desktop control for this session?\n\nOnce approved, Palette Eye will execute clicks, scrolling, and typing without per-action popups until the session disconnects or ~/.local/share/palette/eye.stop is created.";
+    let approved = if find_in_path("kdialog") {
+        Command::new("kdialog")
+            .args(["--title", "Palette Eye — Session Control", "--yesno", msg])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else if find_in_path("zenity") {
+        Command::new("zenity")
+            .args([
+                "--question",
+                "--title=Palette Eye — Session Control",
+                &format!("--text={msg}"),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if approved {
+        std::thread::sleep(std::time::Duration::from_millis(220));
+    }
+    approved
+}
+
 fn prompt_human_approval(req: &ActRequest) -> bool {
     let msg = format_approval_prompt(req);
-    if find_in_path("kdialog") {
+    let approved = if find_in_path("kdialog") {
         Command::new("kdialog")
             .args(["--title", "Palette Eye", "--yesno", &msg])
             .status()
@@ -176,7 +218,12 @@ fn prompt_human_approval(req: &ActRequest) -> bool {
     } else {
         // Fail closed when no dialog backend is installed.
         false
+    };
+    if approved {
+        // Let the Wayland compositor finish unmapping the modal dialog and restoring window focus.
+        std::thread::sleep(std::time::Duration::from_millis(220));
     }
+    approved
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,9 +246,10 @@ pub fn evaluate_act_policy(
         };
     }
 
-    // A server-level forced mode (e.g. `serve --confirm-mode dry_run`) cannot be weakened.
+    // A server-level forced mode cannot be weakened by a client request.
     let effective_mode = match forced_confirm_mode {
         Some("dry_run") => "dry_run",
+        Some("kdialog") if req.confirm_mode != "dry_run" => "kdialog",
         Some(m) if req.confirm_mode.is_empty() => m,
         _ => req.confirm_mode.as_str(),
     };
@@ -211,6 +259,13 @@ pub fn evaluate_act_policy(
         return PolicyDecision::Deny {
             status: "DENIED_NO_OBSERVATION",
             error: "capture_sha256 must be exact 64 lowercase hex characters".to_string(),
+        };
+    }
+
+    if effective_mode != "dry_run" && is_kill_switch_tripped() {
+        return PolicyDecision::Deny {
+            status: "DENIED_KILL_SWITCH",
+            error: "kill switch ~/.local/share/palette/eye.stop is present".to_string(),
         };
     }
 
