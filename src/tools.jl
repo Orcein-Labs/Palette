@@ -869,6 +869,7 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :check_private_isolation => :lab, :configure_private_lab! => :lab,
     :request_capability => :lab, :host_request => :lab, :runtime => :lab, :rlm => :lab,
     :eye_status => :lab, :eye_clipboard_safe => :lab, :eye_capture => :lab,
+    :eye_windows => :lab, :eye_focus => :lab, :eye_grid => :lab,
     :eye_tree => :lab, :eye_find => :lab, :eye_center => :lab, :eye_diff => :lab,
     :eye_act => :lab, :eye_connect! => :lab, :eye_disconnect! => :lab,
     :eye_last_capture_sha256 => :lab,
@@ -1218,8 +1219,20 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
         "Fail-closed clipboard MIME check before any text injection.",
     ),
     :eye_capture => (
-        "cap = Api.eye_capture(; raw=true, mode=:fullscreen, redact_rects=NTuple{4,Int}[])",
-        "Capture PNG + raw RGBA screenshot with optional redaction rects and cached SHA-256 digest.",
+        "cap = Api.eye_capture(; raw=true, mode=:fullscreen, redact_rects=NTuple{4,Int}[], grid_out=\"\", grid_step=100)",
+        "Capture PNG + raw RGBA screenshot with optional redaction rects, coordinate grid overlay, and cached SHA-256 digest.",
+    ),
+    :eye_windows => (
+        "Api.eye_windows()",
+        "List KWin desktop windows with id, caption, resource_class, geometry, active, and minimized state.",
+    ),
+    :eye_focus => (
+        "Api.eye_focus(\"Firefox\"; capture_sha256=cap.sha256, confirm=:dry_run)",
+        "Deterministically focus a window matching query via eye_act(:focus), inheriting all fail-closed safety rails.",
+    ),
+    :eye_grid => (
+        "Api.eye_grid(cap; out_path=\"\", step=100)",
+        "Overlay a coordinate grid onto a screenshot PNG (defaults to <stem>_grid.png alongside input).",
     ),
     :eye_tree => (
         "t = Api.eye_tree(; app=\"\", max_depth=3, max_nodes=256)",
@@ -1316,9 +1329,9 @@ const _LAB_SYNONYMS = Dict{String, Vector{String}}(
     "shell" => ["bash", "sh_quote", "sh_timeout", "host_command", "stress"],
     "discover" => ["lab", "help", "tools", "version", "worldinfo"],
     "help" => ["lab", "help", "version"],
-    "eye" => ["eye_status", "eye_capture", "eye_diff", "eye_tree", "eye_find", "eye_center", "eye_act", "eye_clipboard_safe", "eye_connect!", "eye_disconnect!"],
-    "desktop" => ["eye_status", "eye_capture", "eye_tree", "eye_find", "eye_act"],
-    "screenshot" => ["eye_capture", "eye_diff", "eye_status"],
+    "eye" => ["eye_status", "eye_capture", "eye_diff", "eye_windows", "eye_focus", "eye_grid", "eye_tree", "eye_find", "eye_center", "eye_act", "eye_clipboard_safe", "eye_connect!", "eye_disconnect!"],
+    "desktop" => ["eye_status", "eye_windows", "eye_focus", "eye_capture", "eye_tree", "eye_find", "eye_act"],
+    "screenshot" => ["eye_capture", "eye_grid", "eye_diff", "eye_status"],
     "wayland" => ["eye_status", "eye_capture", "eye_act", "eye_clipboard_safe"],
 )
 

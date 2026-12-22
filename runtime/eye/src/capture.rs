@@ -38,6 +38,8 @@ pub struct CaptureOptions {
     pub mode: String,
     pub out_path: Option<String>,
     pub raw_out_path: Option<String>,
+    pub grid_out_path: Option<String>,
+    pub grid_step: u32,
     pub redacts: Vec<RedactRect>,
 }
 
@@ -46,12 +48,25 @@ pub struct CaptureResult {
     pub ok: bool,
     pub path: String,
     pub raw_path: Option<String>,
+    pub grid_path: String,
     pub width: u32,
     pub height: u32,
     pub bytes: u64,
     pub sha256: String,
     pub backend: String,
     pub redacted_count: usize,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GridResult {
+    pub ok: bool,
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub step: u32,
     pub elapsed_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -169,6 +184,233 @@ pub fn apply_redactions(rgba: &mut [u8], width: u32, height: u32, rects: &[Redac
     applied
 }
 
+/// Tiny built-in 5x7 bitmap font for coordinate digits `0-9` and `,`.
+/// Each row stores 5 columns in the low 5 bits (bit 4 = leftmost pixel).
+fn glyph_5x7(ch: char) -> Option<[u8; 7]> {
+    Some(match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00010, 0b00100],
+        _ => return None,
+    })
+}
+
+#[inline]
+fn blend_pixel(rgba: &mut [u8], stride: usize, width: u32, height: u32, x: u32, y: u32, src: [u8; 3], alpha: u8) {
+    if x >= width || y >= height {
+        return;
+    }
+    let off = y as usize * stride + x as usize * 4;
+    let a = alpha as u32;
+    let inv = 255 - a;
+    rgba[off] = ((src[0] as u32 * a + rgba[off] as u32 * inv + 127) / 255) as u8;
+    rgba[off + 1] = ((src[1] as u32 * a + rgba[off + 1] as u32 * inv + 127) / 255) as u8;
+    rgba[off + 2] = ((src[2] as u32 * a + rgba[off + 2] as u32 * inv + 127) / 255) as u8;
+    rgba[off + 3] = 255;
+}
+
+fn draw_label(rgba: &mut [u8], width: u32, height: u32, x0: u32, y0: u32, text: &str) {
+    if x0 >= width || y0 >= height || text.is_empty() {
+        return;
+    }
+    let stride = width as usize * 4;
+    let glyph_count = text.chars().count() as u32;
+    let pill_w = glyph_count * 6 + 1;
+    let pill_h = 9u32;
+
+    // Dark translucent pill background for high contrast over light or dark windows.
+    let x_end = x0.saturating_add(pill_w).min(width);
+    let y_end = y0.saturating_add(pill_h).min(height);
+    for y in y0..y_end {
+        for x in x0..x_end {
+            blend_pixel(rgba, stride, width, height, x, y, [8, 12, 18], 210);
+        }
+    }
+
+    let mut cx = x0.saturating_add(1);
+    let cy = y0.saturating_add(1);
+    for ch in text.chars() {
+        if let Some(rows) = glyph_5x7(ch) {
+            for (ry, &bits) in rows.iter().enumerate() {
+                for rx in 0..5u32 {
+                    if (bits >> (4 - rx)) & 1 == 1 {
+                        blend_pixel(
+                            rgba,
+                            stride,
+                            width,
+                            height,
+                            cx.saturating_add(rx),
+                            cy.saturating_add(ry as u32),
+                            [80, 245, 255],
+                            255,
+                        );
+                    }
+                }
+            }
+        }
+        cx = cx.saturating_add(6);
+    }
+}
+
+/// Overlay a deterministic coordinate grid with 5x7 bitmap labels onto an RGBA8 buffer.
+/// `step` is clamped to `>= 25`. Safe on empty, tiny, or odd-sized buffers.
+pub fn draw_coordinate_grid(rgba: &mut [u8], width: u32, height: u32, step: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let expected = match (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+    {
+        Some(n) => n,
+        None => return,
+    };
+    if rgba.len() < expected {
+        return;
+    }
+
+    let step = step.max(25);
+    let stride = width as usize * 4;
+    let minor_rgb = [0u8, 220, 255];
+    let minor_alpha = 90u8;
+    let major_rgb = [180u8, 245, 255];
+    let major_alpha = 158u8;
+
+    // Vertical lines at x = 0, step, 2*step, ...
+    let mut x = 0u32;
+    while x < width {
+        let (rgb, alpha) = if x % 500 == 0 {
+            (major_rgb, major_alpha)
+        } else {
+            (minor_rgb, minor_alpha)
+        };
+        for y in 0..height {
+            blend_pixel(rgba, stride, width, height, x, y, rgb, alpha);
+        }
+        x = match x.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+
+    // Horizontal lines at y = 0, step, 2*step, ...
+    let mut y = 0u32;
+    while y < height {
+        let (rgb, alpha) = if y % 500 == 0 {
+            (major_rgb, major_alpha)
+        } else {
+            (minor_rgb, minor_alpha)
+        };
+        for x in 0..width {
+            blend_pixel(rgba, stride, width, height, x, y, rgb, alpha);
+        }
+        y = match y.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+
+    // Top-edge X labels: step, 2*step, ...
+    let mut lx = step;
+    while lx < width {
+        draw_label(rgba, width, height, lx.saturating_add(2), 2, &lx.to_string());
+        lx = match lx.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+
+    // Left-edge Y labels: step, 2*step, ...
+    let mut ly = step;
+    while ly < height {
+        draw_label(rgba, width, height, 2, ly.saturating_add(2), &ly.to_string());
+        ly = match ly.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+
+    // Compact `x,y` markers at major intersections (`step * 2` intervals).
+    if let Some(major) = step.checked_mul(2) {
+        let mut iy = major;
+        while iy < height {
+            let mut ix = major;
+            while ix < width {
+                let text = format!("{ix},{iy}");
+                draw_label(
+                    rgba,
+                    width,
+                    height,
+                    ix.saturating_add(2),
+                    iy.saturating_add(2),
+                    &text,
+                );
+                ix = match ix.checked_add(major) {
+                    Some(next) => next,
+                    None => break,
+                };
+            }
+            iy = match iy.checked_add(major) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    }
+}
+
+/// Standalone PNG -> coordinate-gridded PNG helper.
+pub fn run_grid(in_path: &Path, out_path: &Path, step: u32) -> GridResult {
+    let start = Instant::now();
+    let clamped = step.max(25);
+    let out_str = out_path.to_string_lossy().to_string();
+
+    let (width, height, mut rgba) = match decode_png_to_rgba8(in_path) {
+        Ok(v) => v,
+        Err(e) => {
+            return GridResult {
+                ok: false,
+                path: out_str,
+                width: 0,
+                height: 0,
+                step: clamped,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                error: Some(e),
+            };
+        }
+    };
+
+    draw_coordinate_grid(&mut rgba, width, height, clamped);
+    if let Err(e) = encode_rgba8_to_png_atomic(out_path, width, height, &rgba) {
+        return GridResult {
+            ok: false,
+            path: out_str,
+            width,
+            height,
+            step: clamped,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            error: Some(e),
+        };
+    }
+
+    GridResult {
+        ok: true,
+        path: out_str,
+        width,
+        height,
+        step: clamped,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        error: None,
+    }
+}
+
 /// Atomically write bytes to `path` via a sibling `.tmp` file + rename.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -255,6 +497,7 @@ fn err_result(backend: String, path: String, elapsed_ms: f64, msg: String) -> Ca
         ok: false,
         path,
         raw_path: None,
+        grid_path: String::new(),
         width: 0,
         height: 0,
         bytes: 0,
@@ -396,10 +639,28 @@ pub fn run_capture(opts: &CaptureOptions) -> CaptureResult {
     let bytes = png_bytes.len() as u64;
     let sha256 = sha256_hex(&png_bytes);
 
+    let grid_path = match opts.grid_out_path.as_deref() {
+        Some(grid_str) if !grid_str.is_empty() => {
+            draw_coordinate_grid(&mut rgba, width, height, opts.grid_step);
+            if let Err(e) = encode_rgba8_to_png_atomic(&PathBuf::from(grid_str), width, height, &rgba)
+            {
+                return err_result(
+                    backend,
+                    out_str,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    e,
+                );
+            }
+            grid_str.to_string()
+        }
+        _ => String::new(),
+    };
+
     CaptureResult {
         ok: true,
         path: out_str,
         raw_path: raw_path_out,
+        grid_path,
         width,
         height,
         bytes,

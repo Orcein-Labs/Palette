@@ -6,7 +6,7 @@
 #   Performance:   Pure-Julia zero-alloc RGBA pixel diff over stdlib Mmap
 # ==============================================================================
 
-const _EYE_VALID_ACTION_KINDS = (:click, :double_click, :right_click, :move, :scroll, :type, :hotkey)
+const _EYE_VALID_ACTION_KINDS = (:click, :double_click, :right_click, :move, :scroll, :type, :hotkey, :focus)
 const _EYE_VALID_CAPTURE_MODES = (:fullscreen, :active)
 const _EYE_VALID_CONFIRM_MODES = (:kdialog, :session, :dry_run)
 
@@ -69,7 +69,20 @@ struct EyeCaptureResult
     backend::Symbol
     redacted_count::Int
     elapsed_ms::Float64
+    grid_path::String
 end
+
+EyeCaptureResult(
+    path::String,
+    raw_path::String,
+    width::Int,
+    height::Int,
+    bytes::Int,
+    sha256::String,
+    backend::Symbol,
+    redacted_count::Int,
+    elapsed_ms::Float64,
+) = EyeCaptureResult(path, raw_path, width, height, bytes, sha256, backend, redacted_count, elapsed_ms, "")
 
 function Base.show(io::IO, c::EyeCaptureResult)
     sha_short = ncodeunits(c.sha256) >= 12 ? c.sha256[1:12] : c.sha256
@@ -80,8 +93,9 @@ function Base.show(io::IO, c::EyeCaptureResult)
         ", sha=", sha_short,
         ", backend=", c.backend,
         ", redacted=", c.redacted_count,
-        ", ", round(c.elapsed_ms; digits = 2), "ms)",
     )
+    !isempty(c.grid_path) && print(io, ", grid=", repr(c.grid_path))
+    print(io, ", ", round(c.elapsed_ms; digits = 2), "ms)")
 end
 
 """
@@ -134,6 +148,78 @@ function Base.show(io::IO, t::EyeTreeResult)
         ", apps=", length(t.apps),
         ", nodes=", length(t.nodes),
         ", ", round(t.elapsed_ms; digits = 2), "ms)",
+    )
+end
+
+"""
+    EyeWindow
+
+KWin window descriptor returned inside `EyeWindowsResult` by `eye_windows()`.
+"""
+struct EyeWindow
+    id::String
+    caption::String
+    resource_class::String
+    resource_name::String
+    x::Int
+    y::Int
+    w::Int
+    h::Int
+    active::Bool
+    minimized::Bool
+end
+
+function Base.show(io::IO, win::EyeWindow)
+    print(
+        io,
+        "EyeWindow(", win.id,
+        ", class=", repr(win.resource_class),
+        ", caption=", repr(win.caption),
+        ", rect=(", win.x, ",", win.y, ",", win.w, ",", win.h, ")",
+        ", active=", win.active,
+        ", minimized=", win.minimized,
+        ")",
+    )
+end
+
+"""
+    EyeWindowsResult
+
+KWin window snapshot returned by `eye_windows()`.
+"""
+struct EyeWindowsResult
+    windows::Vector{EyeWindow}
+    elapsed_ms::Float64
+end
+
+function Base.show(io::IO, wr::EyeWindowsResult)
+    print(
+        io,
+        "EyeWindowsResult(windows=", length(wr.windows),
+        ", ", round(wr.elapsed_ms; digits = 2), "ms)",
+    )
+end
+
+"""
+    EyeGridResult
+
+Coordinate-grid overlay output metadata returned by `eye_grid(...)`.
+"""
+struct EyeGridResult
+    path::String
+    width::Int
+    height::Int
+    step::Int
+    elapsed_ms::Float64
+end
+
+function Base.show(io::IO, g::EyeGridResult)
+    print(
+        io,
+        "EyeGridResult(", g.width, "x", g.height,
+        ", step=", g.step,
+        ", path=", repr(g.path),
+        ", ", round(g.elapsed_ms; digits = 2), "ms)",
     )
 end
 
@@ -318,6 +404,26 @@ function _eye_parse_node(raw)::EyeNode
     )
 end
 
+function _eye_parse_window(raw)::EyeWindow
+    raw isa AbstractDict || error("palette-eye expected window object, got $(typeof(raw))")
+    wd = Dict{String, Any}()
+    for (k, v) in pairs(raw)
+        wd[String(k)] = v
+    end
+    return EyeWindow(
+        _eye_str(wd, "id"),
+        _eye_str(wd, "caption"),
+        _eye_str(wd, "resource_class"),
+        _eye_str(wd, "resource_name"),
+        _eye_int(wd, "x"),
+        _eye_int(wd, "y"),
+        _eye_int(wd, "w"),
+        _eye_int(wd, "h"),
+        _eye_bool(wd, "active", false),
+        _eye_bool(wd, "minimized", false),
+    )
+end
+
 # ------------------------------------------------------------------------------
 # Binary Discovery & Persistent NDJSON Session (`palette-eye serve`)
 # ------------------------------------------------------------------------------
@@ -398,6 +504,7 @@ function _eye_invoke_json(
     args::Vector{String};
     stdin_line::String = "",
     use_daemon::Bool = false,
+    daemon_line::String = "",
 )::Dict{String, Any}
     ctx = isempty(args) ? "call" : args[1]
     runner = _EYE_RUNNER[]
@@ -407,11 +514,12 @@ function _eye_invoke_json(
     end
 
     if use_daemon
+        wire_line = isempty(daemon_line) ? stdin_line : daemon_line
         line = lock(_EYE_DAEMON_LOCK) do
             dproc = _EYE_DAEMON_PROC[]
             if dproc !== nothing && process_running(dproc)
                 try
-                    write(dproc, stdin_line)
+                    write(dproc, wire_line)
                     write(dproc, '\n')
                     flush(dproc)
                     resp_line = readline(dproc)
@@ -620,10 +728,32 @@ function eye_clipboard_safe()::EyeClipboardStatus
 end
 
 """
-    eye_capture(; out_path="", raw=true, mode=:fullscreen, redact_rects=NTuple{4,Int}[]) -> EyeCaptureResult
+    eye_windows() -> EyeWindowsResult
+
+List KWin desktop windows via `palette-eye windows` (or `{"op":"windows"}` when
+connected to the persistent daemon).
+"""
+function eye_windows()::EyeWindowsResult
+    t0 = time_ns()
+    daemon_req = JSON.json(Dict{String, Any}("op" => "windows"))
+    d = _eye_invoke_json(String["windows"]; use_daemon = true, daemon_line = daemon_req)
+    raw_windows = get(d, "windows", Any[])
+    raw_windows isa AbstractVector ||
+        error("palette-eye windows expected Array for field 'windows', got $(typeof(raw_windows))")
+    windows = EyeWindow[]
+    sizehint!(windows, length(raw_windows))
+    for item in raw_windows
+        push!(windows, _eye_parse_window(item))
+    end
+    return EyeWindowsResult(windows, _eye_float(d, "elapsed_ms", (time_ns() - t0) / 1.0e6))
+end
+
+"""
+    eye_capture(; out_path="", raw=true, mode=:fullscreen, redact_rects=NTuple{4,Int}[], grid_out="", grid_step=100) -> EyeCaptureResult
 
 Capture the desktop (`:fullscreen` or `:active`) via `palette-eye capture`, applying
 any `(x, y, w, h)` redaction rectangles directly inside the sidecar before PNG encoding.
+When `grid_out` is non-empty, requests a coordinate-grid overlay image at `grid_step` px.
 Caches the returned 64-hex SHA-256 digest in `eye_last_capture_sha256()`.
 """
 function eye_capture(;
@@ -631,26 +761,42 @@ function eye_capture(;
     raw::Bool = true,
     mode::Symbol = :fullscreen,
     redact_rects::AbstractVector{NTuple{4, Int}} = NTuple{4, Int}[],
+    grid_out::AbstractString = "",
+    grid_step::Int = 100,
 )::EyeCaptureResult
     mode in _EYE_VALID_CAPTURE_MODES ||
         throw(ArgumentError("unsupported capture mode: $(repr(mode)) (expected one of $(_EYE_VALID_CAPTURE_MODES))"))
+    grid_step > 0 || throw(ArgumentError("grid_step must be positive, got $grid_step"))
     args = String["capture", "--mode", String(mode)]
+    daemon_req = Dict{String, Any}("op" => "capture", "mode" => String(mode))
     out_s = String(out_path)
     if !isempty(out_s)
         push!(args, "--out", out_s)
+        daemon_req["out_path"] = out_s
     end
     if raw
         raw_out = isempty(out_s) ?
             joinpath(tempdir(), "palette_eye_" * bytes2hex(sha256(string(uuid4())))[1:12] * ".rgba") :
             (splitext(out_s)[1] * ".rgba")
         push!(args, "--raw-out", raw_out)
+        daemon_req["raw_out_path"] = raw_out
     end
+    redact_strs = String[]
     for (rx, ry, rw, rh) in redact_rects
         (rw >= 0 && rh >= 0) ||
             throw(ArgumentError("redact rect width/height must be non-negative, got ($rx,$ry,$rw,$rh)"))
-        push!(args, "--redact", "$rx,$ry,$rw,$rh")
+        rstr = "$rx,$ry,$rw,$rh"
+        push!(args, "--redact", rstr)
+        push!(redact_strs, rstr)
     end
-    d = _eye_invoke_json(args)
+    !isempty(redact_strs) && (daemon_req["redact"] = redact_strs)
+    grid_out_s = String(grid_out)
+    if !isempty(grid_out_s)
+        push!(args, "--grid-out", grid_out_s, "--grid-step", string(grid_step))
+        daemon_req["grid_out_path"] = grid_out_s
+        daemon_req["grid_step"] = grid_step
+    end
+    d = _eye_invoke_json(args; use_daemon = true, daemon_line = JSON.json(daemon_req))
     res = EyeCaptureResult(
         _eye_str(d, "path"),
         _eye_str(d, "raw_path"),
@@ -661,9 +807,52 @@ function eye_capture(;
         _eye_sym(d, "backend"),
         _eye_int(d, "redacted_count", 0),
         _eye_float(d, "elapsed_ms", 0.0),
+        _eye_str(d, "grid_path", ""),
     )
     _eye_is_valid_sha256(res.sha256) && (_EYE_LAST_CAPTURE_SHA[] = res.sha256)
     return res
+end
+
+"""
+    eye_grid(in_path::AbstractString; out_path="", step=100) -> EyeGridResult
+    eye_grid(cap::EyeCaptureResult; out_path="", step=100) -> EyeGridResult
+
+Render a labeled coordinate-grid overlay onto an existing screenshot PNG via
+`palette-eye grid`. Defaults `out_path` to `<stem>_grid.png` alongside `in_path`.
+"""
+function eye_grid(
+    in_path::AbstractString;
+    out_path::AbstractString = "",
+    step::Int = 100,
+)::EyeGridResult
+    in_s = String(in_path)
+    isempty(strip(in_s)) && throw(ArgumentError("in_path must not be empty"))
+    step > 0 || throw(ArgumentError("step must be positive, got $step"))
+    out_s = isempty(out_path) ? (splitext(in_s)[1] * "_grid.png") : String(out_path)
+    t0 = time_ns()
+    args = String["grid", "--in", in_s, "--out", out_s, "--step", string(step)]
+    daemon_req = JSON.json(Dict{String, Any}(
+        "op" => "grid",
+        "in_path" => in_s,
+        "out_path" => out_s,
+        "step" => step,
+    ))
+    d = _eye_invoke_json(args; use_daemon = true, daemon_line = daemon_req)
+    return EyeGridResult(
+        _eye_str(d, "path", out_s),
+        _eye_int(d, "width"),
+        _eye_int(d, "height"),
+        _eye_int(d, "step", step),
+        _eye_float(d, "elapsed_ms", (time_ns() - t0) / 1.0e6),
+    )
+end
+
+function eye_grid(
+    cap::EyeCaptureResult;
+    out_path::AbstractString = "",
+    step::Int = 100,
+)::EyeGridResult
+    return eye_grid(cap.path; out_path = out_path, step = step)
 end
 
 """
@@ -851,5 +1040,33 @@ function eye_act(
         _eye_str(d, "status", "UNKNOWN"),
         _eye_bool(d, "executed", false),
         _eye_float(d, "elapsed_ms", (time_ns() - t0) / 1.0e6),
+    )
+end
+
+"""
+    eye_focus(query::AbstractString; capture_sha256="", reason="", armed=false, confirm=:kdialog, ledger_path="") -> EyeActionReceipt
+
+Focus a KWin window matching `query` by delegating to `eye_act(:focus; ...)`, inheriting
+all fail-closed safety rails (M1 read-only default, Observe-First `capture_sha256`,
+approval mode, and JSONL ledger).
+"""
+function eye_focus(
+    query::AbstractString;
+    capture_sha256::AbstractString = "",
+    reason::AbstractString = "",
+    armed::Bool = false,
+    confirm::Symbol = :kdialog,
+    ledger_path::AbstractString = "",
+)::EyeActionReceipt
+    q_s = String(query)
+    eff_reason = isempty(reason) ? "Focus window matching '$q_s'" : String(reason)
+    return eye_act(
+        :focus;
+        text = q_s,
+        capture_sha256 = capture_sha256,
+        reason = eff_reason,
+        armed = armed,
+        confirm = confirm,
+        ledger_path = ledger_path,
     )
 end

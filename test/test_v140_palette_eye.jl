@@ -169,6 +169,8 @@ end
                         "preserved_reason" => "non-text clipboard payload",
                     ))
                 elseif cmd == "capture"
+                    grid_idx = findfirst(==("--grid-out"), args)
+                    grid_path = (grid_idx !== nothing && grid_idx < length(args)) ? args[grid_idx + 1] : ""
                     return JSON.json(Dict{String, Any}(
                         "ok" => true,
                         "path" => "/tmp/cap.png",
@@ -180,6 +182,51 @@ end
                         "backend" => "spectacle",
                         "redacted_count" => 1,
                         "elapsed_ms" => 41.2,
+                        "grid_path" => grid_path,
+                    ))
+                elseif cmd == "windows"
+                    return JSON.json(Dict{String, Any}(
+                        "ok" => true,
+                        "windows" => [
+                            Dict{String, Any}(
+                                "id" => "{win-001}",
+                                "caption" => "Palette Terminal",
+                                "resource_class" => "org.kde.konsole",
+                                "resource_name" => "konsole",
+                                "x" => 100,
+                                "y" => 80,
+                                "w" => 1200,
+                                "h" => 720,
+                                "active" => true,
+                                "minimized" => false,
+                            ),
+                            Dict{String, Any}(
+                                "id" => "{win-002}",
+                                "caption" => "Firefox",
+                                "resource_class" => "firefox",
+                                "resource_name" => "Navigator",
+                                "x" => 0,
+                                "y" => 0,
+                                "w" => 1920,
+                                "h" => 1080,
+                                "active" => false,
+                                "minimized" => true,
+                            ),
+                        ],
+                        "elapsed_ms" => 4.2,
+                    ))
+                elseif cmd == "grid"
+                    out_idx = findfirst(==("--out"), args)
+                    step_idx = findfirst(==("--step"), args)
+                    out_val = (out_idx !== nothing && out_idx < length(args)) ? args[out_idx + 1] : ""
+                    step_val = (step_idx !== nothing && step_idx < length(args)) ? parse(Int, args[step_idx + 1]) : 100
+                    return JSON.json(Dict{String, Any}(
+                        "ok" => true,
+                        "path" => out_val,
+                        "width" => 1920,
+                        "height" => 1080,
+                        "step" => step_val,
+                        "elapsed_ms" => 18.5,
                     ))
                 elseif cmd == "tree"
                     return JSON.json(Dict{String, Any}(
@@ -277,9 +324,78 @@ end
                 cap = Api.eye_capture(; out_path = "/tmp/cap.png", raw = true, mode = :fullscreen, redact_rects = [(1, 2, 3, 4)])
                 @test cap.sha256 == valid_sha
                 @test cap.redacted_count == 1
+                @test cap.grid_path == ""
                 @test Api.eye_last_capture_sha256() == valid_sha
                 @test "--redact" in seen_args[end]
                 @test "1,2,3,4" in seen_args[end]
+                @test !("--grid-out" in seen_args[end])
+
+                cap_grid = Api.eye_capture(; out_path = "/tmp/cap.png", raw = false, grid_out = "/tmp/cap_g.png", grid_step = 150)
+                @test cap_grid.grid_path == "/tmp/cap_g.png"
+                @test "--grid-out" in seen_args[end]
+                @test "/tmp/cap_g.png" in seen_args[end]
+                @test "--grid-step" in seen_args[end]
+                @test "150" in seen_args[end]
+                @test_throws ArgumentError Api.eye_capture(; grid_step = 0)
+
+                # eye_grid (String and EyeCaptureResult methods)
+                gr_default = Api.eye_grid("/tmp/cap.png")
+                @test gr_default isa EyeGridResult
+                @test gr_default.path == "/tmp/cap_grid.png"
+                @test gr_default.width == 1920 && gr_default.height == 1080
+                @test gr_default.step == 100
+                @test seen_args[end] == ["grid", "--in", "/tmp/cap.png", "--out", "/tmp/cap_grid.png", "--step", "100"]
+
+                gr_cap = Api.eye_grid(cap; out_path = "/tmp/custom_grid.png", step = 200)
+                @test gr_cap.path == "/tmp/custom_grid.png"
+                @test gr_cap.step == 200
+                @test seen_args[end] == ["grid", "--in", "/tmp/cap.png", "--out", "/tmp/custom_grid.png", "--step", "200"]
+                @test_throws ArgumentError Api.eye_grid(""; out_path = "/tmp/x.png")
+                @test_throws ArgumentError Api.eye_grid("/tmp/cap.png"; step = 0)
+
+                # eye_windows round-trip
+                wins = Api.eye_windows()
+                @test wins isa EyeWindowsResult
+                @test length(wins.windows) == 2
+                @test wins.windows[1] isa EyeWindow
+                @test wins.windows[1].id == "{win-001}"
+                @test wins.windows[1].caption == "Palette Terminal"
+                @test wins.windows[1].resource_class == "org.kde.konsole"
+                @test wins.windows[1].resource_name == "konsole"
+                @test (wins.windows[1].x, wins.windows[1].y, wins.windows[1].w, wins.windows[1].h) == (100, 80, 1200, 720)
+                @test wins.windows[1].active
+                @test !wins.windows[1].minimized
+                @test !wins.windows[2].active
+                @test wins.windows[2].minimized
+                @test seen_args[end] == ["windows"]
+
+                # eye_focus inherits all fail-closed safety rails
+                prev_calls = sidecar_calls[]
+                rf_ro = Api.eye_focus("Firefox"; capture_sha256 = valid_sha, armed = false, confirm = :kdialog)
+                @test !rf_ro.ok
+                @test rf_ro.status == "DENIED_READ_ONLY"
+                @test rf_ro.kind === :focus
+                @test !rf_ro.executed
+                @test sidecar_calls[] == prev_calls
+
+                rf_nosha = Api.eye_focus("Firefox"; capture_sha256 = "", confirm = :dry_run)
+                @test !rf_nosha.ok
+                @test rf_nosha.status == "DENIED_NO_OBSERVATION"
+                @test rf_nosha.kind === :focus
+                @test !rf_nosha.executed
+                @test sidecar_calls[] == prev_calls
+
+                rf_dry = Api.eye_focus("Firefox"; capture_sha256 = valid_sha, confirm = :dry_run)
+                @test rf_dry.ok
+                @test rf_dry.status == "DRY_RUN"
+                @test rf_dry.kind === :focus
+                @test !rf_dry.executed
+                @test sidecar_calls[] == prev_calls + 1
+                focus_req = JSON.parse(seen_stdin[end])
+                @test focus_req["kind"] == "focus"
+                @test focus_req["text"] == "Firefox"
+                @test focus_req["reason"] == "Focus window matching 'Firefox'"
+                @test focus_req["confirm_mode"] == "dry_run"
 
                 # Even after caching last SHA, missing capture_sha256 on eye_act stays fail-closed!
                 prev_calls = sidecar_calls[]
@@ -293,12 +409,15 @@ end
                 @test tr.nodes[1].name == "Render"
                 @test !tr.nodes[1].sensitive
 
-                # Concise single-line Base.show for all 7 structs
+                # Concise single-line Base.show for all 10 structs
                 shows = String[
                     sprint(show, st),
                     sprint(show, cap),
                     sprint(show, tr.nodes[1]),
                     sprint(show, tr),
+                    sprint(show, wins.windows[1]),
+                    sprint(show, wins),
+                    sprint(show, gr_default),
                     sprint(show, EyeDiffResult(1500, 2_073_600, 0.0723, (100, 200, 50, 30), 2.1)),
                     sprint(show, clip),
                     sprint(show, r_dry),
@@ -308,9 +427,13 @@ end
                 @test occursin("EyeCaptureResult(", shows[2])
                 @test occursin("EyeNode(", shows[3])
                 @test occursin("EyeTreeResult(", shows[4])
-                @test occursin("EyeDiffResult(", shows[5])
-                @test occursin("EyeClipboardStatus(", shows[6])
-                @test occursin("EyeActionReceipt(", shows[7])
+                @test occursin("EyeWindow(", shows[5])
+                @test occursin("EyeWindowsResult(", shows[6])
+                @test occursin("EyeGridResult(", shows[7])
+                @test occursin("EyeDiffResult(", shows[8])
+                @test occursin("EyeClipboardStatus(", shows[9])
+                @test occursin("EyeActionReceipt(", shows[10])
+                @test occursin("grid=", sprint(show, cap_grid))
             end
         end
     end
@@ -323,6 +446,12 @@ end
         card_all = Api.lab("eye"; limit = 20)
         @test occursin("eye_status", card_all)
         @test occursin("eye_tree", card_all)
+        @test occursin("eye_windows", card_all)
+        @test occursin("eye_focus", card_all)
+        @test occursin("eye_grid", card_all)
         @test occursin("eye_find", Api.lab(:eye_find))
+        @test occursin("eye_windows", Api.lab(:eye_windows))
+        @test occursin("eye_focus", Api.lab(:eye_focus))
+        @test occursin("eye_grid", Api.lab(:eye_grid))
     end
 end

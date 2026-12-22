@@ -2,19 +2,22 @@ mod act;
 mod capture;
 mod clipboard;
 mod keysym;
+mod kwin;
 mod portal;
 mod status;
 mod tree;
 
 use act::{execute_act, ActRequest};
-use capture::{run_capture, CaptureOptions, RedactRect};
+use capture::{run_capture, run_grid, CaptureOptions, RedactRect};
 use clipboard::check_clipboard_safe;
+use kwin::list_windows;
 use portal::PortalSession;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
 use std::env;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use status::collect_status;
 use tree::walk_tree;
 
@@ -49,6 +52,8 @@ fn cmd_capture(args: &[String]) -> i32 {
         mode: "fullscreen".to_string(),
         out_path: None,
         raw_out_path: None,
+        grid_out_path: None,
+        grid_step: 100,
         redacts: Vec::new(),
     };
 
@@ -76,6 +81,26 @@ fn cmd_capture(args: &[String]) -> i32 {
                     return 2;
                 }
             },
+            "--grid-out" => match next_arg(args, &mut i, "--grid-out") {
+                Ok(v) => opts.grid_out_path = Some(v.to_string()),
+                Err(e) => {
+                    emit_err(&e);
+                    return 2;
+                }
+            },
+            "--grid-step" => match next_arg(args, &mut i, "--grid-step") {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => opts.grid_step = n,
+                    Err(_) => {
+                        emit_err("invalid --grid-step");
+                        return 2;
+                    }
+                },
+                Err(e) => {
+                    emit_err(&e);
+                    return 2;
+                }
+            },
             "--redact" => match next_arg(args, &mut i, "--redact") {
                 Ok(v) => match RedactRect::parse(v) {
                     Ok(r) => opts.redacts.push(r),
@@ -98,6 +123,64 @@ fn cmd_capture(args: &[String]) -> i32 {
     }
 
     let res = run_capture(&opts);
+    let ok = res.ok;
+    emit_json(&res);
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_grid(args: &[String]) -> i32 {
+    let mut in_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut step: u32 = 100;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--in" => match next_arg(args, &mut i, "--in") {
+                Ok(v) => in_path = Some(v.to_string()),
+                Err(e) => {
+                    emit_err(&e);
+                    return 2;
+                }
+            },
+            "--out" => match next_arg(args, &mut i, "--out") {
+                Ok(v) => out_path = Some(v.to_string()),
+                Err(e) => {
+                    emit_err(&e);
+                    return 2;
+                }
+            },
+            "--step" => match next_arg(args, &mut i, "--step") {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => step = n,
+                    Err(_) => {
+                        emit_err("invalid --step");
+                        return 2;
+                    }
+                },
+                Err(e) => {
+                    emit_err(&e);
+                    return 2;
+                }
+            },
+            other => {
+                emit_err(&format!("unknown flag for grid: {other}"));
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(inp), Some(outp)) = (in_path, out_path) else {
+        emit_err("grid requires --in <in.png> and --out <out.png>");
+        return 2;
+    };
+
+    let res = run_grid(Path::new(&inp), Path::new(&outp), step);
     let ok = res.ok;
     emit_json(&res);
     if ok {
@@ -336,10 +419,18 @@ struct ServeEnvelope {
     op: String,
     #[serde(default)]
     mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "in")]
+    in_path: Option<String>,
+    #[serde(default, alias = "out")]
     out_path: Option<String>,
     #[serde(default)]
     raw_out_path: Option<String>,
+    #[serde(default)]
+    grid_out_path: Option<String>,
+    #[serde(default = "default_grid_step")]
+    grid_step: u32,
+    #[serde(default = "default_grid_step")]
+    step: u32,
     #[serde(default)]
     redact: Vec<String>,
     #[serde(default)]
@@ -350,6 +441,10 @@ struct ServeEnvelope {
     max_nodes: usize,
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
+}
+
+fn default_grid_step() -> u32 {
+    100
 }
 
 fn default_max_depth() -> usize {
@@ -392,6 +487,23 @@ fn handle_serve_line(
             .unwrap_or_else(|_| json!({ "ok": false })),
             false,
         ),
+        "windows" => (
+            serde_json::to_value(list_windows()).unwrap_or_else(|_| json!({ "ok": false })),
+            false,
+        ),
+        "grid" => {
+            let (Some(in_p), Some(out_p)) = (env_req.in_path, env_req.out_path) else {
+                return (
+                    json!({ "ok": false, "error": "grid requires in_path and out_path" }),
+                    false,
+                );
+            };
+            let res = run_grid(Path::new(&in_p), Path::new(&out_p), env_req.step);
+            (
+                serde_json::to_value(res).unwrap_or_else(|_| json!({ "ok": false })),
+                false,
+            )
+        }
         "capture" => {
             let mut redacts = Vec::new();
             for s in &env_req.redact {
@@ -404,6 +516,8 @@ fn handle_serve_line(
                 mode: env_req.mode.unwrap_or_else(|| "fullscreen".to_string()),
                 out_path: env_req.out_path,
                 raw_out_path: env_req.raw_out_path,
+                grid_out_path: env_req.grid_out_path,
+                grid_step: env_req.grid_step,
                 redacts,
             };
             (
@@ -498,7 +612,7 @@ fn cmd_serve(args: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
-        emit_err("usage: palette-eye <status|capture|tree|clipboard-safe|act|serve> [args...]");
+        emit_err("usage: palette-eye <status|capture|grid|windows|tree|clipboard-safe|act|serve> [args...]");
         std::process::exit(2);
     };
 
@@ -508,6 +622,13 @@ fn main() {
             0
         }
         "capture" => cmd_capture(&args[1..]),
+        "grid" => cmd_grid(&args[1..]),
+        "windows" => {
+            let res = list_windows();
+            let ok = res.ok;
+            emit_json(&res);
+            if ok { 0 } else { 1 }
+        }
         "tree" => cmd_tree(&args[1..]),
         "clipboard-safe" => {
             emit_json(&check_clipboard_safe());
@@ -827,5 +948,168 @@ mod tests {
     fn test_format_unix_utc() {
         assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_utc(1_797_899_400), "2026-12-22T00:30:00Z");
+    }
+
+    #[test]
+    fn test_draw_coordinate_grid_and_edge_dims() {
+        use capture::draw_coordinate_grid;
+
+        // Blank 400x300 RGBA buffer (mid-dark solid fill so lines and pills contrast).
+        let w = 400u32;
+        let h = 300u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[40, 40, 40, 255]);
+        }
+        let orig = rgba.clone();
+        draw_coordinate_grid(&mut rgba, w, h, 100);
+        assert_ne!(rgba, orig, "grid overlay should modify pixels");
+
+        // Determinism: identical inputs produce byte-identical outputs.
+        let mut rgba2 = orig.clone();
+        draw_coordinate_grid(&mut rgba2, w, h, 100);
+        assert_eq!(rgba, rgba2, "grid overlay must be deterministic");
+
+        // Grid line at x=100, y=50 should be brighter in green/blue than baseline.
+        let line_off = (50 * w as usize + 100) * 4;
+        assert!(rgba[line_off + 2] > 40, "expected cyan blue channel bump on grid line");
+
+        // Interior pixel well away from lines and labels (e.g. 55, 55) remains untouched.
+        let inner_off = (55 * w as usize + 55) * 4;
+        assert_eq!(&rgba[inner_off..inner_off + 4], &[40, 40, 40, 255]);
+
+        // Major intersection label at (200, 200) -> pill starts at (202, 202), should alter pixels.
+        let label_off = (204 * w as usize + 206) * 4;
+        assert_ne!(&rgba[label_off..label_off + 4], &[40, 40, 40, 255]);
+
+        // Standalone run_grid round-trip + step clamping (< 25 clamps to 25).
+        let dir = temp_dir("grid");
+        let in_png = dir.join("in.png");
+        let out_png = dir.join("out.png");
+        encode_rgba8_to_png_atomic(&in_png, w, h, &orig).unwrap();
+        let res = run_grid(&in_png, &out_png, 5);
+        assert!(res.ok);
+        assert_eq!(res.step, 25);
+        assert_eq!((res.width, res.height), (w, h));
+        let (dw, dh, decoded) = decode_png_to_rgba8(&out_png).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_ne!(decoded, orig);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Zero, 1x1, odd, and undersized buffers must not panic.
+        let mut empty = Vec::new();
+        draw_coordinate_grid(&mut empty, 0, 0, 100);
+        let mut one_px = vec![20u8, 20, 20, 255];
+        draw_coordinate_grid(&mut one_px, 1, 1, 10);
+        let mut odd = vec![100u8; 7 * 13 * 4];
+        draw_coordinate_grid(&mut odd, 7, 13, 0);
+        let mut short_buf = vec![0u8; 10];
+        draw_coordinate_grid(&mut short_buf, 10, 10, 50);
+    }
+
+    #[test]
+    fn test_kwin_window_selection_ranking() {
+        use kwin::{select_best_window, KWinWindow};
+
+        let mk = |id: &str, class: &str, name: &str, cap: &str, active: bool, minimized: bool| {
+            KWinWindow {
+                id: id.to_string(),
+                caption: cap.to_string(),
+                resource_class: class.to_string(),
+                resource_name: name.to_string(),
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+                active,
+                minimized,
+            }
+        };
+
+        let wins = vec![
+            mk("1", "firefox", "Navigator", "Konsole Docs - Firefox", false, false),
+            mk("2", "konsole", "konsole", "zsh", false, true),
+            mk("3", "konsole", "konsole", "build", false, false),
+            mk("4", "google-chrome", "chrome", "Tab 1", false, true),
+            mk("5", "google-chrome", "chrome", "Tab 2", false, false),
+            mk("6", "kate", "kate", "chrome notes.md", true, false),
+        ];
+
+        // Non-minimized exact class match beats minimized exact class & substring caption match.
+        assert_eq!(select_best_window(&wins, "KONSOLE").map(|w| w.id.as_str()), Some("3"));
+        // Exact resource_name match beats substring match even if minimized vs caption.
+        assert_eq!(select_best_window(&wins, "chrome").map(|w| w.id.as_str()), Some("5"));
+        // Substring caption match works when nothing else matches.
+        assert_eq!(select_best_window(&wins, "docs").map(|w| w.id.as_str()), Some("1"));
+        // Exact ID match is highest priority.
+        assert_eq!(select_best_window(&wins, "2").map(|w| w.id.as_str()), Some("2"));
+        // Empty / unmatched returns None.
+        assert_eq!(select_best_window(&wins, "   "), None);
+        assert_eq!(select_best_window(&wins, "blender"), None);
+    }
+
+    #[test]
+    fn test_focus_policy_and_serve_dry_run() {
+        let mut portal: Option<PortalSession> = None;
+
+        // Observe-First enforced on focus.
+        let req_bad_sha = ActRequest {
+            kind: "focus".to_string(),
+            x: 0,
+            y: 0,
+            dx: 0,
+            dy: 0,
+            text: "konsole".to_string(),
+            keys: Vec::new(),
+            capture_sha256: "nope".to_string(),
+            reason: "focus terminal".to_string(),
+            armed: true,
+            confirm_mode: "dry_run".to_string(),
+            ledger_path: None,
+        };
+        match evaluate_act_policy(&req_bad_sha, true, Some("dry_run")) {
+            PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_NO_OBSERVATION"),
+            other => panic!("expected DENIED_NO_OBSERVATION, got {other:?}"),
+        }
+
+        // M1 Read-Only enforced on focus when not dry_run.
+        let mut req = req_bad_sha;
+        req.capture_sha256 = dummy_sha();
+        req.confirm_mode = "kdialog".to_string();
+        req.armed = false;
+        match evaluate_act_policy(&req, true, None) {
+            PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_READ_ONLY"),
+            other => panic!("expected DENIED_READ_ONLY, got {other:?}"),
+        }
+        req.armed = true;
+        match evaluate_act_policy(&req, false, None) {
+            PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_READ_ONLY"),
+            other => panic!("expected DENIED_READ_ONLY when env off, got {other:?}"),
+        }
+
+        // Approval prompt wording check.
+        let prompt = act::format_approval_prompt(&req);
+        assert!(
+            prompt.contains("Focus window matching 'konsole'"),
+            "unexpected prompt: {prompt}"
+        );
+
+        // serve NDJSON dry_run succeeds without invoking KWin or kdialog.
+        let msg = json!({
+            "op": "act",
+            "kind": "focus",
+            "text": "konsole",
+            "capture_sha256": dummy_sha(),
+            "reason": "bring terminal forward",
+            "armed": true,
+            "confirm_mode": "session",
+        })
+        .to_string();
+        let (resp, quit) = handle_serve_line(&msg, &mut portal, Some("dry_run"));
+        assert!(!quit);
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["kind"], "focus");
+        assert_eq!(resp["status"], "DRY_RUN");
+        assert_eq!(resp["executed"], false);
     }
 }

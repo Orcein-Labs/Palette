@@ -1440,6 +1440,7 @@ end
     scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report,
     digest_test_output, digest_stacktrace, digest_lean_errors, compact_turn_costs,
     eye_status, eye_clipboard_safe, eye_capture, eye_tree, eye_find, eye_center,
+    eye_windows, eye_focus, eye_grid,
     eye_diff, eye_act, eye_connect!, eye_disconnect!, eye_last_capture_sha256,
 )
 
@@ -5344,8 +5345,8 @@ export export_state, revive_verified, sandbox_env, preflight, sys_pulse, mem_gua
 export CertPinSite, CertScanResult, CertMutantOutcome, CertPerturbResult, CertReportVerifyResult
 export scan_certifier, perturb_certifier!, render_certified_report, verify_certified_report
 export digest_test_output, digest_stacktrace, digest_lean_errors, compact_turn_costs
-export EyeStatus, EyeCaptureResult, EyeNode, EyeTreeResult, EyeDiffResult, EyeClipboardStatus, EyeActionReceipt
-export eye_status, eye_clipboard_safe, eye_capture, eye_tree, eye_find, eye_center, eye_diff, eye_act, eye_connect!, eye_disconnect!, eye_last_capture_sha256
+export EyeStatus, EyeCaptureResult, EyeNode, EyeTreeResult, EyeWindow, EyeWindowsResult, EyeGridResult, EyeDiffResult, EyeClipboardStatus, EyeActionReceipt
+export eye_status, eye_clipboard_safe, eye_capture, eye_tree, eye_find, eye_center, eye_windows, eye_focus, eye_grid, eye_diff, eye_act, eye_connect!, eye_disconnect!, eye_last_capture_sha256
 import .Pharos: lean_codegraph, lean_cone, lean_decompile, lean_twins, lean_hubs, lean_trust_audit,
                 lean_preflight, lean_seam_audit, lean_extract_cone, lean_verify_axioms_log,
                 LeanPreflightFinding, LeanPreflightResult, LeanSeamViolation, LeanSeamAuditResult,

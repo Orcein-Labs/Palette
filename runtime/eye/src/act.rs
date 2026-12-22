@@ -19,6 +19,7 @@ const VALID_KINDS: &[&str] = &[
     "scroll",
     "type",
     "hotkey",
+    "focus",
 ];
 
 fn default_confirm_mode() -> String {
@@ -138,7 +139,7 @@ pub fn append_ledger(path_str: &str, resp: &ActResponse) -> Result<(), String> {
     file.flush().map_err(|e| format!("ledger flush failed: {e}"))
 }
 
-fn format_approval_prompt(req: &ActRequest) -> String {
+pub(crate) fn format_approval_prompt(req: &ActRequest) -> String {
     let detail = match req.kind.as_str() {
         "click" | "double_click" | "right_click" | "move" => {
             format!("Action: {} at ({}, {})", req.kind, req.x, req.y)
@@ -146,6 +147,7 @@ fn format_approval_prompt(req: &ActRequest) -> String {
         "scroll" => format!("Action: scroll dx={} dy={}", req.dx, req.dy),
         "type" => format!("Action: type \"{}\"", req.text),
         "hotkey" => format!("Action: hotkey {}", req.keys.join("+")),
+        "focus" => format!("Focus window matching '{}'", req.text),
         other => format!("Action: {other}"),
     };
     let reason = if req.reason.is_empty() {
@@ -233,6 +235,17 @@ pub enum PolicyDecision {
     Deny { status: &'static str, error: String },
 }
 
+/// Single source of truth for effective confirmation mode.
+/// Server-level forced modes (`dry_run`, `kdialog`) cannot be weakened by a client request.
+pub fn resolve_confirm_mode<'a>(req_mode: &'a str, forced_confirm_mode: Option<&'a str>) -> &'a str {
+    match forced_confirm_mode {
+        Some("dry_run") => "dry_run",
+        Some("kdialog") if req_mode != "dry_run" => "kdialog",
+        Some(m) if req_mode.is_empty() => m,
+        _ => req_mode,
+    }
+}
+
 /// Pure policy evaluation (zero side effects) for deterministic unit testing.
 pub fn evaluate_act_policy(
     req: &ActRequest,
@@ -246,13 +259,7 @@ pub fn evaluate_act_policy(
         };
     }
 
-    // A server-level forced mode cannot be weakened by a client request.
-    let effective_mode = match forced_confirm_mode {
-        Some("dry_run") => "dry_run",
-        Some("kdialog") if req.confirm_mode != "dry_run" => "kdialog",
-        Some(m) if req.confirm_mode.is_empty() => m,
-        _ => req.confirm_mode.as_str(),
-    };
+    let effective_mode = resolve_confirm_mode(&req.confirm_mode, forced_confirm_mode);
 
     // Invariant 2: Observe-First (applies even in dry_run).
     if !is_valid_sha256_hex(&req.capture_sha256) {
@@ -336,11 +343,7 @@ pub fn execute_act(
     let id = make_receipt_id(&ts_utc, req);
     let env_armed = std::env::var("PALETTE_EYE_WRITES").ok().as_deref() == Some("1");
 
-    let effective_mode = match forced_confirm_mode {
-        Some("dry_run") => "dry_run",
-        Some(m) if req.confirm_mode.is_empty() => m,
-        _ => req.confirm_mode.as_str(),
-    };
+    let effective_mode = resolve_confirm_mode(&req.confirm_mode, forced_confirm_mode);
 
     let mut resp = match evaluate_act_policy(req, env_armed, forced_confirm_mode) {
         PolicyDecision::Deny { status, error } => build_response(
@@ -376,6 +379,29 @@ pub fn execute_act(
                     start.elapsed().as_secs_f64() * 1000.0,
                     Some("user denied or no dialog backend available".to_string()),
                 )
+            } else if req.kind == "focus" {
+                match crate::kwin::focus_window(&req.text) {
+                    Ok(_) => build_response(
+                        req,
+                        ts_utc,
+                        id,
+                        true,
+                        "EXECUTED",
+                        true,
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        None,
+                    ),
+                    Err(e) => build_response(
+                        req,
+                        ts_utc,
+                        id,
+                        false,
+                        "ERROR_EXECUTION",
+                        false,
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        Some(e),
+                    ),
+                }
             } else {
                 // Invariant 5: Lazy persistent RemoteDesktop + ScreenCast session.
                 let res = (|| -> Result<(), String> {
