@@ -868,6 +868,10 @@ const _LAB_CURATED_BUCKETS = Dict{Symbol, Symbol}(
     :serve_unix_socket => :lab, :stop! => :lab, :private_lab_root => :lab,
     :check_private_isolation => :lab, :configure_private_lab! => :lab,
     :request_capability => :lab, :host_request => :lab, :runtime => :lab, :rlm => :lab,
+    :eye_status => :lab, :eye_clipboard_safe => :lab, :eye_capture => :lab,
+    :eye_tree => :lab, :eye_find => :lab, :eye_center => :lab, :eye_diff => :lab,
+    :eye_act => :lab, :eye_connect! => :lab, :eye_disconnect! => :lab,
+    :eye_last_capture_sha256 => :lab,
 )
 
 const _LAB_DOC_ALIASES = Dict{Symbol, Symbol}(
@@ -1205,6 +1209,50 @@ const _LAB_RECIPES = Dict{Symbol, Tuple{String, String}}(
         "Api.find_files(root, r\"\\.jl\$\"; max=50, timeout_s=30.0)",
         "Bounded, symlink-safe file path search over arbitrary directory trees with hit and timeout caps.",
     ),
+    :eye_status => (
+        "Api.eye_status()",
+        "Inspect desktop session, capture/portal/AT-SPI2/dialog/clipboard backends, and M1 read-only safety mode.",
+    ),
+    :eye_clipboard_safe => (
+        "Api.eye_clipboard_safe()",
+        "Fail-closed clipboard MIME check before any text injection.",
+    ),
+    :eye_capture => (
+        "cap = Api.eye_capture(; raw=true, mode=:fullscreen, redact_rects=NTuple{4,Int}[])",
+        "Capture PNG + raw RGBA screenshot with optional redaction rects and cached SHA-256 digest.",
+    ),
+    :eye_tree => (
+        "t = Api.eye_tree(; app=\"\", max_depth=3, max_nodes=256)",
+        "Snapshot AT-SPI2 accessibility tree apps and widget screen extents.",
+    ),
+    :eye_find => (
+        "Api.eye_find(\"Submit\"; role=\"button\", include_sensitive=false, tree=t)",
+        "Deterministic exact > prefix > substring widget search; excludes sensitive password fields by default.",
+    ),
+    :eye_center => (
+        "x, y = Api.eye_center(node)",
+        "Compute screen center (x + w ÷ 2, y + h ÷ 2) for an EyeNode.",
+    ),
+    :eye_diff => (
+        "Api.eye_diff(cap1, cap2; threshold=8)",
+        "Zero-alloc pure-Julia RGBA pixel diff over mmap-backed captures returning changed_pixels and 0-indexed bbox.",
+    ),
+    :eye_act => (
+        "Api.eye_act(:click; x=100, y=200, capture_sha256=cap.sha256, reason=\"...\", confirm=:dry_run)",
+        "Fail-closed input dispatch: requires armed=true + PALETTE_EYE_WRITES=1 (unless :dry_run) and 64-hex capture_sha256.",
+    ),
+    :eye_connect! => (
+        "Api.eye_connect!(; armed=false, confirm=:dry_run, ledger_path=\"\")",
+        "Start persistent palette-eye serve NDJSON daemon for sub-5ms sequential eye_act calls.",
+    ),
+    :eye_disconnect! => (
+        "Api.eye_disconnect!()",
+        "Stop persistent palette-eye serve NDJSON daemon cleanly.",
+    ),
+    :eye_last_capture_sha256 => (
+        "Api.eye_last_capture_sha256()",
+        "Return SHA-256 digest cached by the most recent eye_capture call.",
+    ),
 )
 
 const _LAB_SYNONYMS = Dict{String, Vector{String}}(
@@ -1268,6 +1316,10 @@ const _LAB_SYNONYMS = Dict{String, Vector{String}}(
     "shell" => ["bash", "sh_quote", "sh_timeout", "host_command", "stress"],
     "discover" => ["lab", "help", "tools", "version", "worldinfo"],
     "help" => ["lab", "help", "version"],
+    "eye" => ["eye_status", "eye_capture", "eye_diff", "eye_tree", "eye_find", "eye_center", "eye_act", "eye_clipboard_safe", "eye_connect!", "eye_disconnect!"],
+    "desktop" => ["eye_status", "eye_capture", "eye_tree", "eye_find", "eye_act"],
+    "screenshot" => ["eye_capture", "eye_diff", "eye_status"],
+    "wayland" => ["eye_status", "eye_capture", "eye_act", "eye_clipboard_safe"],
 )
 
 const _LAB_INDEX_CACHE = Ref{Tuple{UInt, Int, String, Vector{LabEntry}}}((UInt(0), -1, "", LabEntry[]))
