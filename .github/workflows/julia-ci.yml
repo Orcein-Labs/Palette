@@ -222,6 +222,8 @@ jobs:
         cargo build --manifest-path runtime/host/Cargo.toml --release --locked
     - name: Check the host's unit tests and its setup and service commands
       run: cargo test --manifest-path runtime/host/Cargo.toml --locked
+    - name: Check the optional Ultravisor sidecar unit tests
+      run: cargo test --manifest-path runtime/eye/Cargo.toml --locked
     - name: Check optional Gesso installer and extension loading
       run: julia --project=. runtime/integrations/gesso/test_gesso.jl
     - name: Prepare the sandbox depot before bounded MCP interactions

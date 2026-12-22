@@ -502,7 +502,7 @@ function eye_connect!(;
             return true
         end
         bin = _eye_bin_path()
-        isempty(bin) && error("palette-eye binary not found; set PALETTE_EYE_BIN or build runtime/eye/target/release/palette-eye")
+        (isempty(bin) || !isfile(bin)) && error("palette-eye binary not found; set PALETTE_EYE_BIN or build runtime/eye/target/release/palette-eye")
         argv = String[bin, "serve", "--confirm-mode", String(confirm)]
         armed && push!(argv, "--armed")
         cmd = Cmd(argv)
@@ -554,7 +554,7 @@ function _eye_invoke_json(
     end
 
     bin = _eye_bin_path()
-    isempty(bin) && error("palette-eye binary not found; set PALETTE_EYE_BIN or build runtime/eye/target/release/palette-eye")
+    (isempty(bin) || !isfile(bin)) && error("palette-eye binary not found; set PALETTE_EYE_BIN or build runtime/eye/target/release/palette-eye")
     cmd = ignorestatus(Cmd(vcat(String[bin], args)))
     out_buf = IOBuffer()
     err_buf = IOBuffer()
