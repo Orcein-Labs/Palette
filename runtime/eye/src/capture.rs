@@ -1,6 +1,7 @@
 //! Screen capture, pure-Rust PNG decoding, in-place secret redaction,
 //! optional atomic raw RGBA8 output, and SHA-256 receipt generation.
 
+use crate::policy::{chmod_0600, confine_output_path, create_private_file_excl, ensure_private_subdir};
 use crate::status::{detect_capture_backend, detect_session};
 use png::{BitDepth, ColorType, Decoder, Encoder, Transformations};
 use serde::Serialize;
@@ -370,7 +371,23 @@ pub fn draw_coordinate_grid(rgba: &mut [u8], width: u32, height: u32, step: u32)
 pub fn run_grid(in_path: &Path, out_path: &Path, step: u32) -> GridResult {
     let start = Instant::now();
     let clamped = step.max(25);
-    let out_str = out_path.to_string_lossy().to_string();
+    let raw_out_str = out_path.to_string_lossy().to_string();
+
+    let confined_out = match confine_output_path(&raw_out_str) {
+        Ok(p) => p,
+        Err(e) => {
+            return GridResult {
+                ok: false,
+                path: raw_out_str,
+                width: 0,
+                height: 0,
+                step: clamped,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                error: Some(e),
+            };
+        }
+    };
+    let out_str = confined_out.to_string_lossy().to_string();
 
     let (width, height, mut rgba) = match decode_png_to_rgba8(in_path) {
         Ok(v) => v,
@@ -388,7 +405,7 @@ pub fn run_grid(in_path: &Path, out_path: &Path, step: u32) -> GridResult {
     };
 
     draw_coordinate_grid(&mut rgba, width, height, clamped);
-    if let Err(e) = encode_rgba8_to_png_atomic(out_path, width, height, &rgba) {
+    if let Err(e) = encode_rgba8_to_png_atomic(&confined_out, width, height, &rgba) {
         return GridResult {
             ok: false,
             path: out_str,
@@ -411,7 +428,7 @@ pub fn run_grid(in_path: &Path, out_path: &Path, step: u32) -> GridResult {
     }
 }
 
-/// Atomically write bytes to `path` via a sibling `.tmp` file + rename.
+/// Atomically write bytes to `path` via an `O_EXCL` + `0600` sibling `.tmp` file + rename.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -420,14 +437,16 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     let tmp_path = temp_sibling(path);
     {
-        let mut f = File::create(&tmp_path).map_err(|e| format!("create tmp failed: {e}"))?;
+        let mut f = create_private_file_excl(&tmp_path)
+            .map_err(|e| format!("create tmp failed: {e}"))?;
         f.write_all(data).map_err(|e| format!("write tmp failed: {e}"))?;
         f.sync_all().map_err(|e| format!("sync tmp failed: {e}"))?;
     }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("rename tmp failed: {e}")
-    })
+    })?;
+    chmod_0600(path)
 }
 
 fn temp_sibling(path: &Path) -> PathBuf {
@@ -457,7 +476,8 @@ pub fn encode_rgba8_to_png_atomic(
     }
     let tmp_path = temp_sibling(path);
     {
-        let file = File::create(&tmp_path).map_err(|e| format!("create tmp png failed: {e}"))?;
+        let file = create_private_file_excl(&tmp_path)
+            .map_err(|e| format!("create tmp png failed: {e}"))?;
         let mut writer = BufWriter::new(file);
         let mut encoder = Encoder::new(&mut writer, width, height);
         encoder.set_color(ColorType::Rgba);
@@ -481,15 +501,17 @@ pub fn encode_rgba8_to_png_atomic(
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("rename tmp png failed: {e}")
-    })
+    })?;
+    chmod_0600(path)
 }
 
-fn default_capture_path() -> String {
+fn default_capture_path() -> Result<PathBuf, String> {
+    let cap_dir = ensure_private_subdir("captures")?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    format!("/tmp/palette_eye_{ts}_{}.png", std::process::id())
+    Ok(cap_dir.join(format!("palette_eye_{ts}_{}.png", std::process::id())))
 }
 
 fn err_result(backend: String, path: String, elapsed_ms: f64, msg: String) -> CaptureResult {
@@ -513,24 +535,61 @@ pub fn run_capture(opts: &CaptureOptions) -> CaptureResult {
     let start = Instant::now();
     let session = detect_session();
     let backend = detect_capture_backend(&session);
-    let out_str = opts
-        .out_path
-        .clone()
-        .unwrap_or_else(default_capture_path);
-    let out_path = PathBuf::from(&out_str);
+    let out_path = match opts.out_path.as_deref() {
+        Some(p) if !p.trim().is_empty() => match confine_output_path(p) {
+            Ok(c) => c,
+            Err(e) => {
+                return err_result(
+                    backend,
+                    p.to_string(),
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    e,
+                );
+            }
+        },
+        _ => match default_capture_path() {
+            Ok(p) => p,
+            Err(e) => {
+                return err_result(
+                    backend,
+                    String::new(),
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    e,
+                );
+            }
+        },
+    };
+    let out_str = out_path.to_string_lossy().to_string();
 
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Err(e) = fs::create_dir_all(parent) {
+    let confined_raw = match opts.raw_out_path.as_deref() {
+        Some(p) if !p.trim().is_empty() => match confine_output_path(p) {
+            Ok(c) => Some(c),
+            Err(e) => {
                 return err_result(
                     backend,
                     out_str,
                     start.elapsed().as_secs_f64() * 1000.0,
-                    format!("create parent dir failed: {e}"),
+                    e,
                 );
             }
-        }
-    }
+        },
+        _ => None,
+    };
+
+    let confined_grid = match opts.grid_out_path.as_deref() {
+        Some(p) if !p.trim().is_empty() => match confine_output_path(p) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                return err_result(
+                    backend,
+                    out_str,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    e,
+                );
+            }
+        },
+        _ => None,
+    };
 
     let mode_flag = match opts.mode.as_str() {
         "fullscreen" | "" => "-f",
@@ -581,6 +640,8 @@ pub fn run_capture(opts: &CaptureOptions) -> CaptureResult {
         }
     }
 
+    let _ = chmod_0600(&out_path);
+
     let (width, height, mut rgba) = match decode_png_to_rgba8(&out_path) {
         Ok(v) => v,
         Err(e) => {
@@ -610,9 +671,8 @@ pub fn run_capture(opts: &CaptureOptions) -> CaptureResult {
         0
     };
 
-    let raw_path_out = if let Some(ref raw_str) = opts.raw_out_path {
-        let raw_p = PathBuf::from(raw_str);
-        if let Err(e) = write_atomic(&raw_p, &rgba) {
+    let raw_path_out = if let Some(ref raw_p) = confined_raw {
+        if let Err(e) = write_atomic(raw_p, &rgba) {
             return err_result(
                 backend,
                 out_str,
@@ -620,7 +680,7 @@ pub fn run_capture(opts: &CaptureOptions) -> CaptureResult {
                 e,
             );
         }
-        Some(raw_str.clone())
+        Some(raw_p.to_string_lossy().to_string())
     } else {
         None
     };
@@ -639,11 +699,10 @@ pub fn run_capture(opts: &CaptureOptions) -> CaptureResult {
     let bytes = png_bytes.len() as u64;
     let sha256 = sha256_hex(&png_bytes);
 
-    let grid_path = match opts.grid_out_path.as_deref() {
-        Some(grid_str) if !grid_str.is_empty() => {
+    let grid_path = match confined_grid {
+        Some(ref grid_p) => {
             draw_coordinate_grid(&mut rgba, width, height, opts.grid_step);
-            if let Err(e) = encode_rgba8_to_png_atomic(&PathBuf::from(grid_str), width, height, &rgba)
-            {
+            if let Err(e) = encode_rgba8_to_png_atomic(grid_p, width, height, &rgba) {
                 return err_result(
                     backend,
                     out_str,
@@ -651,9 +710,9 @@ pub fn run_capture(opts: &CaptureOptions) -> CaptureResult {
                     e,
                 );
             }
-            grid_str.to_string()
+            grid_p.to_string_lossy().to_string()
         }
-        _ => String::new(),
+        None => String::new(),
     };
 
     CaptureResult {

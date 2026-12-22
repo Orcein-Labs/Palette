@@ -2,12 +2,14 @@
 //! and dispatch into the persistent Wayland `PortalSession`.
 
 use crate::capture::sha256_hex;
+use crate::kwin::FocusError;
+use crate::policy::{chmod_0600, confine_output_path, EyePolicy};
 use crate::portal::{PortalSession, BTN_LEFT, BTN_RIGHT};
 use crate::status::find_in_path;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -125,22 +127,19 @@ pub fn make_receipt_id(ts_utc: &str, req: &ActRequest) -> String {
 }
 
 pub fn append_ledger(path_str: &str, resp: &ActResponse) -> Result<(), String> {
-    let path = Path::new(path_str);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("ledger mkdir failed: {e}"))?;
-        }
-    }
+    let path = confine_output_path(path_str)?;
     let mut line = serde_json::to_string(resp).map_err(|e| format!("ledger serialize failed: {e}"))?;
     line.push('\n');
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
+        .mode(0o600)
+        .open(&path)
         .map_err(|e| format!("ledger open failed: {e}"))?;
     file.write_all(line.as_bytes())
         .map_err(|e| format!("ledger write failed: {e}"))?;
-    file.flush().map_err(|e| format!("ledger flush failed: {e}"))
+    file.flush().map_err(|e| format!("ledger flush failed: {e}"))?;
+    chmod_0600(&path)
 }
 
 pub(crate) fn format_approval_prompt(req: &ActRequest) -> String {
@@ -239,14 +238,25 @@ pub enum PolicyDecision {
     Deny { status: &'static str, error: String },
 }
 
-/// Single source of truth for effective confirmation mode.
-/// Server-level forced modes (`dry_run`, `kdialog`) cannot be weakened by a client request.
-pub fn resolve_confirm_mode<'a>(req_mode: &'a str, forced_confirm_mode: Option<&'a str>) -> &'a str {
-    match forced_confirm_mode {
+/// Single source of truth for effective confirmation mode (S1 fail-closed lease gate).
+/// - Server-level forced modes (`dry_run`, `kdialog`) cannot be weakened by a client request.
+/// - `"session"` is ONLY permitted when `session_lease_approved == true` (this process holds
+///   an explicit human-approved session lease); otherwise it is unconditionally downgraded to `"kdialog"`.
+pub fn resolve_confirm_mode<'a>(
+    req_mode: &'a str,
+    forced_confirm_mode: Option<&'a str>,
+    session_lease_approved: bool,
+) -> &'a str {
+    let resolved = match forced_confirm_mode {
         Some("dry_run") => "dry_run",
         Some("kdialog") if req_mode != "dry_run" => "kdialog",
         Some(m) if req_mode.is_empty() => m,
         _ => req_mode,
+    };
+    if resolved == "session" && !session_lease_approved {
+        "kdialog"
+    } else {
+        resolved
     }
 }
 
@@ -255,7 +265,8 @@ pub fn evaluate_act_policy_with(
     req: &ActRequest,
     env_writes_armed: bool,
     forced_confirm_mode: Option<&str>,
-    policy: Result<&crate::policy::EyePolicy, &str>,
+    session_lease_approved: bool,
+    policy: Result<&EyePolicy, &str>,
 ) -> PolicyDecision {
     if !is_valid_kind(&req.kind) {
         return PolicyDecision::Deny {
@@ -264,7 +275,20 @@ pub fn evaluate_act_policy_with(
         };
     }
 
-    let effective_mode = resolve_confirm_mode(&req.confirm_mode, forced_confirm_mode);
+    let effective_mode =
+        resolve_confirm_mode(&req.confirm_mode, forced_confirm_mode, session_lease_approved);
+
+    // F5: Confine ledger_path strictly inside eye_data_dir() if supplied.
+    if let Some(ref lp) = req.ledger_path {
+        if !lp.trim().is_empty() {
+            if let Err(e) = confine_output_path(lp) {
+                return PolicyDecision::Deny {
+                    status: "DENIED_PATH_OUTSIDE_DATA_DIR",
+                    error: e,
+                };
+            }
+        }
+    }
 
     // Invariant 2: Observe-First (applies even in dry_run).
     if !is_valid_sha256_hex(&req.capture_sha256) {
@@ -319,9 +343,16 @@ pub fn evaluate_act_policy(
     req: &ActRequest,
     env_writes_armed: bool,
     forced_confirm_mode: Option<&str>,
+    session_lease_approved: bool,
 ) -> PolicyDecision {
-    let default_policy = crate::policy::EyePolicy::default();
-    evaluate_act_policy_with(req, env_writes_armed, forced_confirm_mode, Ok(&default_policy))
+    let default_policy = EyePolicy::default();
+    evaluate_act_policy_with(
+        req,
+        env_writes_armed,
+        forced_confirm_mode,
+        session_lease_approved,
+        Ok(&default_policy),
+    )
 }
 
 fn dispatch_portal(session: &mut PortalSession, req: &ActRequest) -> Result<(), String> {
@@ -368,6 +399,7 @@ pub fn execute_act(
     req: &ActRequest,
     portal: &mut Option<PortalSession>,
     forced_confirm_mode: Option<&str>,
+    session_lease_approved: bool,
 ) -> ActResponse {
     let start = Instant::now();
     let ts_utc = now_utc_iso();
@@ -375,12 +407,14 @@ pub fn execute_act(
     let env_armed = std::env::var("PALETTE_EYE_WRITES").ok().as_deref() == Some("1");
     let policy_res = crate::policy::load_active_policy();
 
-    let effective_mode = resolve_confirm_mode(&req.confirm_mode, forced_confirm_mode);
+    let effective_mode =
+        resolve_confirm_mode(&req.confirm_mode, forced_confirm_mode, session_lease_approved);
 
     let mut resp = match evaluate_act_policy_with(
         req,
         env_armed,
         forced_confirm_mode,
+        session_lease_approved,
         policy_res.as_ref().map_err(|s| s.as_str()),
     ) {
         PolicyDecision::Deny { status, error } => build_response(
@@ -404,7 +438,11 @@ pub fn execute_act(
             None,
         ),
         PolicyDecision::Execute => {
-            // Invariant 4: Human approval when confirm_mode == "kdialog".
+            let pol = policy_res
+                .as_ref()
+                .expect("PolicyDecision::Execute requires valid policy");
+            // Invariant 4: Human approval whenever effective_mode == "kdialog"
+            // (including any "session" request downgraded because !session_lease_approved).
             if effective_mode == "kdialog" && !prompt_human_approval(req) {
                 build_response(
                     req,
@@ -417,7 +455,8 @@ pub fn execute_act(
                     Some("user denied or no dialog backend available".to_string()),
                 )
             } else if req.kind == "focus" {
-                match crate::kwin::focus_window(&req.text) {
+                // S2: Resolve target window first and enforce deny_apps/allow_apps BEFORE activation.
+                match crate::kwin::focus_window_with_policy(&req.text, pol) {
                     Ok(_) => build_response(
                         req,
                         ts_utc,
@@ -428,7 +467,17 @@ pub fn execute_act(
                         start.elapsed().as_secs_f64() * 1000.0,
                         None,
                     ),
-                    Err(e) => build_response(
+                    Err(FocusError::DeniedPolicyApp(e)) => build_response(
+                        req,
+                        ts_utc,
+                        id,
+                        false,
+                        "DENIED_POLICY_APP",
+                        false,
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        Some(e),
+                    ),
+                    Err(FocusError::Execution(e)) => build_response(
                         req,
                         ts_utc,
                         id,
@@ -440,38 +489,56 @@ pub fn execute_act(
                     ),
                 }
             } else {
-                // Invariant 5: Lazy persistent RemoteDesktop + ScreenCast session.
-                let res = (|| -> Result<(), String> {
-                    if portal.is_none() {
-                        *portal = Some(PortalSession::open()?);
-                    }
-                    let sess = portal.as_mut().ok_or_else(|| "portal missing".to_string())?;
-                    dispatch_portal(sess, req)
-                })();
-                match res {
-                    Ok(()) => build_response(
+                // F3: Check active KWin window against deny_apps/allow_apps BEFORE injecting portal input.
+                let active_denied = match crate::kwin::active_window() {
+                    Ok(Some(ref active_win)) => pol.check_window_allowed(active_win).err(),
+                    _ => None,
+                };
+                if let Some(deny_msg) = active_denied {
+                    build_response(
                         req,
                         ts_utc,
                         id,
-                        true,
-                        "EXECUTED",
-                        true,
+                        false,
+                        "DENIED_POLICY_APP",
+                        false,
                         start.elapsed().as_secs_f64() * 1000.0,
-                        None,
-                    ),
-                    Err(e) => {
-                        // Drop cached session so the next attempt can cleanly re-establish.
-                        *portal = None;
-                        build_response(
+                        Some(deny_msg),
+                    )
+                } else {
+                    // Invariant 5: Lazy persistent RemoteDesktop + ScreenCast session.
+                    let res = (|| -> Result<(), String> {
+                        if portal.is_none() {
+                            *portal = Some(PortalSession::open()?);
+                        }
+                        let sess = portal.as_mut().ok_or_else(|| "portal missing".to_string())?;
+                        dispatch_portal(sess, req)
+                    })();
+                    match res {
+                        Ok(()) => build_response(
                             req,
                             ts_utc,
                             id,
-                            false,
-                            "ERROR_EXECUTION",
-                            false,
+                            true,
+                            "EXECUTED",
+                            true,
                             start.elapsed().as_secs_f64() * 1000.0,
-                            Some(e),
-                        )
+                            None,
+                        ),
+                        Err(e) => {
+                            // Drop cached session so the next attempt can cleanly re-establish.
+                            *portal = None;
+                            build_response(
+                                req,
+                                ts_utc,
+                                id,
+                                false,
+                                "ERROR_EXECUTION",
+                                false,
+                                start.elapsed().as_secs_f64() * 1000.0,
+                                Some(e),
+                            )
+                        }
                     }
                 }
             }
@@ -489,11 +556,13 @@ pub fn execute_act(
         );
     }
 
-    // Invariant 6: Append 1 deterministic JSONL receipt per attempt if ledger_path is set.
-    if let Some(ref lp) = req.ledger_path {
-        if !lp.is_empty() {
-            if let Err(e) = append_ledger(lp, &resp) {
-                eprintln!("palette-eye: ledger append failed: {e}");
+    // Invariant 6: Append 1 deterministic JSONL receipt per attempt if ledger_path is confined & set.
+    if resp.status != "DENIED_PATH_OUTSIDE_DATA_DIR" {
+        if let Some(ref lp) = req.ledger_path {
+            if !lp.is_empty() {
+                if let Err(e) = append_ledger(lp, &resp) {
+                    eprintln!("palette-eye: ledger append failed: {e}");
+                }
             }
         }
     }

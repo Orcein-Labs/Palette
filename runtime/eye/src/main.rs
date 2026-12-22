@@ -406,7 +406,8 @@ fn cmd_act(args: &[String]) -> i32 {
     };
 
     let mut portal: Option<PortalSession> = None;
-    let resp = execute_act(&req, &mut portal, None);
+    // S1: One-shot `cmd_act` NEVER holds an approved session lease.
+    let resp = execute_act(&req, &mut portal, None, false);
     let ok = resp.ok;
     emit_json(&resp);
     if ok {
@@ -461,6 +462,7 @@ fn handle_serve_line(
     line: &str,
     portal: &mut Option<PortalSession>,
     forced_confirm_mode: Option<&str>,
+    session_lease_approved: bool,
 ) -> (serde_json::Value, bool) {
     let env_req: ServeEnvelope = match serde_json::from_str(line) {
         Ok(r) => r,
@@ -538,7 +540,7 @@ fn handle_serve_line(
                     );
                 }
             };
-            let resp = execute_act(&req, portal, forced_confirm_mode);
+            let resp = execute_act(&req, portal, forced_confirm_mode, session_lease_approved);
             (
                 serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": false })),
                 false,
@@ -573,10 +575,14 @@ fn cmd_serve(args: &[String]) -> i32 {
         i += 1;
     }
 
-    // One-time gated Yes at session start when serving in armed session mode.
+    // S1: session_lease_approved is true ONLY when serve ran with `--armed --confirm-mode session`,
+    // PALETTE_EYE_WRITES=1, kill switch is off, AND human approved the one-time session prompt.
+    let mut session_lease_approved = false;
     let env_writes = env::var("PALETTE_EYE_WRITES").map(|v| v == "1").unwrap_or(false);
     if arm_session && env_writes && forced_confirm_mode.as_deref() == Some("session") {
-        if act::is_kill_switch_tripped() || !act::prompt_session_approval() {
+        if !act::is_kill_switch_tripped() && act::prompt_session_approval() {
+            session_lease_approved = true;
+        } else {
             // Downgrade fail-closed to per-action kdialog if user declined session lease.
             forced_confirm_mode = Some("kdialog".to_string());
         }
@@ -598,8 +604,12 @@ fn cmd_serve(args: &[String]) -> i32 {
         if trimmed.is_empty() {
             continue;
         }
-        let (resp, should_quit) =
-            handle_serve_line(trimmed, &mut portal, forced_confirm_mode.as_deref());
+        let (resp, should_quit) = handle_serve_line(
+            trimmed,
+            &mut portal,
+            forced_confirm_mode.as_deref(),
+            session_lease_approved,
+        );
         if let Ok(encoded) = serde_json::to_string(&resp) {
             let _ = writeln!(stdout, "{encoded}");
             let _ = stdout.flush();
@@ -833,14 +843,14 @@ mod tests {
         };
 
         // Observe-First enforced even in dry_run.
-        match evaluate_act_policy(&req, false, Some("dry_run")) {
+        match evaluate_act_policy(&req, false, Some("dry_run"), false) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_NO_OBSERVATION"),
             other => panic!("expected DENIED_NO_OBSERVATION, got {other:?}"),
         }
 
         // Uppercase hex must also be rejected (lowercase 64 hex required).
         req.capture_sha256 = "A".repeat(64);
-        match evaluate_act_policy(&req, true, None) {
+        match evaluate_act_policy(&req, true, None, false) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_NO_OBSERVATION"),
             other => panic!("expected DENIED_NO_OBSERVATION for uppercase, got {other:?}"),
         }
@@ -849,45 +859,52 @@ mod tests {
         req.capture_sha256 = dummy_sha();
         req.confirm_mode = "kdialog".to_string();
         req.armed = false;
-        match evaluate_act_policy(&req, true, None) {
+        match evaluate_act_policy(&req, true, None, false) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_READ_ONLY"),
             other => panic!("expected DENIED_READ_ONLY when !armed, got {other:?}"),
         }
         req.armed = true;
-        match evaluate_act_policy(&req, false, None) {
+        match evaluate_act_policy(&req, false, None, false) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_READ_ONLY"),
             other => panic!("expected DENIED_READ_ONLY when env off, got {other:?}"),
         }
 
         // Forced dry_run server overrides request confirm_mode.
         assert_eq!(
-            evaluate_act_policy(&req, true, Some("dry_run")),
+            evaluate_act_policy(&req, true, Some("dry_run"), false),
             PolicyDecision::DryRun
         );
 
         // Armed + env armed + valid SHA -> Execute.
         assert_eq!(
-            evaluate_act_policy(&req, true, None),
+            evaluate_act_policy(&req, true, None, false),
             PolicyDecision::Execute
         );
 
         // Invalid kind refused.
         req.kind = "launch_missiles".to_string();
-        match evaluate_act_policy(&req, true, Some("dry_run")) {
+        match evaluate_act_policy(&req, true, Some("dry_run"), false) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_INVALID_ACTION"),
             other => panic!("expected DENIED_INVALID_ACTION, got {other:?}"),
         }
     }
 
+    static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_serve_ndjson_dry_run_and_ledger() {
+        let _guard = DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("ledger");
+        let prev_data_dir = env::var_os("PALETTE_EYE_DATA_DIR");
+        env::set_var("PALETTE_EYE_DATA_DIR", &dir);
+
         let ledger = dir.join("receipts.jsonl");
         let ledger_str = ledger.to_string_lossy().to_string();
         let mut portal: Option<PortalSession> = None;
 
         // ping
-        let (ping_resp, quit) = handle_serve_line(r#"{"op":"ping"}"#, &mut portal, Some("dry_run"));
+        let (ping_resp, quit) =
+            handle_serve_line(r#"{"op":"ping"}"#, &mut portal, Some("dry_run"), false);
         assert!(!quit);
         assert_eq!(ping_resp["ok"], true);
         assert_eq!(ping_resp["pong"], true);
@@ -904,7 +921,7 @@ mod tests {
             "ledger_path": ledger_str,
         })
         .to_string();
-        let (resp1, quit) = handle_serve_line(&bad_act, &mut portal, Some("dry_run"));
+        let (resp1, quit) = handle_serve_line(&bad_act, &mut portal, Some("dry_run"), false);
         assert!(!quit);
         assert_eq!(resp1["ok"], false);
         assert_eq!(resp1["status"], "DENIED_NO_OBSERVATION");
@@ -923,14 +940,14 @@ mod tests {
             "ledger_path": ledger_str,
         })
         .to_string();
-        let (resp2, quit) = handle_serve_line(&dry_act, &mut portal, Some("dry_run"));
+        let (resp2, quit) = handle_serve_line(&dry_act, &mut portal, Some("dry_run"), false);
         assert!(!quit);
         assert_eq!(resp2["ok"], true);
         assert_eq!(resp2["status"], "DRY_RUN");
         assert_eq!(resp2["executed"], false);
         assert!(resp2["id"].as_str().unwrap().starts_with("eye_"));
 
-        // Verify JSONL ledger has 2 deterministic parseable receipts.
+        // Verify JSONL ledger has 2 deterministic parseable receipts and mode 0600.
         let content = fs::read_to_string(&ledger).unwrap();
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 2);
@@ -939,11 +956,19 @@ mod tests {
         assert_eq!(l1["status"], "DENIED_NO_OBSERVATION");
         assert_eq!(l2["status"], "DRY_RUN");
 
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&ledger).unwrap().permissions().mode() & 0o777, 0o600);
+
         // quit
-        let (quit_resp, quit) = handle_serve_line(r#"{"op":"quit"}"#, &mut portal, Some("dry_run"));
+        let (quit_resp, quit) =
+            handle_serve_line(r#"{"op":"quit"}"#, &mut portal, Some("dry_run"), false);
         assert!(quit);
         assert_eq!(quit_resp["ok"], true);
 
+        match prev_data_dir {
+            Some(v) => env::set_var("PALETTE_EYE_DATA_DIR", v),
+            None => env::remove_var("PALETTE_EYE_DATA_DIR"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -985,18 +1010,29 @@ mod tests {
         let label_off = (204 * w as usize + 206) * 4;
         assert_ne!(&rgba[label_off..label_off + 4], &[40, 40, 40, 255]);
 
-        // Standalone run_grid round-trip + step clamping (< 25 clamps to 25).
+        // Standalone run_grid round-trip + step clamping (< 25 clamps to 25) + 0600 perms.
+        let _guard = DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("grid");
+        let prev_data_dir = env::var_os("PALETTE_EYE_DATA_DIR");
+        env::set_var("PALETTE_EYE_DATA_DIR", &dir);
+
         let in_png = dir.join("in.png");
         let out_png = dir.join("out.png");
         encode_rgba8_to_png_atomic(&in_png, w, h, &orig).unwrap();
         let res = run_grid(&in_png, &out_png, 5);
-        assert!(res.ok);
+        assert!(res.ok, "run_grid failed: {:?}", res.error);
         assert_eq!(res.step, 25);
         assert_eq!((res.width, res.height), (w, h));
         let (dw, dh, decoded) = decode_png_to_rgba8(&out_png).unwrap();
         assert_eq!((dw, dh), (w, h));
         assert_ne!(decoded, orig);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&out_png).unwrap().permissions().mode() & 0o777, 0o600);
+
+        match prev_data_dir {
+            Some(v) => env::set_var("PALETTE_EYE_DATA_DIR", v),
+            None => env::remove_var("PALETTE_EYE_DATA_DIR"),
+        }
         let _ = fs::remove_dir_all(&dir);
 
         // Zero, 1x1, odd, and undersized buffers must not panic.
@@ -1071,7 +1107,7 @@ mod tests {
             ledger_path: None,
             target_app: String::new(),
         };
-        match evaluate_act_policy(&req_bad_sha, true, Some("dry_run")) {
+        match evaluate_act_policy(&req_bad_sha, true, Some("dry_run"), false) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_NO_OBSERVATION"),
             other => panic!("expected DENIED_NO_OBSERVATION, got {other:?}"),
         }
@@ -1081,12 +1117,12 @@ mod tests {
         req.capture_sha256 = dummy_sha();
         req.confirm_mode = "kdialog".to_string();
         req.armed = false;
-        match evaluate_act_policy(&req, true, None) {
+        match evaluate_act_policy(&req, true, None, false) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_READ_ONLY"),
             other => panic!("expected DENIED_READ_ONLY, got {other:?}"),
         }
         req.armed = true;
-        match evaluate_act_policy(&req, false, None) {
+        match evaluate_act_policy(&req, false, None, false) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_READ_ONLY"),
             other => panic!("expected DENIED_READ_ONLY when env off, got {other:?}"),
         }
@@ -1109,7 +1145,7 @@ mod tests {
             "confirm_mode": "session",
         })
         .to_string();
-        let (resp, quit) = handle_serve_line(&msg, &mut portal, Some("dry_run"));
+        let (resp, quit) = handle_serve_line(&msg, &mut portal, Some("dry_run"), false);
         assert!(!quit);
         assert_eq!(resp["ok"], true);
         assert_eq!(resp["kind"], "focus");
@@ -1140,16 +1176,24 @@ mod tests {
             target_app: app.to_string(),
         };
 
-        // 1. Default deny-list blocks kwallet, keepass, 1password, bitwarden, polkit even when armed!
+        // 1. Default deny-list blocks kwallet, keepass, 1password, bitwarden, polkit, pinentry, gpg-agent even when armed!
         let default_pol = EyePolicy::default();
-        for blocked in ["kwallet", "KeePassXC", "1Password", "Bitwarden", "polkit-kde-agent"] {
+        for blocked in [
+            "kwallet",
+            "KeePassXC",
+            "1Password",
+            "Bitwarden",
+            "polkit-kde-agent",
+            "pinentry-qt",
+            "gpg-agent",
+        ] {
             let r_app = mk_req("click", blocked, "", "click dialog");
-            match evaluate_act_policy_with(&r_app, true, None, Ok(&default_pol)) {
+            match evaluate_act_policy_with(&r_app, true, None, true, Ok(&default_pol)) {
                 PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_APP"),
                 other => panic!("expected DENIED_POLICY_APP for {blocked}, got {other:?}"),
             }
             let r_focus = mk_req("focus", "", blocked, "focus window");
-            match evaluate_act_policy_with(&r_focus, true, None, Ok(&default_pol)) {
+            match evaluate_act_policy_with(&r_focus, true, None, true, Ok(&default_pol)) {
                 PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_APP"),
                 other => panic!("expected DENIED_POLICY_APP on focus {blocked}, got {other:?}"),
             }
@@ -1179,20 +1223,20 @@ mod tests {
         // Allowed kind + allowed app passes policy.
         let r_ok = mk_req("click", "org.kde.konsole", "", "click tab");
         assert_eq!(
-            evaluate_act_policy_with(&r_ok, true, None, Ok(&parsed)),
+            evaluate_act_policy_with(&r_ok, true, None, true, Ok(&parsed)),
             PolicyDecision::Execute
         );
 
         // Disallowed kind blocked by allow_kinds.
         let r_bad_kind = mk_req("type", "org.kde.konsole", "hi", "type text");
-        match evaluate_act_policy_with(&r_bad_kind, true, None, Ok(&parsed)) {
+        match evaluate_act_policy_with(&r_bad_kind, true, None, true, Ok(&parsed)) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_KIND"),
             other => panic!("expected DENIED_POLICY_KIND, got {other:?}"),
         }
 
         // Unlisted app blocked by allow_apps.
         let r_bad_app = mk_req("click", "firefox", "", "click button");
-        match evaluate_act_policy_with(&r_bad_app, true, None, Ok(&parsed)) {
+        match evaluate_act_policy_with(&r_bad_app, true, None, true, Ok(&parsed)) {
             PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_APP"),
             other => panic!("expected DENIED_POLICY_APP, got {other:?}"),
         }
@@ -1208,7 +1252,7 @@ mod tests {
             let p = dir.join(format!("{tag}.toml"));
             fs::write(&p, bad_toml).unwrap();
             let err = load_policy_from_path(&p).expect_err(&format!("{tag} must fail closed"));
-            match evaluate_act_policy_with(&r_ok, true, None, Err(&err)) {
+            match evaluate_act_policy_with(&r_ok, true, None, true, Err(&err)) {
                 PolicyDecision::Deny { status, .. } => assert_eq!(status, "DENIED_POLICY_INVALID"),
                 other => panic!("expected DENIED_POLICY_INVALID for {tag}, got {other:?}"),
             }
@@ -1232,13 +1276,11 @@ mod tests {
             "reason": "  click   render button ", "status": "EXECUTED", "executed": true, "elapsed_ms": 1.0
         });
         let pol3 = EyePolicy::default(); // caveat_threshold = 3
-        // 1 prior + 1 current = 2 < 3 -> None
         fs::write(&ledger, format!("{entry1}\n")).unwrap();
         assert_eq!(
             compute_caveat_suggestion(ledger.to_str(), "click", "Click Render Button", "EXECUTED", &pol3),
             None
         );
-        // 2 prior + 1 current = 3 >= 3 -> informational suggestion!
         fs::write(&ledger, format!("{entry1}\n{entry2}\n")).unwrap();
         let sugg = compute_caveat_suggestion(
             ledger.to_str(),
@@ -1250,14 +1292,206 @@ mod tests {
         .expect("expected caveat suggestion at threshold 3");
         assert!(sugg.contains("3x"));
         assert!(sugg.contains("never auto-granted"));
-        // Non-executed (DRY_RUN) does not suggest.
         assert_eq!(
             compute_caveat_suggestion(ledger.to_str(), "click", "Click Render Button", "DRY_RUN", &pol3),
             None
         );
-        // Policy file was NEVER created or modified by caveat suggestion.
         assert!(!pol_path.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_s1_session_lease_cannot_be_bypassed() {
+        use act::resolve_confirm_mode;
+
+        // Path 1: one-shot `act` (forced=None, lease=false) with confirm_mode="session" -> downgrades to "kdialog".
+        assert_eq!(resolve_confirm_mode("session", None, false), "kdialog");
+        // Path 2: `serve` with no flags (forced=None, lease=false) -> downgrades to "kdialog".
+        assert_eq!(resolve_confirm_mode("session", None, false), "kdialog");
+        // Path 3: `serve --confirm-mode session` without `--armed` (forced=Some("session"), lease=false) -> downgrades to "kdialog".
+        assert_eq!(resolve_confirm_mode("session", Some("session"), false), "kdialog");
+        assert_eq!(resolve_confirm_mode("", Some("session"), false), "kdialog");
+        // Path 4: client sends confirm_mode="session" on forced kdialog -> remains "kdialog".
+        assert_eq!(resolve_confirm_mode("session", Some("kdialog"), false), "kdialog");
+        assert_eq!(resolve_confirm_mode("session", Some("kdialog"), true), "kdialog");
+        // Control: ONLY when session_lease_approved == true (and not forced dry_run/kdialog) does "session" stay "session".
+        assert_eq!(resolve_confirm_mode("session", Some("session"), true), "session");
+        assert_eq!(resolve_confirm_mode("", Some("session"), true), "session");
+        assert_eq!(resolve_confirm_mode("session", Some("dry_run"), true), "dry_run");
+    }
+
+    #[test]
+    fn test_s2_and_f3_resolved_and_active_window_deny_list() {
+        use kwin::{resolve_and_check_focus, FocusError, KWinWindow};
+        use policy::EyePolicy;
+
+        let mk = |id: &str, class: &str, name: &str, cap: &str, active: bool| KWinWindow {
+            id: id.to_string(),
+            caption: cap.to_string(),
+            resource_class: class.to_string(),
+            resource_name: name.to_string(),
+            x: 0,
+            y: 0,
+            w: 600,
+            h: 400,
+            active,
+            minimized: false,
+        };
+
+        let windows = vec![
+            mk(
+                "{00000000-0000-0000-0000-000000000001}",
+                "org.kde.konsole",
+                "konsole",
+                "Palette Terminal",
+                false,
+            ),
+            mk(
+                "{00000000-0000-0000-0000-000000000002}",
+                "kwalletd6",
+                "kwalletd6",
+                "KDE Wallet Service",
+                false,
+            ),
+            mk(
+                "{00000000-0000-0000-0000-000000000003}",
+                "kwalletmanager5",
+                "kwalletmanager5",
+                "KWallet Manager",
+                false,
+            ),
+            mk(
+                "{00000000-0000-0000-0000-000000000004}",
+                "polkit-kde-authentication-agent-1",
+                "polkit-kde-authentication-agent-1",
+                "Authentication Required",
+                false,
+            ),
+            mk(
+                "{00000000-0000-0000-0000-000000000005}",
+                "org.keepassxc.KeePassXC",
+                "keepassxc",
+                "passwords.kdbx [Locked] - KeePassXC",
+                true,
+            ),
+        ];
+
+        let pol = EyePolicy::default();
+
+        // All 7 S2 alias bypass probes MUST resolve to denied windows and return DeniedPolicyApp!
+        for alias_query in [
+            "wallet",
+            "wallet service",
+            "{00000000-0000-0000-0000-000000000003}",
+            "authentication",
+            "authentication required",
+            "passxc",
+            "passwords.kdbx",
+        ] {
+            match resolve_and_check_focus(&windows, alias_query, &pol) {
+                Err(FocusError::DeniedPolicyApp(_)) => {}
+                other => panic!("S2 bypass! query '{alias_query}' returned {other:?}"),
+            }
+        }
+
+        // Control: benign terminal window resolves & passes policy cleanly.
+        let ok_win = resolve_and_check_focus(&windows, "konsole", &pol)
+            .expect("konsole should pass policy");
+        assert_eq!(ok_win.resource_class, "org.kde.konsole");
+
+        // F3: active KeePassXC window is denied fail-closed before portal input injection.
+        let active_win = windows.iter().find(|w| w.active).unwrap();
+        assert!(pol.check_window_allowed(active_win).is_err());
+        assert!(pol.check_window_allowed(ok_win).is_ok());
+    }
+
+    #[test]
+    fn test_f4_f5_f7_path_confinement_and_private_perms() {
+        use policy::{confine_output_path, create_private_file_excl, eye_data_dir};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("confine");
+        let prev_data_dir = env::var_os("PALETTE_EYE_DATA_DIR");
+        env::set_var("PALETTE_EYE_DATA_DIR", &dir);
+
+        // Data dir created with 0700.
+        let data_dir = eye_data_dir().unwrap();
+        assert_eq!(fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Inside data dir succeeds.
+        let inside = data_dir.join("captures/screen.png");
+        let confined = confine_output_path(&inside.to_string_lossy()).unwrap();
+        assert!(confined.starts_with(&data_dir));
+
+        // Escapes fail closed with DENIED_PATH_OUTSIDE_DATA_DIR.
+        for bad in [
+            "/etc/passwd",
+            "/tmp/escape.png",
+            "../escape.jsonl",
+            "captures/../../escape.png",
+        ] {
+            let err = confine_output_path(bad).expect_err(&format!("must reject '{bad}'"));
+            assert!(
+                err.contains("DENIED_PATH_OUTSIDE_DATA_DIR"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
+
+        // Symlink inside data dir pointing outside is also rejected fail-closed!
+        let sym = data_dir.join("sneaky_link");
+        let _ = std::os::unix::fs::symlink("/tmp", &sym);
+        let sym_target = sym.join("escape.png");
+        let sym_err = confine_output_path(&sym_target.to_string_lossy())
+            .expect_err("symlink escape must fail closed");
+        assert!(sym_err.contains("DENIED_PATH_OUTSIDE_DATA_DIR"));
+
+        // O_EXCL + 0600 refuses pre-created file (F4 symlink/race protection).
+        let script = data_dir.join("tmp_script.js");
+        let f1 = create_private_file_excl(&script).unwrap();
+        drop(f1);
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(
+            create_private_file_excl(&script).is_err(),
+            "O_EXCL must fail when target already exists"
+        );
+
+        // F5 on act ledger_path: escaping ledger path denied fail-closed.
+        let mut portal: Option<PortalSession> = None;
+        let bad_ledger_req = json!({
+            "op": "act",
+            "kind": "click",
+            "x": 10,
+            "y": 20,
+            "capture_sha256": dummy_sha(),
+            "reason": "test escape",
+            "confirm_mode": "dry_run",
+            "ledger_path": "/tmp/outside_escape.jsonl",
+        })
+        .to_string();
+        let (resp, _) = handle_serve_line(&bad_ledger_req, &mut portal, Some("dry_run"), false);
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["status"], "DENIED_PATH_OUTSIDE_DATA_DIR");
+        assert!(!Path::new("/tmp/outside_escape.jsonl").exists());
+
+        // F5 on grid out_path: escaping out_path denied fail-closed.
+        let in_png = data_dir.join("in.png");
+        let rgba = vec![40u8; 32 * 32 * 4];
+        encode_rgba8_to_png_atomic(&in_png, 32, 32, &rgba).unwrap();
+        let grid_res = run_grid(&in_png, Path::new("/tmp/outside_grid_escape.png"), 25);
+        assert!(!grid_res.ok);
+        assert!(grid_res
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("DENIED_PATH_OUTSIDE_DATA_DIR"));
+        assert!(!Path::new("/tmp/outside_grid_escape.png").exists());
+
+        match prev_data_dir {
+            Some(v) => env::set_var("PALETTE_EYE_DATA_DIR", v),
+            None => env::remove_var("PALETTE_EYE_DATA_DIR"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

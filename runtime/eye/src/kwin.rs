@@ -1,8 +1,10 @@
 //! Native KWin 6 Wayland window enumeration and deterministic window focus
 //! via `org.kde.kwin.Scripting` over `zbus::blocking` (zero `kdotool` dependency).
 
+use crate::policy::{create_private_file_excl, ensure_private_subdir, EyePolicy};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -77,7 +79,8 @@ fn run_kwin_script(js_body: &str) -> Result<String, String> {
     let seq = SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let plugin_name = format!("palette_eye_kwin_{pid}_{seq}");
-    let script_path = PathBuf::from(format!("/tmp/{plugin_name}.js"));
+    let tmp_dir = ensure_private_subdir("tmp")?;
+    let script_path = tmp_dir.join(format!("{plugin_name}.js"));
 
     let (tx, rx) = mpsc::sync_channel::<String>(1);
     let conn = ConnectionBuilder::session()
@@ -132,8 +135,14 @@ fn run_kwin_script(js_body: &str) -> Result<String, String> {
          }})();\n"
     );
 
-    fs::write(&script_path, script.as_bytes())
-        .map_err(|e| format!("write temp KWin script failed: {e}"))?;
+    {
+        let mut f = create_private_file_excl(&script_path)
+            .map_err(|e| format!("create private KWin script failed: {e}"))?;
+        f.write_all(script.as_bytes())
+            .map_err(|e| format!("write temp KWin script failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("sync temp KWin script failed: {e}"))?;
+    }
 
     let _cleanup = ScriptCleanup {
         conn: &conn,
@@ -275,19 +284,53 @@ struct FocusReply {
     __error: Option<String>,
 }
 
-/// Focus the best matching window via KWin 6 DBus scripting.
-/// Unminimizes the window if needed and sets `workspace.activeWindow`.
-pub fn focus_window(query: &str) -> Result<KWinWindow, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusError {
+    DeniedPolicyApp(String),
+    Execution(String),
+}
+
+/// Pure testable window resolution + fail-closed policy enforcement before activation.
+pub fn resolve_and_check_focus<'a>(
+    windows: &'a [KWinWindow],
+    query: &str,
+    policy: &EyePolicy,
+) -> Result<&'a KWinWindow, FocusError> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Err("focus requires a non-empty window query".to_string());
+        return Err(FocusError::Execution(
+            "focus requires a non-empty window query".to_string(),
+        ));
+    }
+    let target = select_best_window(windows, trimmed)
+        .ok_or_else(|| FocusError::Execution(format!("no open KWin window matching '{trimmed}'")))?;
+    policy
+        .check_window_allowed(target)
+        .map_err(FocusError::DeniedPolicyApp)?;
+    Ok(target)
+}
+
+/// Query currently active KWin window (used for F3 active-window deny checks on live input).
+pub fn active_window() -> Result<Option<KWinWindow>, String> {
+    let windows = fetch_windows()?;
+    Ok(windows.into_iter().find(|w| w.active))
+}
+
+/// Focus the best matching window via KWin 6 DBus scripting after enforcing `policy` on the
+/// resolved window's `resource_class`, `resource_name`, and `caption`.
+pub fn focus_window_with_policy(query: &str, policy: &EyePolicy) -> Result<KWinWindow, FocusError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(FocusError::Execution(
+            "focus requires a non-empty window query".to_string(),
+        ));
     }
 
-    let windows = fetch_windows()?;
-    let target = select_best_window(&windows, trimmed)
-        .ok_or_else(|| format!("no open KWin window matching '{trimmed}'"))?;
+    let windows = fetch_windows().map_err(FocusError::Execution)?;
+    let target = resolve_and_check_focus(&windows, trimmed, policy)?;
 
-    let target_id_js = serde_json::to_string(&target.id).map_err(|e| e.to_string())?;
+    let target_id_js = serde_json::to_string(&target.id)
+        .map_err(|e| FocusError::Execution(e.to_string()))?;
     let js = format!(
         "var targetId = {target_id_js};\n\
          var list = __palette_list();\n\
@@ -313,17 +356,17 @@ pub fn focus_window(query: &str) -> Result<KWinWindow, String> {
          }}"
     );
 
-    let payload = run_kwin_script(&js)?;
+    let payload = run_kwin_script(&js).map_err(FocusError::Execution)?;
     let reply: FocusReply = serde_json::from_str(&payload)
-        .map_err(|e| format!("parse KWin focus reply failed: {e}"))?;
+        .map_err(|e| FocusError::Execution(format!("parse KWin focus reply failed: {e}")))?;
     if let Some(err) = reply.__error {
-        return Err(format!("KWin focus script error: {err}"));
+        return Err(FocusError::Execution(format!("KWin focus script error: {err}")));
     }
     if !reply.found {
-        return Err(format!(
+        return Err(FocusError::Execution(format!(
             "matched window '{}' disappeared before focus",
             target.id
-        ));
+        )));
     }
     Ok(reply.window.unwrap_or_else(|| target.clone()))
 }

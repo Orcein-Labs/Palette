@@ -555,13 +555,13 @@ function _eye_invoke_json(
 
     bin = _eye_bin_path()
     isempty(bin) && error("palette-eye binary not found; set PALETTE_EYE_BIN or build runtime/eye/target/release/palette-eye")
-    cmd = Cmd(vcat(String[bin], args))
+    cmd = ignorestatus(Cmd(vcat(String[bin], args)))
     out_buf = IOBuffer()
     err_buf = IOBuffer()
     pipe_cmd = isempty(stdin_line) ?
         pipeline(cmd; stdout = out_buf, stderr = err_buf) :
         pipeline(cmd; stdin = IOBuffer(stdin_line * "\n"), stdout = out_buf, stderr = err_buf)
-    proc = run(ignorestatus(pipe_cmd))
+    proc = run(pipe_cmd)
     out_str = String(take!(out_buf))
     err_str = strip(String(take!(err_buf)))
     if !isempty(strip(out_str))
@@ -569,6 +569,12 @@ function _eye_invoke_json(
     end
     detail = isempty(err_str) ? "exit code $(proc.exitcode)" : err_str
     error("palette-eye $ctx produced no JSON output ($detail)")
+end
+
+function _eye_data_dir()::String
+    env_dir = strip(get(ENV, "PALETTE_EYE_DATA_DIR", ""))
+    !isempty(env_dir) && return String(env_dir)
+    return joinpath(homedir(), ".local", "share", "palette", "eye")
 end
 
 # ------------------------------------------------------------------------------
@@ -790,7 +796,7 @@ function eye_capture(;
     end
     if raw
         raw_out = isempty(out_s) ?
-            joinpath(tempdir(), "palette_eye_" * bytes2hex(sha256(string(uuid4())))[1:12] * ".rgba") :
+            joinpath(_eye_data_dir(), "captures", "palette_eye_" * bytes2hex(sha256(string(uuid4())))[1:12] * ".rgba") :
             (splitext(out_s)[1] * ".rgba")
         push!(args, "--raw-out", raw_out)
         daemon_req["raw_out_path"] = raw_out

@@ -521,7 +521,11 @@ end
                 prev_runner = Palette._EYE_RUNNER[]
                 Palette._EYE_RUNNER[] = nothing
                 try
-                    withenv("PALETTE_EYE_WRITES" => "0", "PALETTE_EYE_POLICY_PATH" => policy_absent) do
+                    withenv(
+                        "PALETTE_EYE_WRITES" => "0",
+                        "PALETTE_EYE_POLICY_PATH" => policy_absent,
+                        "PALETTE_EYE_DATA_DIR" => tmp,
+                    ) do
                         @test Api.eye_connect!(; armed = false, confirm = :dry_run, ledger_path = ledger)
 
                         # 1. status & clipboard_safe over live daemon
@@ -533,7 +537,7 @@ end
                         clip = Api.eye_clipboard_safe()
                         @test clip isa EyeClipboardStatus
 
-                        # 2. grid over live daemon on synthetic 32x32 PNG
+                        # 2. grid over live daemon on synthetic 32x32 PNG (confined inside PALETTE_EYE_DATA_DIR)
                         gr = Api.eye_grid(in_png; out_path = out_grid, step = 16)
                         @test gr isa EyeGridResult
                         @test isfile(out_grid)
@@ -550,7 +554,7 @@ end
                         rf = Api.eye_focus("konsole"; capture_sha256 = valid_sha, reason = "live daemon focus", confirm = :dry_run)
                         @test rf.ok && rf.status == "DRY_RUN" && !rf.executed && rf.kind === :focus
 
-                        # 4. Fail-closed refusals (DENIED_READ_ONLY, DENIED_NO_OBSERVATION, DENIED_POLICY_APP)
+                        # 4. Fail-closed refusals (DENIED_READ_ONLY, DENIED_NO_OBSERVATION, DENIED_POLICY_APP, DENIED_PATH_OUTSIDE_DATA_DIR)
                         r_ro = Api.eye_act(:click; x = 10, y = 10, capture_sha256 = valid_sha, armed = false, confirm = :kdialog)
                         @test !r_ro.ok && r_ro.status == "DENIED_READ_ONLY" && !r_ro.executed
 
@@ -560,12 +564,53 @@ end
                         r_pol = Api.eye_act(:click; x = 10, y = 10, capture_sha256 = valid_sha, target_app = "kwallet", reason = "blocked app", confirm = :dry_run)
                         @test !r_pol.ok && r_pol.status == "DENIED_POLICY_APP" && !r_pol.executed
 
-                        # 5. JSONL ledger captured all 4 daemon-dispatched attempts cleanly
+                        r_esc = Api.eye_act(:click; x = 10, y = 10, capture_sha256 = valid_sha, reason = "escape ledger", confirm = :dry_run, ledger_path = "/tmp/palette_eye_escape_test.jsonl")
+                        @test !r_esc.ok && r_esc.status == "DENIED_PATH_OUTSIDE_DATA_DIR" && !r_esc.executed
+                        @test !isfile("/tmp/palette_eye_escape_test.jsonl")
+
+                        # 5. JSONL ledger captured all 4 confined daemon-dispatched attempts cleanly
                         @test isfile(ledger)
                         lines = filter(l -> !isempty(strip(l)), readlines(ledger))
                         @test length(lines) == 4
                         parsed_statuses = String[String(JSON.parse(l)["status"]) for l in lines]
                         @test parsed_statuses == ["DRY_RUN", "DRY_RUN", "DRY_RUN", "DENIED_POLICY_APP"]
+
+                        # 6. F9: Real compiled-binary NO-DAEMON CLI path (`pipeline(ignorestatus(cmd); ...)`)
+                        Api.eye_disconnect!()
+                        st_cli = Api.eye_status()
+                        @test st_cli isa EyeStatus
+                        @test st_cli.mode === :M1_READ_ONLY
+
+                        clip_cli = Api.eye_clipboard_safe()
+                        @test clip_cli isa EyeClipboardStatus
+
+                        out_grid_cli = joinpath(tmp, "tiny_grid_cli.png")
+                        gr_cli = Api.eye_grid(in_png; out_path = out_grid_cli, step = 16)
+                        @test gr_cli isa EyeGridResult
+                        @test isfile(out_grid_cli)
+                        @test gr_cli.width == 32 && gr_cli.height == 32
+
+                        rc_cli = Api.eye_act(:click; x = 42, y = 84, capture_sha256 = valid_sha, reason = "no-daemon cli click", confirm = :dry_run)
+                        @test rc_cli.ok && rc_cli.status == "DRY_RUN" && !rc_cli.executed && rc_cli.kind === :click
+                    end
+
+                    # 7. S1: One-shot no-daemon CLI + unarmed serve --confirm-mode session NEVER bypass session lease!
+                    empty_bin_dir = joinpath(tmp, "empty_path")
+                    mkpath(empty_bin_dir)
+                    withenv(
+                        "PALETTE_EYE_WRITES" => "1",
+                        "PALETTE_EYE_POLICY_PATH" => policy_absent,
+                        "PALETTE_EYE_DATA_DIR" => tmp,
+                        "PATH" => empty_bin_dir,
+                    ) do
+                        Api.eye_disconnect!()
+                        r_s1_cli = Api.eye_act(:click; x = 10, y = 20, capture_sha256 = valid_sha, reason = "s1 one-shot probe", armed = true, confirm = :session)
+                        @test !r_s1_cli.ok && r_s1_cli.status == "DENIED_BY_USER" && !r_s1_cli.executed
+
+                        @test Api.eye_connect!(; armed = false, confirm = :session)
+                        r_s1_srv = Api.eye_act(:click; x = 10, y = 20, capture_sha256 = valid_sha, reason = "s1 unarmed serve probe", armed = true, confirm = :session)
+                        @test !r_s1_srv.ok && r_s1_srv.status == "DENIED_BY_USER" && !r_s1_srv.executed
+                        Api.eye_disconnect!()
                     end
                 finally
                     Api.eye_disconnect!()
@@ -573,7 +618,11 @@ end
                 end
             end
         else
-            @test !isfile(eye_bin)
+            # Non-tautological fallback when optional sidecar binary is not built:
+            # verify fail-closed error on missing binary path.
+            withenv("PALETTE_EYE_BIN" => "/nonexistent/palette-eye-missing-bin") do
+                @test_throws ErrorException Api.eye_connect!(; confirm = :dry_run)
+            end
         end
     end
 end

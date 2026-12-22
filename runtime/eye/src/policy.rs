@@ -1,17 +1,31 @@
-//! Strictly human-owned policy & caveat suggestion engine (`~/.local/share/palette/eye_policy.toml`).
+//! Strictly human-owned policy, per-user private `0700` data-directory confinement,
+//! and caveat suggestion engine (`~/.local/share/palette/eye_policy.toml`).
 //!
 //! Security contract:
 //! - `palette-eye` is **strictly read-only** on `eye_policy.toml` (never creates, writes, or modifies it).
-//! - Hard-coded `DEFAULT_DENY_APPS` are ALWAYS enforced fail-closed and cannot be bypassed by user config.
+//! - Hard-coded `DEFAULT_DENY_APPS` are ALWAYS enforced fail-closed (against request metadata,
+//!   resolved KWin windows on `focus`, and active KWin windows on live input) and cannot be bypassed.
 //! - A missing policy file uses safe defaults; a present but unreadable/malformed policy file fails closed.
+//! - All written files (KWin scripts, captures, raw RGBA, grids, ledgers) are confined inside
+//!   `eye_data_dir()` (`0700`) with mode `0600` (`O_EXCL` for temp/script files).
 //! - `suggest_caveat` is strictly informational and NEVER auto-grants permissions.
 
 use crate::act::ActRequest;
-use std::fs;
-use std::path::{Path, PathBuf};
+use crate::kwin::KWinWindow;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 /// Protected credential/privilege apps always blocked fail-closed, even when writes are armed.
-pub const DEFAULT_DENY_APPS: &[&str] = &["kwallet", "keepass", "1password", "bitwarden", "polkit"];
+pub const DEFAULT_DENY_APPS: &[&str] = &[
+    "kwallet",
+    "keepass",
+    "1password",
+    "bitwarden",
+    "polkit",
+    "pinentry",
+    "gpg-agent",
+];
 
 /// Default number of repeated approved `(kind, reason_key)` ledger entries before suggesting a caveat.
 pub const DEFAULT_CAVEAT_THRESHOLD: usize = 3;
@@ -50,6 +64,192 @@ impl EyePolicy {
         }
         out
     }
+
+    /// Check whether a resolved KWin window matches any fail-closed `deny_apps` rule across
+    /// `resource_class`, `resource_name`, or `caption` (case-insensitive substring match).
+    pub fn check_window_denied(&self, win: &KWinWindow) -> Result<(), String> {
+        let cls_l = win.resource_class.to_ascii_lowercase();
+        let name_l = win.resource_name.to_ascii_lowercase();
+        let cap_l = win.caption.to_ascii_lowercase();
+
+        for denied in self.effective_deny_apps() {
+            if cls_l.contains(&denied) || name_l.contains(&denied) || cap_l.contains(&denied) {
+                return Err(format!(
+                    "resolved window '{}' (class='{}', name='{}') blocked by fail-closed deny_apps rule matching '{denied}'",
+                    win.caption, win.resource_class, win.resource_name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce both `deny_apps` (always wins) and optional `allow_apps` against a resolved KWin window.
+    pub fn check_window_allowed(&self, win: &KWinWindow) -> Result<(), String> {
+        self.check_window_denied(win)?;
+        if !self.allow_apps.is_empty() {
+            let cls_l = win.resource_class.to_ascii_lowercase();
+            let name_l = win.resource_name.to_ascii_lowercase();
+            let cap_l = win.caption.to_ascii_lowercase();
+            let ok = self.allow_apps.iter().any(|a| {
+                cls_l.contains(a.as_str())
+                    || name_l.contains(a.as_str())
+                    || cap_l.contains(a.as_str())
+            });
+            if !ok {
+                return Err(format!(
+                    "resolved window '{}' (class='{}', name='{}') is not in allow_apps of eye_policy.toml",
+                    win.caption, win.resource_class, win.resource_name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-user private data directory (`0700`) confining all `palette-eye` file writes.
+/// Respects `PALETTE_EYE_DATA_DIR` when set; otherwise `$HOME/.local/share/palette/eye`.
+pub fn eye_data_dir() -> Result<PathBuf, String> {
+    let raw = if let Ok(v) = std::env::var("PALETTE_EYE_DATA_DIR") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            PathBuf::from(trimmed)
+        } else {
+            default_home_eye_dir()?
+        }
+    } else {
+        default_home_eye_dir()?
+    };
+
+    fs::create_dir_all(&raw)
+        .map_err(|e| format!("failed to create eye_data_dir '{}': {e}", raw.display()))?;
+    fs::set_permissions(&raw, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed to chmod 0700 '{}': {e}", raw.display()))?;
+    fs::canonicalize(&raw)
+        .map_err(|e| format!("failed to canonicalize eye_data_dir '{}': {e}", raw.display()))
+}
+
+fn default_home_eye_dir() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| "HOME not set and PALETTE_EYE_DATA_DIR not set".to_string())?;
+    Ok(PathBuf::from(home)
+        .join(".local")
+        .join("share")
+        .join("palette")
+        .join("eye"))
+}
+
+/// Ensure a private `0700` subdirectory inside `eye_data_dir()`.
+pub fn ensure_private_subdir(sub: &str) -> Result<PathBuf, String> {
+    let base = eye_data_dir()?;
+    let dir = base.join(sub);
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create private subdir '{}': {e}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed to chmod 0700 '{}': {e}", dir.display()))?;
+    let canon = fs::canonicalize(&dir)
+        .map_err(|e| format!("failed to canonicalize subdir '{}': {e}", dir.display()))?;
+    if !canon.starts_with(&base) {
+        return Err(format!(
+            "DENIED_PATH_OUTSIDE_DATA_DIR: subdir '{}' escapes '{}'",
+            canon.display(),
+            base.display()
+        ));
+    }
+    Ok(canon)
+}
+
+/// Confine a caller-supplied output/ledger path strictly inside canonicalized `eye_data_dir()`.
+/// Rejects `..`, NUL bytes, symlink escapes, and any path outside `eye_data_dir()` fail-closed.
+pub fn confine_output_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("DENIED_PATH_OUTSIDE_DATA_DIR: empty or NUL output path".to_string());
+    }
+    let base = eye_data_dir()?;
+    let raw_path = Path::new(trimmed);
+    for comp in raw_path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!(
+                "DENIED_PATH_OUTSIDE_DATA_DIR: parent traversal '..' rejected in '{trimmed}'"
+            ));
+        }
+    }
+
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        base.join(raw_path)
+    };
+
+    // Walk up to the deepest existing ancestor, canonicalize it (resolving symlinks),
+    // then re-attach remaining normal components.
+    let mut existing = candidate.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(format!(
+                "DENIED_PATH_OUTSIDE_DATA_DIR: path '{trimmed}' has no existing ancestor"
+            ));
+        };
+        tail.push(name.to_os_string());
+        existing = existing.parent().ok_or_else(|| {
+            format!("DENIED_PATH_OUTSIDE_DATA_DIR: path '{trimmed}' has no parent")
+        })?;
+    }
+
+    let mut resolved = fs::canonicalize(existing).map_err(|e| {
+        format!(
+            "DENIED_PATH_OUTSIDE_DATA_DIR: failed to canonicalize '{}': {e}",
+            existing.display()
+        )
+    })?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+
+    if !resolved.starts_with(&base) {
+        return Err(format!(
+            "DENIED_PATH_OUTSIDE_DATA_DIR: path '{}' escapes data dir '{}'",
+            trimmed,
+            base.display()
+        ));
+    }
+
+    // Refuse writing directly to a symlink target if the final path already exists as a symlink.
+    if let Ok(meta) = fs::symlink_metadata(&resolved) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "DENIED_PATH_OUTSIDE_DATA_DIR: symlink target rejected '{}'",
+                resolved.display()
+            ));
+        }
+    }
+
+    if let Some(parent) = resolved.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create confined parent dir: {e}"))?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    Ok(resolved)
+}
+
+/// Create a new private file with `O_CREAT | O_EXCL` (`create_new(true)`) and mode `0600`.
+pub fn create_private_file_excl(path: &Path) -> Result<File, String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("create_new(0600) '{}' failed: {e}", path.display()))
+}
+
+/// Set mode `0600` on an existing file.
+pub fn chmod_0600(path: &Path) -> Result<(), String> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 0600 '{}' failed: {e}", path.display()))
 }
 
 pub fn default_policy_path() -> Option<PathBuf> {
@@ -145,7 +345,6 @@ fn parse_quoted_string(bytes: &[u8], i: &mut usize) -> Result<String, String> {
         } else if b == b'\n' || b == b'\r' {
             return Err("unterminated string literal".to_string());
         } else {
-            // Preserve UTF-8 cleanly by decoding from original slice.
             let start = *i - 1;
             let rest = std::str::from_utf8(&bytes[start..])
                 .map_err(|_| "invalid UTF-8 in string literal".to_string())?;
@@ -222,7 +421,10 @@ pub fn parse_policy_toml(src: &str) -> Result<EyePolicy, String> {
             i += 1;
         }
         if i == key_start {
-            return Err(format!("unexpected token '{}' in eye_policy.toml", bytes[i] as char));
+            return Err(format!(
+                "unexpected token '{}' in eye_policy.toml",
+                bytes[i] as char
+            ));
         }
         let key = std::str::from_utf8(&bytes[key_start..i])
             .map_err(|_| "invalid UTF-8 key".to_string())?;
@@ -302,7 +504,6 @@ pub fn parse_policy_toml(src: &str) -> Result<EyePolicy, String> {
             }
         }
 
-        // Ensure nothing trails on the same line except whitespace.
         while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r') {
             i += 1;
         }
